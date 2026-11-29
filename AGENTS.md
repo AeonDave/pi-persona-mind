@@ -129,9 +129,9 @@ inspection. Re-run after final edits. Keep published files explicit; no tests, d
 
 ### Accepted platform diagnostics
 
-- Windows runs have zero expected skips. On other platforms, only the two Windows recovery-gate
-  sharing-violation cases in `test/store.test.ts` are intentionally skipped: they exercise the
-  Windows-specific `EPERM` handling, not the POSIX path. Report them as untested, never passed.
+- Windows runs have zero expected skips. Other platforms skip three Windows sharing-violation
+  cases in `test/store.test.ts`: one for replacing an open file and two for recovery-gate
+  locks. Report these as skipped.
 - Evidence symlink-boundary tests are required on every platform. Windows test accounts need
   Developer Mode or `SeCreateSymbolicLinkPrivilege`; missing support fails rather than silently
   dropping those security checks. No other conditional skips are accepted.

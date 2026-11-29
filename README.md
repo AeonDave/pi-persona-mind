@@ -5,7 +5,7 @@ the repository. Keep temporary constraints on the current session branch and car
 preferences across projects with the same persona.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/AeonDave/pi-persona-mind/v0.9.6/assets/banner.png" width="540" alt="pi-persona-mind — durable memory for Pi">
+  <img src="https://raw.githubusercontent.com/AeonDave/pi-persona-mind/v0.9.7/assets/banner.png" width="540" alt="pi-persona-mind — durable memory for Pi">
 </p>
 
 [![CI](https://github.com/AeonDave/pi-persona-mind/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/AeonDave/pi-persona-mind/actions/workflows/test.yml)
@@ -26,17 +26,18 @@ preferences across projects with the same persona.
 
 ## Quick start
 
-This checkout requires **Pi 1.7.0**, **Node.js 22.19.0+** and
-[**pi-persona 1.18.1+**](https://github.com/AeonDave/pi-persona) running in the same Pi instance.
+Mind requires **Pi 1.7.0**, **Node.js 22.19.0+** and a compatible **pi-persona 1.18.1+** release
+loaded in the same Pi instance. Install the current companion release for this Pi version.
+[pi-persona releases](https://github.com/AeonDave/pi-persona/releases)
 
 ```bash
 pi install npm:@aeondave/pi-persona
 pi install npm:@aeondave/pi-persona-mind
 ```
 
-Restart Pi or run **`/reload`**. For an existing installation, use `pi update` with the same
-package specifications. Mind follows the profile selected by `pi --agent-dir <dir>` or
-`PI_CODING_AGENT_DIR`.
+Restart Pi or run **`/reload`**. For an existing installation, run `pi update <source>` for each
+package, using the same `npm:` sources shown above. Mind stores project, persona and shared facts
+in the active Pi profile, selected by `pi --agent-dir <dir>` or `PI_CODING_AGENT_DIR`.
 
 Try this in a repository:
 
@@ -54,8 +55,8 @@ and resuming the saved branch. A new session starts with its own notes.
 For **durable memory**, name the destination when asking the agent to save a fact. **Project** keeps
 a repository decision available across personas. **Persona** carries a preference across projects.
 **Shared** makes a fact available across personas. These facts have no automatic expiry. Mind
-selects relevant excerpts for each turn within a context budget. Ask for the complete record when
-you need an exact command or the conditions under which a workaround applies.
+selects relevant excerpts within a context budget and sends them to the session model. Ask for
+the complete record when you need an exact command or the conditions under which a workaround applies.
 
 **Working project memory** and **backlog items** expire after 48 hours by default. A reminder set
 for a later date extends the item's expiry. For longer work, ask the agent to save a handoff.

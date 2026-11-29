@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.9.7](https://github.com/AeonDave/pi-persona-mind/releases/tag/v0.9.7) - 2026-11-30
 
 - Require Pi 1.7.0. Mind reads settings and stores memory in the profile selected by `--agent-dir`
   or `PI_CODING_AGENT_DIR`. `PI_AGENT_DIR` still works when it is the only profile override.

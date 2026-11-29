@@ -252,11 +252,14 @@ test("native optimizer requires one million main input tokens and a dirty store,
 			fauxAssistantMessage("Saved both verified facts."),
 		]);
 		await h.session.prompt("Save these verified release conventions.");
+		// Foreground diagnostics can appear before the optimizer starts under load.
+		h.ui.notify("[pi-persona-mind] memory injection exceeded 750ms and was skipped for this turn", "warning");
+		const foregroundNotifications = [...h.notifications];
 		await until(() => worker.requests.length === 1, "the first dirty batch bypasses the token floor");
 		worker.requests[0]!.finish({ status: "done", ok: true, output: JSON.stringify({ operations: [] }), resultRef: "result:first" });
 		await until(() => h!.session.sessionManager.getEntries().some((e) => e.type === "custom" && e.customType === "pi-persona-mind-auto-attempt" && (e.data as { state?: string }).state === "settled"), "first review receipt settles");
 		assert.equal(cards(h).length, 0, "automatic no-op produces no visible entry");
-		assert.equal(h.notifications.length, 0, "automatic no-op produces no toast");
+		assert.deepEqual(h.notifications, foregroundNotifications, "automatic no-op adds no toast after the foreground turn");
 
 		// Move beyond the safety cooldown without waiting five minutes in real time. The later
 		// review still needs dirty memory and one million main input tokens.
