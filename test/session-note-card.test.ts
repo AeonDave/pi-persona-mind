@@ -46,6 +46,8 @@ test("session note card has a semantic title and expands to the full note with p
 	const collapsed = renderer(entry, { expanded: false, keyHint }, theme)?.render(200).join("\n") ?? "";
 	const expanded = renderer(entry, { expanded: true, keyHint }, theme)?.render(200).join("\n") ?? "";
 	assert.match(collapsed, /session note · preference/);
+	assert.match(collapsed, /A durable session observation/);
+	assert.doesNotMatch(collapsed, /session:0000|recorded:|origin session:/);
 	assert.doesNotMatch(collapsed, /tail-marker/);
 	assert.match(collapsed, /expand/i);
 	assert.match(expanded, /tail-marker/);

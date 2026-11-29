@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import { JsonStore, withFileLock } from "../src/core/store.ts";
+import { selectAutoInputPage } from "../src/core/auto-optimize.ts";
 import { MemoryOptimizer } from "../src/core/optimize-service.ts";
 import { makeMemory, validateShortMemory } from "../src/core/memory.ts";
 
@@ -92,6 +93,41 @@ test("an unchanged synchronous guard preserves apply, immutable plans, receipts 
 	const concurrent = await readFile(target.filePath, "utf8");
 	assert.equal((await optimizer.apply(next.planId, () => {})).ok, false);
 	assert.equal(await readFile(target.filePath, "utf8"), concurrent);
+}));
+
+test("strict maintenance rotation retains its page through new writes, touches, deletion and undo", async () => optimizerFixture(async ({ optimizer, target }) => {
+	const now = Date.parse("2026-10-25T10:00:00Z");
+	const original = Array.from({ length: 120 }, (_, index) => makeMemory({ term: "short", kind: "note", text: `Repository fact ${index}.`, persona: "reviewer" }, now - index));
+	await target.update(() => original);
+	const first = await optimizer.inspectReviewPage("project", { offset: 0, withinPage: 0 });
+	assert.ok("inspection" in first && first.nextBefore);
+	assert.equal(first.inspection.entries.length, 100);
+	const firstWindow = selectAutoInputPage(first.inspection, "reviewer", 0, first);
+	assert.ok(firstWindow.input && !firstWindow.pageComplete);
+	const dropped = firstWindow.order[firstWindow.nextRotation]!;
+	const boundary = first.nextBefore;
+	const restored = original.slice(100, 102);
+	const plan = await optimizer.preview({ target: "project", fingerprint: first.inspection.fingerprint, operations: [{ sourceIds: restored.map(({ id }) => id), kind: "note", text: "Consolidated old facts." }] });
+	assert.ok(plan.ok);
+	const applied = await optimizer.apply(plan.planId);
+	assert.ok(applied.ok && applied.receiptId);
+	const fresh = Array.from({ length: 27 }, (_, index) => makeMemory({ term: "short", kind: "note", text: `New repository fact ${index}.`, persona: "reviewer" }, now + index + 1));
+	const touched = firstWindow.input.entries[1]!.id;
+	await target.update((entries) => [...entries.filter(({ id }) => id !== dropped && id !== boundary.id).map((entry) => entry.id === touched ? { ...entry, lastSeenAt: new Date(now + 1).toISOString() } : entry), ...fresh]);
+	assert.ok((await optimizer.undo(applied.receiptId, "project")).ok);
+
+	const resumed = await optimizer.inspectReviewPage("project", { offset: 0, withinPage: firstWindow.nextRotation, order: firstWindow.order, nextBefore: boundary });
+	assert.ok("inspection" in resumed);
+	assert.equal(resumed.newest?.id, fresh.at(-1)?.id);
+	assert.notEqual(resumed.inspection.fingerprint, first.inspection.fingerprint);
+	assert.deepEqual(resumed.inspection.entries.map(({ id }) => id), firstWindow.order.slice(firstWindow.nextRotation).filter((id) => id !== dropped && id !== boundary.id));
+	const secondWindow = selectAutoInputPage(resumed.inspection, "reviewer", firstWindow.nextRotation, { ...resumed, order: firstWindow.order });
+	assert.deepEqual(secondWindow.input?.entries.map(({ id }) => id), [fresh.at(-1)!.id, ...resumed.inspection.entries.slice(0, 11).map(({ id }) => id)]);
+	const older = await optimizer.inspectReviewPage("project", { offset: 100, withinPage: 0, before: boundary });
+	assert.ok("inspection" in older);
+	assert.equal(older.inspection.fingerprint, resumed.inspection.fingerprint);
+	assert.deepEqual(older.inspection.entries.map(({ id }) => id), original.slice(100).map(({ id }) => id), "the deleted boundary still advances to the same older page including exact restored sources");
+	assert.equal(older.nextBefore, undefined);
 }));
 
 test("strict inspection never repairs corrupt or individually invalid stores", async () => {

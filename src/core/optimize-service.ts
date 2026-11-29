@@ -1,5 +1,6 @@
 /** Session-local staged plans over strict one-file memory snapshots. No model calls or hidden jobs. */
 import { randomUUID } from "node:crypto";
+import { inspectAutoReviewPage, type AutoOptimizeTarget, type AutoReviewCursor, type AutoReviewSnapshot } from "./auto-optimize.ts";
 import { isExpired, isSafeMemoryContent, MAX_RECALL_QUERY_CHARS, type MemoryEntry } from "./memory.ts";
 import { MAX_OPTIMIZE_HISTORY, MAX_OPTIMIZE_HISTORY_BYTES, OptimizeHistoryStore, restoreReceipt, type OptimizeHistory, type OptimizeReceipt, type OptimizeReceiptDetail, type OptimizeUndone } from "./optimize-history.ts";
 import {
@@ -54,6 +55,14 @@ export class MemoryOptimizer {
 			const nextOffset = offset + entries.length;
 			return { ok: true, target, fingerprint: snapshot.fingerprint, entries, total: active.length, withheld: active.length - entries.length, candidates: optimizeCandidates(entries), offset, matched: eligible.length,
 				...(nextOffset < eligible.length ? { nextOffset } : {}) };
+		} catch (error) { return failure(error); }
+	}
+
+	/** Internal maintenance traversal with a private cursor and no mutation or recovery writes. */
+	async inspectReviewPage(target: AutoOptimizeTarget, cursor: AutoReviewCursor): Promise<AutoReviewSnapshot | OptimizeFailure> {
+		try {
+			const snapshot = await this.options.stores[target].inspectStrict();
+			return inspectAutoReviewPage(snapshot.store.entries, snapshot.fingerprint, target, this.options.persona, this.now(), cursor);
 		} catch (error) { return failure(error); }
 	}
 

@@ -49,6 +49,7 @@ process.env.PI_OFFLINE = "1";
 const tempRoot = await mkdtemp(join(tmpdir(), "pi-persona-mind-host-qualification-"));
 const workspace = join(tempRoot, "workspace");
 const agentDir = join(tempRoot, "agent");
+const unusedAliasDir = join(tempRoot, "unused-agent-alias");
 const personaDir = join(agentDir, "persona", "agents");
 const projectDir = join(workspace, ".pi");
 const projectAgentsDir = join(projectDir, "agents");
@@ -81,7 +82,8 @@ function systems(context) {
 }
 
 function contextText(context) {
-	return JSON.stringify(systems(context));
+	return JSON.stringify(context.messages.filter((message) => message.role === "system" ||
+		(message.role === "user" && textOf(message.content).startsWith("[Mind reference data"))));
 }
 
 function systemToolNames(context) {
@@ -185,7 +187,7 @@ const report = {
 
 try {
 	await scaffold();
-	process.env.PI_AGENT_DIR = agentDir;
+	process.env.PI_AGENT_DIR = unusedAliasDir;
 	process.env.PI_CODING_AGENT_DIR = agentDir;
 
 	fetchBefore = globalThis.fetch;
@@ -479,11 +481,13 @@ try {
 		assert.match(changedMemory.output, /worker session contract changed/i);
 	}
 
+	assert.equal(existsSync(unusedAliasDir), false, "Persona and Mind must keep writes in the selected Pi profile");
 	assert.equal(fetchRequests, 0, "Outbound fetch tripwire fired");
 	report.status = "PASS";
 	report.checks = {
 		installedPiLoader: true,
 		installedExtensionApiVersion: host.VERSION,
+		nativeProfileWithConflictingAlias: true,
 		directHumanMemoryInjected: true,
 		customReportNoContamination: true,
 		blockedHintOccurrences: blockedHints.length,

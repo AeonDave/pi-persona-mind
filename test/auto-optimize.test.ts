@@ -94,8 +94,74 @@ test("input selection distinguishes invalid, empty, ineligible, short-singleton,
 	assert.equal(budgetLimited.input, undefined);
 	assert.equal(budgetLimited.reason, "input-budget");
 	assert.equal(budgetLimited.eligibleCount, 2);
-	assert.equal(budgetLimited.pageComplete, false);
-	assert.equal(budgetLimited.nextRotation, 0, "a budget-blocked full row stays at the cursor for the next pass");
+	assert.equal(budgetLimited.pageComplete, true, "a row that cannot fit in any full window must not stall coverage");
+});
+
+test("a valid record too large beside the newest shares a window with an older peer", () => {
+	const newest = long("n".repeat(8_000), NOW + 2);
+	const blocked = long("x".repeat(8_000), NOW + 1);
+	blocked.tags = Array.from({ length: 40 }, (_, index) => `${String(index).padStart(2, "0")}${"t".repeat(254)}`);
+	const later = long("An older project convention remains useful.", NOW);
+	assert.ok(JSON.stringify([blocked]).length <= 24_000);
+	assert.ok(JSON.stringify([newest, blocked]).length > 24_000);
+	const page = selectAutoInputPage(inspect("persona", [newest, blocked, later]), "alpha");
+	assert.deepEqual(page.input?.entries.map(({ id }) => id), [blocked.id, later.id]);
+	assert.equal(page.pageComplete, true);
+	const nextNewest = long("A newer compact convention fits alongside the older note.", NOW + 3);
+	const revisited = selectAutoInputPage(inspect("persona", [nextNewest, blocked, later]), "alpha");
+	assert.ok(revisited.input?.entries.some(({ id }) => id === blocked.id), "a changed newest record can make the blocked row admissible");
+});
+
+test("two older compatible records can share a window even when only one fits beside the newest", () => {
+	const newest = long("n".repeat(8_000), NOW + 3, "gotcha");
+	const left = long("a".repeat(8_000), NOW + 2);
+	const other = long("i".repeat(8_000), NOW + 1, "gotcha");
+	const right = long("b".repeat(8_000), NOW);
+	assert.ok(JSON.stringify([newest, left]).length < 24_000);
+	assert.ok(JSON.stringify([newest, left, right]).length > 24_000);
+	const inspection = inspect("persona", [newest, left, other, right]);
+	const page = selectAutoInputPage(inspection, "alpha");
+	assert.deepEqual(page.input?.entries.map(({ id }) => id), [left.id, right.id]);
+	assert.ok(page.input);
+	assert.doesNotThrow(() => buildAutoPrompt(page.input));
+	assert.equal(page.pageComplete, false);
+	const resumed = selectAutoInputPage(inspection, "alpha", page.nextRotation, { newest, order: page.order });
+	assert.deepEqual(resumed.input?.entries.map(({ id }) => id), [newest.id, other.id]);
+	assert.equal(resumed.pageComplete, true);
+});
+
+test("intervening unrelated records cannot split a fitting older pair across two ineligible windows", () => {
+	const newest = long("g".repeat(6_000), NOW + 3, "gotcha");
+	const left = long("a".repeat(6_000), NOW + 2);
+	const other = makeMemory({ term: "long", kind: "invariant", text: "i".repeat(8_000) }, NOW + 1);
+	const right = long("b".repeat(6_000), NOW);
+	const inspection = inspect("persona", [newest, left, other, right]);
+	assert.ok(JSON.stringify([newest, left, right]).length < 24_000);
+	const page = selectAutoInputPage(inspection, "alpha");
+	assert.deepEqual(page.input?.entries.map(({ id }) => id), [newest.id, left.id, right.id]);
+	const next = selectAutoInputPage(inspection, "alpha", page.nextRotation, { newest, order: page.order });
+	assert.deepEqual(next.input?.entries.map(({ id }) => id), [newest.id, other.id]);
+	assert.ok(next.pageComplete);
+});
+
+test("an older full record with no compatible peer can be offered alone for explicit review", () => {
+	const newest = long("n".repeat(8_000), NOW + 1, "gotcha");
+	const blocked = long("x".repeat(8_000));
+	blocked.tags = Array.from({ length: 40 }, (_, index) => `${String(index).padStart(2, "0")}${"t".repeat(254)}`);
+	const result = selectAutoInputPage(inspect("persona", [newest, blocked]), "alpha");
+	assert.deepEqual(result.input?.entries.map(({ id }) => id), [blocked.id]);
+	assert.equal(result.pageComplete, true);
+});
+
+test("a record only crowded out by the current selection stays at the next cursor", () => {
+	const rows = [long("n".repeat(8_000), NOW + 2), long("a".repeat(8_000), NOW + 1), long("b".repeat(8_000), NOW, "gotcha")];
+	const inspection = inspect("persona", rows);
+	const first = selectAutoInputPage(inspection, "alpha");
+	assert.deepEqual(first.input?.entries.map(({ id }) => id), [rows[0]!.id, rows[1]!.id]);
+	assert.equal(first.pageComplete, false);
+	const later = selectAutoInputPage(inspection, "alpha", first.nextRotation);
+	assert.deepEqual(later.input?.entries.map(({ id }) => id), [rows[0]!.id, rows[2]!.id]);
+	assert.equal(later.pageComplete, true);
 });
 
 test("the newest eligible record is reserved before older lexical pairs fill the selection", () => {
@@ -255,8 +321,8 @@ function short(text: string, persona: string, when = NOW, kind: "note" | "gotcha
 	return makeMemory({ term: "short", kind, text, persona, ttlHours: 48 }, when);
 }
 
-function long(text: string, when = NOW): MemoryEntry {
-	return makeMemory({ term: "long", kind: "note", text }, when);
+function long(text: string, when = NOW, kind: "note" | "gotcha" = "note"): MemoryEntry {
+	return makeMemory({ term: "long", kind, text }, when);
 }
 
 function projectLong(text: string, persona: string, when = NOW): MemoryEntry {

@@ -7,10 +7,10 @@ import { runtimeHarness } from "./setup/pi-runtime.ts";
 
 test("a failed host load restores the isolated agent-dir environment", async () => {
   const root = await mkdtemp(join(tmpdir(), "companion-failed-load-"));
-  const original = process.env.PI_AGENT_DIR;
+  const original = process.env.PI_CODING_AGENT_DIR;
   try {
     await assert.rejects(runtimeHarness(root, join(root, "absent.ts")));
-    assert.equal(process.env.PI_AGENT_DIR, original);
+    assert.equal(process.env.PI_CODING_AGENT_DIR, original);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

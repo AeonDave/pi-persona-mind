@@ -7,8 +7,8 @@ import { MAX_SESSION_NOTES, SESSION_NOTE_ENTRY_TYPE, replaySessionNotes, session
 
 export type SessionStorage = "session" | "memory";
 export interface SessionFailure { ok: false; reason: string }
-export type SessionWriteResult = SessionFailure | { ok: true; storage: SessionStorage; entry: SessionNote };
-export type SessionReadResult = SessionWriteResult;
+export type SessionReadResult = SessionFailure | { ok: true; storage: SessionStorage; entry: SessionNote };
+export type SessionWriteResult = SessionFailure | { ok: true; storage: SessionStorage; entry: SessionNote; created: boolean };
 export type SessionForgetResult = SessionFailure | { ok: true; storage: SessionStorage; removed: number };
 export interface SessionSnapshot { ok: boolean; notes: SessionNote[]; storage: SessionStorage; reason?: string }
 export interface SessionRecallResult { ok: boolean; storage: SessionStorage; reason?: string; hits: SessionNote[]; total: number; withheld: number; max: number }
@@ -17,7 +17,7 @@ export interface SessionMemory {
 	deactivate(): void;
 	isCurrent(ctx: ExtensionContext): boolean;
 	captureOwner(ctx: ExtensionContext): () => boolean;
-	remember(ctx: ExtensionContext, input: SessionNoteInput): SessionWriteResult;
+	remember(ctx: ExtensionContext, input: SessionNoteInput, options?: { reuseIdentical?: boolean }): SessionWriteResult;
 	recall(ctx: ExtensionContext, opts: { query?: string; max?: number }): SessionRecallResult;
 	read(ctx: ExtensionContext, id: string): SessionReadResult;
 	forget(ctx: ExtensionContext, id: string): SessionForgetResult;
@@ -42,12 +42,10 @@ export function createSessionMemory(pi: Pick<ExtensionAPI, "appendEntry">): Sess
 		try { return { owner: selected, replay: replaySessionNotes(noteData(selected.manager.getBranch()), noteData(selected.manager.getEntries())) }; }
 		catch { return undefined; }
 	}
-	function append(ctx: ExtensionContext, event: SessionNoteEvent): SessionFailure | { ok: true; storage: SessionStorage } {
-		const selected = state(ctx);
-		if (!selected) return failure("session note owner is unavailable");
-		if (selected.replay.error) return failure(selected.replay.error);
+	function append(ctx: ExtensionContext, selected: NonNullable<ReturnType<typeof state>>, event: SessionNoteEvent): SessionFailure | { ok: true; storage: SessionStorage } {
 		if (!sessionEventFits(selected.replay, event)) return failure("session note lifetime budget is full");
 		// No await separates owner validation and host append. Failed appends never mutate a cache.
+		if (current(ctx) !== selected.owner) return failure("session note owner is unavailable");
 		try { pi.appendEntry(SESSION_NOTE_ENTRY_TYPE, event); }
 		catch { return failure("host rejected the session note append"); }
 		return { ok: true, storage: selected.owner.file ? "session" : "memory" };
@@ -61,16 +59,21 @@ export function createSessionMemory(pi: Pick<ExtensionAPI, "appendEntry">): Sess
 		deactivate() { owner = undefined; },
 		isCurrent(ctx) { return current(ctx) !== undefined; },
 		captureOwner(ctx) { const captured = current(ctx); return () => captured !== undefined && current(ctx) === captured; },
-		remember(ctx, input) {
+		remember(ctx, input, options) {
 			const invalid = sessionNoteError(input);
 			if (invalid) return failure(invalid);
 			const selected = state(ctx);
 			if (!selected) return failure("session note owner is unavailable");
 			if (selected.replay.error) return failure(selected.replay.error);
+			const text = input.text.trim();
+			if (options?.reuseIdentical) {
+				const entry = selected.replay.notes.find((note) => note.kind === input.kind && note.text === text && note.source === input.source);
+				if (entry) return { ok: true, storage: selected.owner.file ? "session" : "memory", entry, created: false };
+			}
 			if (selected.replay.notes.length >= MAX_SESSION_NOTES) return failure(`session note limit reached (${MAX_SESSION_NOTES})`);
-			const entry: SessionNote = { id: `session:${randomUUID()}`, kind: input.kind, text: input.text.trim(), recordedAt: new Date().toISOString(), originSessionId: selected.owner.id, ...(input.source === undefined ? {} : { source: input.source }) };
-			const result = append(ctx, { version: 1, op: "save", note: entry });
-			return result.ok ? { ...result, entry } : result;
+			const entry: SessionNote = { id: `session:${randomUUID()}`, kind: input.kind, text, recordedAt: new Date().toISOString(), originSessionId: selected.owner.id, ...(input.source === undefined ? {} : { source: input.source }) };
+			const result = append(ctx, selected, { version: 1, op: "save", note: entry });
+			return result.ok ? { ...result, entry, created: true } : result;
 		},
 		snapshot(ctx) {
 			const selected = state(ctx);
@@ -99,9 +102,11 @@ export function createSessionMemory(pi: Pick<ExtensionAPI, "appendEntry">): Sess
 			return entry ? { ok: true, entry, storage: snapshot.storage } : failure("session note not found on the active branch");
 		},
 		forget(ctx, id) {
-			const existing = api.read(ctx, id);
-			if (!existing.ok) return existing;
-			const result = append(ctx, { version: 1, op: "forget", id });
+			const selected = state(ctx);
+			if (!selected) return failure("session note owner is unavailable");
+			if (selected.replay.error) return failure(selected.replay.error);
+			if (!selected.replay.notes.some((note) => note.id === id)) return failure("session note not found on the active branch");
+			const result = append(ctx, selected, { version: 1, op: "forget", id });
 			return result.ok ? { ...result, removed: 1 } : result;
 		},
 		injection(ctx, opts = {}) {

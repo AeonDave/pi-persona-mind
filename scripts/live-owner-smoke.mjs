@@ -20,7 +20,6 @@ const automatic = mode === "--auto";
 const offline = modelRef.startsWith("mind-auto-fixture/");
 const providerExtension = process.env.LIVE_PROVIDER_EXTENSION?.trim();
 if (providerExtension && !isAbsolute(providerExtension)) throw new Error("LIVE_PROVIDER_EXTENSION must be an absolute extension entry path");
-const { effortSigla } = await import(pathToFileURL(join(dirname(resolve(parentEntry)), "core", "leg-thinking.ts")).href);
 const originalAgentDir = getAgentDir();
 const originalEnv = { ...process.env };
 const originalArgv = [...process.argv];
@@ -199,8 +198,15 @@ export default function(pi) { pi.registerProvider(createFixture().provider); }
 		assert.equal(report.thinkingRequested, supervisorThinking, "the worker must inherit the native supervisor's actual effort");
 		assert.ok(report.usage.input + report.usage.output > 0, "the provider response must carry recorded usage");
 		const displayModel = modelRef.split("/").at(-1).replace(/^claude-/, "");
-		const effortTag = effortSigla(supervisorThinking);
-		const workerWidget = widgets.find((text) => /mind · /.test(text) && text.includes(displayModel) && (!effortTag || text.includes(` · ${effortTag}`)));
+		const workerLabel = `mind · ${displayModel} · `;
+		const observedEffort = report.thinkingEffective && report.thinkingEffective !== supervisorThinking
+			? `${supervisorThinking}→${report.thinkingEffective}` : undefined;
+		const workerWidget = widgets.find((text) => text.split("\n").some((row) => {
+			const labelIndex = row.indexOf(workerLabel);
+			if (labelIndex < 0) return false;
+			const [effort] = row.slice(labelIndex + workerLabel.length).split(/\s+/, 1);
+			return effort === supervisorThinking || effort === observedEffort;
+		}));
 		assert.ok(workerWidget, "the real worker must appear in the native agent widget with its selected model and effort");
 		assert.equal(starts, 1, "maintenance must not wake a second foreground turn");
 		assert.equal(settled, 1, "the foreground trigger must reach native agent_settled once");
@@ -210,10 +216,23 @@ export default function(pi) { pi.registerProvider(createFixture().provider); }
 		const proposalBeforeSettlement = proposals.length === 1 && entries.indexOf(proposals[0]) < settlementIndex;
 		const after = await ctx.executeTool("memory", { action: "optimize", mode: "inspect", target: "persona", max: 100 });
 		assert.equal(after.isError, false);
-		const history = await ctx.executeTool("memory", { action: "optimize", mode: "history", target: "persona", max: 20 });
+		const history = await ctx.executeTool("memory", { action: "history", target: "persona", max: 20 });
 		assert.equal(history.isError, false, `persona optimization history could not be inspected: ${JSON.stringify(history)}`);
-		const receipts = history.result?.details?.receipts;
-		assert.ok(Array.isArray(receipts), "persona optimization history must expose its retained receipts");
+		const receiptSummaries = history.result?.details?.receipts;
+		assert.ok(Array.isArray(receiptSummaries), "persona optimization history must list its retained receipts");
+		const receipts = [];
+		for (const { receiptId, state, origin } of receiptSummaries) {
+			assert.equal(origin, "optimization");
+			const read = await ctx.executeTool("memory", { action: "history", target: "persona", receiptId });
+			assert.equal(read.isError, false, `persona optimization receipt could not be inspected: ${JSON.stringify(read)}`);
+			const detail = read.result?.details;
+			assert.equal(typeof detail?.page, "string");
+			assert.equal(detail.nextOffset, undefined, "the two small fixture facts fit in one receipt page");
+			const receipt = JSON.parse(detail.page);
+			assert.equal(receipt.receiptId, receiptId);
+			assert.equal(receipt.state, state);
+			receipts.push(receipt);
+		}
 		const outcome = assertLiveAutoOutcome({ cards, notifications, proposals: proposals.map((entry) => entry.data), proposalBeforeSettlement, workerOutput: report.body, before: before.result.details, after: after.result.details, receipts });
 		if (outcome === "applied") {
 			const source = before.result.details.entries;

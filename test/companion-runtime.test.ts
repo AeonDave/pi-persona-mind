@@ -15,7 +15,7 @@ test("native Pi keeps Mind inactive without a loaded companion, including direct
     h = await runtimeHarness(root, fileURLToPath(new URL("../src/index.ts", import.meta.url)), [], { companion: false });
     await h.bind();
     let system = "";
-    h.faux.setResponses([(context) => { system = JSON.stringify(context.messages.filter((message) => message.role === "system")); return fauxAssistantMessage("Acknowledged."); }]);
+    h.faux.setResponses([(context) => { system = JSON.stringify(context.messages); return fauxAssistantMessage("Acknowledged."); }]);
     await h.session.prompt("Remember that the missing companion must not save this fact.", { source: "interactive" });
     assert.doesNotMatch(system, /<persona-mind|<session-notes>/);
     assert.ok(!h.session.getActiveToolNames().includes("memory"));

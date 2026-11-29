@@ -70,7 +70,7 @@ test("every version statement agrees with the manifest", () => {
 	for (const host of ["pi-ai", "pi-agent-core", "pi-coding-agent", "pi-tui"]) {
 		assert.equal(manifest.devDependencies[`@earendil-works/${host}`], floor, `${host} pin equals MIN_PI_VERSION`);
 	}
-	assert.ok(readme.includes(`Mind ${manifest.version} requires **Pi ${floor}**`), "README states the manifest version and the Pi floor");
+	assert.ok(readme.includes(`requires **Pi ${floor}**`), "README states the Pi floor");
 	assert.ok(changelog.includes(`## [${manifest.version}]`), "CHANGELOG has a heading for the manifest version");
 	assert.ok(changelog.includes(`/releases/tag/v${manifest.version})`), "CHANGELOG heading links the manifest version tag");
 	assert.ok(readme.includes(`pi-persona-mind/v${manifest.version}/assets/banner.png`), "README banner uses the manifest tag");

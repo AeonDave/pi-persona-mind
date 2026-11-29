@@ -74,10 +74,11 @@ test("sanitizePersona disambiguates Windows device basenames even when an extens
 	assert.notEqual(sanitizePersona("con.txt"), sanitizePersona("CON.txt"));
 });
 
-test("preferredAgentDir mirrors pi-persona's raw `PI_AGENT_DIR || getAgentDir()` (no trim, avoids desync)", () => {
-	assert.equal(preferredAgentDir("/explicit", { PI_AGENT_DIR: "/env" }), "/explicit");
+test("preferredAgentDir uses the Persona alias only when Pi has no explicit profile", () => {
+	assert.equal(preferredAgentDir("/explicit", { PI_AGENT_DIR: "/env", PI_CODING_AGENT_DIR: "/native" }), "/explicit");
+	assert.equal(preferredAgentDir(undefined, { PI_AGENT_DIR: "/env", PI_CODING_AGENT_DIR: "/native" }), undefined);
 	assert.equal(preferredAgentDir(undefined, { PI_AGENT_DIR: "/env" }), "/env");
-	// pi-persona uses the raw value with a truthiness check — so does the mind, to resolve to the same dir.
+	assert.equal(preferredAgentDir(undefined, { PI_AGENT_DIR: "/env", PI_CODING_AGENT_DIR: "" }), "/env");
 	assert.equal(preferredAgentDir(undefined, { PI_AGENT_DIR: "  /padded/dir  " }), "  /padded/dir  ");
 	assert.equal(preferredAgentDir(undefined, { PI_AGENT_DIR: "" }), undefined);
 	assert.equal(preferredAgentDir(undefined, {}), undefined);

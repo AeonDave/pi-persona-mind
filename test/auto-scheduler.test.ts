@@ -2,10 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { AutoOptimizeScheduler, AUTO_COOLDOWN_MS, AUTO_INPUT_TOKEN_THRESHOLD, formatAutoInputSkip, type AutoAttempt, type AutoOptimizeOwner } from "../src/extension/auto-optimize.ts";
 import { autoOptimizeTarget } from "../src/extension/auto-optimize-session.ts";
-import { selectAutoInput, type AutoOptimizeTarget } from "../src/core/auto-optimize.ts";
+import { inspectAutoReviewPage, selectAutoInput, type AutoOptimizeTarget, type AutoReviewCursor, type AutoReviewSnapshot } from "../src/core/auto-optimize.ts";
 import type { MindWorkerResult } from "../src/extension/mind-worker.ts";
 import { makeMemory, type MemoryEntry } from "../src/core/memory.ts";
-import type { OptimizeInspection, OptimizeTarget } from "../src/core/optimize.ts";
+import { MAX_OPTIMIZE_ENTRIES, type OptimizeInspection, type OptimizeTarget } from "../src/core/optimize.ts";
 
 function deferred<T>() {
 	let resolve!: (value: T) => void;
@@ -34,7 +34,6 @@ function fixture(options: {
 	admissionRefusesTarget?: AutoOptimizeTarget;
 	inspectionRefusesTarget?: AutoOptimizeTarget;
 	inspectionFailsTarget?: AutoOptimizeTarget;
-	latestSnapshotMismatch?: boolean;
 	allowedTargets?: readonly AutoOptimizeTarget[];
 	entriesByTarget?: Partial<Record<AutoOptimizeTarget, MemoryEntry[]>>;
 	recordAttempt?: (attempt: AutoAttempt) => void;
@@ -73,21 +72,15 @@ function fixture(options: {
 	const tasks: string[] = [];
 	let plan: { target: OptimizeTarget; before: MemoryEntry[]; after: MemoryEntry } | undefined;
 	const optimizer = {
-		inspect: async (target: OptimizeTarget, inspectOptions: { max?: number; offset?: number } = {}): Promise<OptimizeInspection | { ok: false; reason: string }> => {
+		inspectReviewPage: async (target: AutoOptimizeTarget, cursor: AutoReviewCursor): Promise<AutoReviewSnapshot | { ok: false; reason: string }> => {
 			inspected.push(target);
 			if (options.inspectGate && inspected.length === 1) await options.inspectGate;
 			if (options.inspectFailsAfterGate && inspected.length === 1) throw new Error("inspection interrupted");
 			if (options.inspectionFailsTarget === target) throw new Error("inspection failed");
 			if (options.inspectionRefusesTarget === target) return { ok: false, reason: "inspection refused" };
 			const actualTarget = options.wrongInspectTarget ? target === "persona" ? "project" : "persona" : target;
-			const all = actualTarget === "shared" ? [] : entriesByTarget[actualTarget];
-			const offset = inspectOptions.offset ?? 0;
-			const max = inspectOptions.max ?? 100;
-			inspectCalls.push({ target, offset, max });
-			const entries = [...all].sort((a, b) => Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt) || a.id.localeCompare(b.id)).slice(offset, offset + max);
-			const nextOffset = offset + entries.length;
-			const fingerprint = options.latestSnapshotMismatch && offset === 0 && inspectCalls.length > 1 ? `changed:${actualTarget}` : `snapshot:${actualTarget}`;
-			return { ok: true, target: actualTarget, fingerprint, entries, total: all.length, withheld: 0, candidates: [], offset, matched: all.length, ...(nextOffset < all.length ? { nextOffset } : {}) };
+			inspectCalls.push({ target, offset: cursor.offset, max: MAX_OPTIMIZE_ENTRIES });
+			return inspectAutoReviewPage(entriesByTarget[actualTarget], `snapshot:${actualTarget}`, actualTarget, "dev", now, cursor);
 		},
 		preview: async ({ target, operations }: { target?: OptimizeTarget; fingerprint: string; operations: Array<{ sourceIds: string[]; kind: MemoryEntry["kind"]; text: string }> }) => {
 			events.push("preview");
@@ -220,8 +213,8 @@ test("released or revoked knowledge reviews cannot settle, retry, or release a n
 
 test("completed knowledge review suppresses its semantic digest across owner restore", async () => {
 	const f = fixture();
-	const inspected = await f.owner.optimizer().inspect("persona"); assert.ok(inspected.ok);
-	const input = selectAutoInput(inspected, f.owner.persona); assert.ok(input);
+	const inspected = await f.owner.optimizer().inspectReviewPage("persona", { offset: 0, withinPage: 0 }); assert.ok("inspection" in inspected);
+	const input = selectAutoInput(inspected.inspection, f.owner.persona); assert.ok(input);
 	const lease = f.scheduler.reserveReview("persona"); assert.ok(lease);
 	lease.launched(input.digest); lease.settled(); lease.release();
 	f.scheduler.activate(f.owner); f.advance(); f.scheduler.tokensUsed(AUTO_INPUT_TOKEN_THRESHOLD);
@@ -685,16 +678,6 @@ test("plan cleanup failure preserves completed batch receipts and releases the s
 	await f.scheduler.join();
 });
 
-test("explicit older-page snapshot mismatch reports a terminal result", async () => {
-	const entries = Array.from({ length: 100 }, (_, index) => makeMemory({ term: "long", kind: "note", text: `Foreign row ${index}`, persona: "other" }, 2_000_000 - index));
-	entries.push(makeMemory({ term: "long", kind: "note", text: "Owned row on older page", persona: "dev" }, 1_000_000));
-	const f = fixture({ allowedTargets: ["persona"], entriesByTarget: { persona: entries }, latestSnapshotMismatch: true });
-	f.scheduler.startExplicit("persona"); await f.scheduler.join();
-	f.scheduler.startExplicit("persona"); await f.scheduler.join();
-	assert.match(f.reports.at(-1)?.body ?? "", /store changed during bounded inspection/);
-	assert.doesNotMatch(f.reports.at(-1)?.body ?? "", /waiting for the next settled event/);
-});
-
 test("explicit cancellation or owner change suppresses late apply and report without automatic retry", async () => {
 	const f = fixture({ cancelCompletes: false });
 	assert.equal(f.scheduler.startExplicit("persona"), true);
@@ -724,6 +707,19 @@ test("twenty rapid memory writes coalesce into one first review; a settled diges
 	assert.equal(f.launches(), 1); assert.equal(f.applied(), 0);
 });
 
+test("automatic review admits an older compatible pair when the newest prevents both from fitting", async () => {
+	const newest = makeMemory({ term: "long", kind: "gotcha", text: "n".repeat(8_000), persona: "dev" }, 1_000_002);
+	const first = makeMemory({ term: "long", kind: "note", text: "a".repeat(8_000), persona: "dev" }, 1_000_001);
+	const second = makeMemory({ term: "long", kind: "note", text: "b".repeat(8_000), persona: "dev" }, 1_000_000);
+	const f = fixture({ allowedTargets: ["persona"], entriesByTarget: { persona: [newest, first, second] } });
+	f.scheduler.memoryAdded("persona"); f.scheduler.settled(); await f.fire();
+	assert.equal(f.launches(), 1);
+	const { entries } = JSON.parse(f.tasks[0]!.split("\n").at(-1)!) as { entries: MemoryEntry[] };
+	assert.deepEqual(entries, [first, second]);
+	f.finish('{"operations":[]}'); await f.scheduler.join();
+	assert.deepEqual(f.attempts.map(({ state }) => state), ["started", "settled"]);
+});
+
 test("successive explicit no-op reviews rotate windows, while cancellation does not advance", async () => {
 	const entries = Array.from({ length: 235 }, (_, index) => makeMemory({ term: "long", kind: "note", text: `Owned record ${index} has enough distinct content for bounded review.`, persona: "dev" }, 2_000_000 - index));
 	const f = fixture({ allowedTargets: ["persona"], entriesByTarget: { persona: entries } });
@@ -745,19 +741,19 @@ test("successive explicit no-op reviews rotate windows, while cancellation does 
 	f.scheduler.interrupt(); f.finish('{"operations":[]}'); await f.scheduler.join();
 });
 
-test("no-work pages advance to older records, then activation resets coverage for the new scope", async () => {
-	const entries = Array.from({ length: 100 }, (_, index) => makeMemory({ term: "long", kind: "note", text: `Foreign owner fact ${index}`, persona: index === 99 ? "dev" : "other" }, 2_000_000 - index));
-	const newestOwnedId = entries[99]!.id;
-	entries.push(...Array.from({ length: 50 }, (_, index) => makeMemory({ term: "long", kind: "note", text: `Current owner fact ${index}`, persona: "dev" }, 1_000_000 - index)));
+test("owned records reach the first bounded page despite a newer foreign prefix, and activation resets coverage", async () => {
+	const foreign = Array.from({ length: 100 }, (_, index) => makeMemory({ term: "long", kind: "note", text: `Foreign owner fact ${index}`, persona: "other" }, 2_000_000 - index));
+	const owned = Array.from({ length: 150 }, (_, index) => makeMemory({ term: "long", kind: "note", text: `Current owner fact ${index}`, persona: "dev" }, 1_000_000 - index));
+	const entries = [...foreign, ...owned];
 	const f = fixture({ allowedTargets: ["persona"], entriesByTarget: { persona: entries } });
-	f.scheduler.memoryAdded("persona"); f.scheduler.settled(); await f.fire(); await f.scheduler.join();
-	assert.equal(f.launches(), 0, "a single short owned row is an intentional no-work page");
-	f.advance(); f.scheduler.memoryAdded("persona"); f.scheduler.settled(); await f.fire();
-	assert.ok(f.inspectCalls.some((call) => call.offset === 100 && call.max === 100));
-	assert.equal(f.launches(), 1, "the next trigger reaches older owned records after a no-work page");
-	const payload = JSON.parse(f.tasks[0]!.split("\n").at(-1)!) as { entries: MemoryEntry[] };
-	assert.ok(payload.entries.some((entry) => entry.id === newestOwnedId), "the latest eligible owner row stays admitted when reviewing an older page");
-	f.finish('{"operations":[]}'); await f.scheduler.join();
+	for (let pass = 0; pass < 11; pass++) {
+		f.advance(); f.scheduler.tokensUsed(AUTO_INPUT_TOKEN_THRESHOLD); f.scheduler.memoryAdded("persona"); f.scheduler.settled(); await f.fire();
+		const payload = JSON.parse(f.tasks[pass]!.split("\n").at(-1)!) as { entries: MemoryEntry[] };
+		assert.equal(payload.entries[0]?.id, owned[0]!.id);
+		assert.ok(payload.entries.every((record) => record.persona === "dev"));
+		f.finish('{"operations":[]}'); await f.scheduler.join();
+	}
+	assert.ok(f.inspectCalls.some((call) => call.offset === 100));
 	f.scheduler.activate(f.owner); f.scheduler.memoryAdded("persona"); f.scheduler.tokensUsed(AUTO_INPUT_TOKEN_THRESHOLD); f.advance(); f.scheduler.settled(); await f.fire();
 	assert.equal(f.inspectCalls.at(-1)?.offset, 0, "a replacement activation starts coverage at the first page");
 	f.finish('{"operations":[]}'); await f.scheduler.join();
@@ -786,6 +782,27 @@ test("admitted passes rotate beyond 12 rows and 100-row pages while new entries 
 	assert.ok(visited.has(oldestId), "the oldest eligible fact eventually reaches a worker");
 	assert.equal(f.events.includes("cancel"), false, "completed receipts remain settled and are not cancelled by cursor advancement");
 });
+
+test("large batches of fresh writes cannot outrun the rotation over older eligible records", async () => {
+	const original = Array.from({ length: 235 }, (_, index) => makeMemory({ term: "long", kind: "note", text: `Original deployment convention ${index}.` }, 1_000_000 - index));
+	const f = fixture({ allowedTargets: ["persona"], entriesByTarget: { persona: [...original] } });
+	const visited = new Set<string>();
+	for (let pass = 0; pass < 31; pass++) {
+		for (let write = 0; write < 20; write++) {
+			const index = pass * 20 + write;
+			f.entries.push(makeMemory({ term: "long", kind: "note", text: `New rollout convention ${index}.` }, 2_000_000 + index));
+			f.scheduler.memoryAdded("persona");
+		}
+		f.advance(); f.scheduler.tokensUsed(AUTO_INPUT_TOKEN_THRESHOLD); f.scheduler.settled(); await f.fire();
+		assert.equal(f.launches(), pass + 1, "each new burst gets one eligible bounded review");
+		const payload = JSON.parse(f.tasks.at(-1)!.split("\n").at(-1)!) as { entries: MemoryEntry[] };
+		assert.equal(payload.entries[0]?.id, f.entries.at(-1)?.id, "the current newest eligible record remains pinned");
+		for (const entry of payload.entries) visited.add(entry.id);
+		f.finish('{"operations":[]}'); await f.scheduler.join();
+	}
+	assert.equal(original.filter(({ id }) => visited.has(id)).length, original.length);
+	assert.equal(f.inspectCalls.length, 31, "the pinned newest record and page share one inspection per pass");
+});
 test("later reviews require one million main input tokens plus dirty memory; usage alone never dirties a tier", async () => {
 	const f = fixture(); assert.equal(AUTO_INPUT_TOKEN_THRESHOLD, 1_000_000);
 	f.scheduler.tokensUsed(AUTO_INPUT_TOKEN_THRESHOLD); f.scheduler.tokensUsed(NaN); f.scheduler.settled();
@@ -804,6 +821,34 @@ test("busy/queued foreground work prevents admission, and off cancels a real wor
 	const f = fixture(); f.scheduler.memoryAdded("persona"); f.setIdle(false); f.scheduler.settled(); assert.equal(f.pending(), 0);
 	f.setIdle(true); f.scheduler.settled(); await f.fire(); f.scheduler.setEnabled(false); await f.scheduler.join();
 	assert.ok(f.events.includes("cancel")); assert.equal(f.applied(), 0); assert.match(f.scheduler.status(), /off/i);
+});
+
+test("a foreground settlement during cancellation is honored once the old worker releases its slot", async () => {
+	const f = fixture({ cancelCompletes: false });
+	f.scheduler.memoryAdded("persona"); f.scheduler.settled(); await f.fire();
+	assert.equal(f.launches(), 1);
+	f.scheduler.interrupt();
+	f.setIdle(false);
+	f.setIdle(true); f.scheduler.settled();
+	assert.equal(f.pending(), 0, "no timer while cancellation is still draining");
+	f.finish({ status: "stopped", ok: false, output: "" }); await f.scheduler.join();
+	assert.deepEqual(f.delays(), [AUTO_COOLDOWN_MS], "the settled foreground turn already authorized the timer");
+	f.advance(); await f.fire();
+	assert.equal(f.launches(), 2);
+	assert.equal(f.maxActiveWorkers(), 1);
+	f.finish('{"operations":[]}'); await f.scheduler.join();
+});
+
+test("another input revokes a deferred settlement before the cancelled worker releases its slot", async () => {
+	const f = fixture({ cancelCompletes: false });
+	f.scheduler.memoryAdded("persona"); f.scheduler.settled(); await f.fire();
+	f.scheduler.interrupt(); f.scheduler.settled();
+	f.scheduler.interrupt();
+	f.finish({ status: "stopped", ok: false, output: "" }); await f.scheduler.join();
+	assert.equal(f.pending(), 0);
+	f.scheduler.settled();
+	assert.deepEqual(f.delays(), [AUTO_COOLDOWN_MS]);
+	f.scheduler.stop();
 });
 test("automatic proposal report contains full before/after evidence and precedes apply", async () => {
 	const f = fixture({ applyWarning: "durable receipt remains prepared because history finalization failed" }); const output = JSON.stringify({ operations: [{ sourceIds: f.entries.map((e) => e.id), kind: "convention", text: "Persona prefers concise sentences and explicit examples." }] });

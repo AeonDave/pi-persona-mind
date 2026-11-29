@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,6 +10,47 @@ import { Type } from "typebox";
 import { runtimeHarness } from "./setup/pi-runtime.ts";
 
 const entry = fileURLToPath(new URL("../src/index.ts", import.meta.url));
+
+test("real Pi: native profile owns Mind settings and storage when PI_AGENT_DIR points elsewhere", { timeout: 30_000 }, async () => {
+  const root = await mkdtemp(join(tmpdir(), "mind-native-profile-"));
+  const otherProfile = join(root, "other-profile");
+  const previousAlias = process.env.PI_AGENT_DIR;
+  let h: Awaited<ReturnType<typeof runtimeHarness>> | undefined;
+  try {
+    const savedSettings = (capture: string) => JSON.stringify({ version: 1, preferences: { mindCapture: capture }, personas: {} });
+    const nativeProfile = join(root, "agent", "persona");
+    await mkdir(join(otherProfile, "persona"), { recursive: true });
+    await writeFile(join(otherProfile, "persona", "settings.json"), savedSettings("off"));
+    await mkdir(nativeProfile, { recursive: true });
+    await writeFile(join(nativeProfile, "settings.json"), savedSettings("prompt"));
+    process.env.PI_AGENT_DIR = otherProfile;
+    h = await runtimeHarness(root, entry);
+    await h.bind();
+    await h.session.prompt("/mind doctor");
+    const doctor = JSON.stringify(h.session.sessionManager.getEntries());
+    assert.match(doctor, /capture: prompt/);
+    assert.doesNotMatch(doctor, /other-profile/);
+    assert.equal(h.faux.state.callCount, 0);
+
+    h.session.setActiveToolsByName(["memory"]);
+    const memoryText = "The native profile owns this offline qualification fact.";
+    h.faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("memory", { action: "remember", term: "long", scope: "shared", kind: "note", text: memoryText }), { stopReason: "toolUse" }),
+      fauxAssistantMessage("Saved."),
+    ]);
+    await h.session.prompt("Save the profile marker.", { source: "interactive" });
+    const outcome = h.session.messages.filter((message) => message.role === "toolResult").find((message) => message.toolName === "memory");
+    assert.equal(outcome?.isError, false, JSON.stringify(outcome));
+    const storagePath = join(h.agentDir, "persona-mind", "memory", "ltm", "_shared.json");
+    assert.ok((await readFile(storagePath, "utf8")).includes(memoryText));
+    await assert.rejects(access(join(otherProfile, "persona-mind")), { code: "ENOENT" });
+  } finally {
+    await h?.dispose();
+    if (previousAlias === undefined) delete process.env.PI_AGENT_DIR;
+    else process.env.PI_AGENT_DIR = previousAlias;
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test("real Pi: a newly overdue backlog alarm is displayed once without another model turn", { timeout: 30_000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), "mind-native-live-wake-"));
@@ -88,7 +129,7 @@ test("real Pi: AUTO capture is a session note and does not cross into a new sess
     assert.ok(h.session.getAllTools().some((tool) => tool.name === "backlog"));
     let injected = "";
     h.faux.setResponses([(context) => {
-      injected = JSON.stringify(context.messages.filter((message) => message.role === "system"));
+      injected = JSON.stringify(context.messages.filter((message) => message.role === "user" && JSON.stringify(message.content).includes("[Mind reference data")));
       return fauxAssistantMessage("Captured.");
     }]);
     await h.session.prompt("Remember that I prefer small, reviewable changes.", { source: "interactive" });
@@ -102,7 +143,7 @@ test("real Pi: AUTO capture is a session note and does not cross into a new sess
     h = await runtimeHarness(root, entry);
     await h.bind();
     h.faux.setResponses([(context) => {
-      assert.doesNotMatch(JSON.stringify(context.messages.filter((message) => message.role === "system")), /small, reviewable changes/);
+      assert.doesNotMatch(JSON.stringify(context.messages.filter((message) => message.role === "user" && JSON.stringify(message.content).includes("[Mind reference data"))), /small, reviewable changes/);
       return fauxAssistantMessage("The new session has no inherited session note.");
     }]);
     await h.session.prompt("What conventions apply?", { source: "interactive" });

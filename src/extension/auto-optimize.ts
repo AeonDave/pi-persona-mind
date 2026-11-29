@@ -1,5 +1,5 @@
 /** Event-driven maintenance: one visible Persona worker, bounded evidence, existing CAS writes. */
-import { buildAutoPrompt, parseAutoProposal, selectAutoInputPage, type AutoInputPage, type AutoInputSkipReason, type AutoOptimizeTarget } from "../core/auto-optimize.ts";
+import { buildAutoPrompt, parseAutoProposal, selectAutoInputPage, type AutoInputPage, type AutoInputSkipReason, type AutoOptimizeTarget, type AutoReviewCursor, type AutoReviewSnapshot } from "../core/auto-optimize.ts";
 import type { MemoryOptimizer } from "../core/optimize-service.ts";
 import type { MindWorkerAdmission, MindWorkerResult } from "./mind-worker.ts";
 import type { OptimizeFailure, OptimizeInspection, OptimizePlan } from "../core/optimize.ts";
@@ -15,8 +15,7 @@ export const WORKER_WAIT_RELEASED: MindWorkerResult = { status: "stopped", ok: f
 /** Receipts a restart restores per owner; the in-memory mirror keeps the same window. */
 const ATTEMPT_HISTORY = 64;
 type Target = AutoOptimizeTarget;
-type Optimizer = Pick<MemoryOptimizer, "inspect" | "preview" | "apply" | "invalidate">;
-interface CoverageCursor { offset: number; withinPage: number }
+type Optimizer = Pick<MemoryOptimizer, "inspectReviewPage" | "preview" | "apply" | "invalidate">;
 export interface AutoAttempt { digest: string; at: number; state: "started" | "settled"; target?: Target; explicit?: true }
 /** Parent-held single-flight lease spanning evidence, worker, preview and user apply. */
 export interface ReviewReservation {
@@ -53,8 +52,8 @@ export class AutoOptimizeScheduler {
 	private pending = new Set<Target>();
 	private retryTargets = new Set<Target>();
 	/** The launch cursor is known only in memory; a restored retry has no verifiable position. */
-	private retryAttempts = new Map<Target, { digest: string; at: number; cursor?: CoverageCursor }>();
-	private cursors = new Map<Target, CoverageCursor>();
+	private retryAttempts = new Map<Target, { digest: string; at: number; cursor?: AutoReviewCursor }>();
+	private cursors = new Map<Target, AutoReviewCursor>();
 	private inputTokens = 0;
 	private seen = new Set<string>();
 	/** Receipts as a restart would load them: parking is derived from these, never from enabled or retry state. */
@@ -65,7 +64,7 @@ export class AutoOptimizeScheduler {
 	private disabledGeneration = 0;
 	private timer: (() => void) | undefined;
 	private timerGeneration = 0;
-	private running: { optimizer: Optimizer; cancel?: () => void; retryTarget?: Target; explicit?: boolean; parkOnInterrupt?: string } | undefined;
+	private running: { optimizer: Optimizer; generation: number; settledGeneration?: number; cancel?: () => void; retryTarget?: Target; explicit?: boolean; parkOnInterrupt?: string } | undefined;
 	private review: { target: Target; attempt?: { digest: string; at: number }; settled: boolean } | undefined;
 	private work: Promise<void> = Promise.resolve();
 	private last = "waiting for new memory";
@@ -137,7 +136,14 @@ export class AutoOptimizeScheduler {
 	tokensUsed(mainInputTokens: number): void { if (this.owner && Number.isSafeInteger(mainInputTokens) && mainInputTokens > 0) this.inputTokens = Math.min(AUTO_INPUT_TOKEN_THRESHOLD, this.inputTokens + mainInputTokens); }
 	settled(): void {
 		const owner = this.owner;
-		if (!this.enabled || !owner || !this.safeCurrent(owner) || !owner.idle() || this.running || this.review || this.timer || !this.pending.size) return;
+		if (!this.enabled || !owner || !this.safeCurrent(owner) || !this.safeIdle(owner)) return;
+		if (this.running) {
+			// The foreground can settle before a cancelled worker or inspection releases its slot.
+			// Retain that edge only while it belongs to the latest generation.
+			if (this.running.generation !== this.generation) this.running.settledGeneration = this.generation;
+			return;
+		}
+		if (this.review || this.timer || !this.pending.size) return;
 		const tokenReady = this.lastAttempt === -Infinity || this.inputTokens >= AUTO_INPUT_TOKEN_THRESHOLD;
 		const eligiblePending = [...this.pending].some((target) => this.allows(owner, target) && (this.retryTargets.has(target) || tokenReady));
 		if (!eligiblePending) return;
@@ -230,9 +236,9 @@ export class AutoOptimizeScheduler {
 	 * (rotation moved, or a restore that cannot know the position) it stays owed, not pending:
 	 * the next dirty trigger for the tier may use it, and any launch on the tier consumes it.
 	 */
-	private skipRetryWindow(target: Target, cursor: CoverageCursor): void {
+	private skipRetryWindow(target: Target, cursor: AutoReviewCursor): void {
 		const launchedAt = this.retryAttempts.get(target)?.cursor;
-		const ownWindow = launchedAt?.offset === cursor.offset && launchedAt.withinPage === cursor.withinPage;
+		const ownWindow = launchedAt === cursor;
 		if (this.retryTargets.has(target) && !ownWindow) return;
 		this.retryAttempts.delete(target);
 		this.retryTargets.delete(target);
@@ -254,14 +260,14 @@ export class AutoOptimizeScheduler {
 			try { owner.report(qualifyTargets ? `Mind optimization result — ${targets[0]}` : "Mind optimization result", body); } catch { /* owner reporting is best-effort */ }
 			return;
 		}
-		const running: NonNullable<AutoOptimizeScheduler["running"]> = { optimizer, explicit };
+		const running: NonNullable<AutoOptimizeScheduler["running"]> = { optimizer, generation, explicit };
 		// Latched, so a second wait in the same run (cancel-then-join) also returns once released.
 		let releaseWorkerWait!: () => void;
 		const workerWaitReleased = new Promise<MindWorkerResult>((resolve) => { releaseWorkerWait = () => resolve(WORKER_WAIT_RELEASED); });
 		this.workerReleases.add(releaseWorkerWait);
 		let attemptRecorded = false;
 		let unsettledTarget: Target | undefined;
-		let nextCursor: CoverageCursor | undefined;
+		let nextCursor: AutoReviewCursor | undefined;
 		let retryRequiresSettled = false;
 		let activeTarget: Target | undefined;
 		const report = (target: Target, title: string, body: string, summary?: string, stopped = false, attention = stopped): boolean => {
@@ -288,20 +294,9 @@ export class AutoOptimizeScheduler {
 				if (!explicit && !retry && !tokenReady) continue;
 				if (!explicit) this.pending.delete(target);
 				const cursor = this.cursors.get(target) ?? { offset: 0, withinPage: 0 };
-				let inspection: OptimizeInspection | OptimizeFailure;
-				let newestInspection: OptimizeInspection | undefined;
+				let snapshot: AutoReviewSnapshot | OptimizeFailure;
 				try {
-					inspection = await optimizer.inspect(target, { max: 100, offset: cursor.offset });
-					if (inspection.ok && cursor.offset > 0) {
-						const latest = await optimizer.inspect(target, { max: 100, offset: 0 });
-						if (latest.ok && latest.target === target && latest.fingerprint === inspection.fingerprint) newestInspection = latest;
-						else {
-							if (mayRetry()) this.pending.add(target);
-							this.last = explicit ? "store changed during bounded inspection; the selected window was not reviewed" : "store changed during bounded inspection; waiting for the next settled event";
-							if (explicit) report(target, "Mind optimization result", `Bounded review stopped before worker admission: ${this.last}.`, "inspection snapshot changed; no worker started", true);
-							return;
-						}
-					}
+					snapshot = await optimizer.inspectReviewPage(target, cursor);
 				} catch {
 					if (!current()) {
 						if (mayRetry()) this.pending.add(target);
@@ -318,22 +313,23 @@ export class AutoOptimizeScheduler {
 					if (mayRetry()) this.pending.add(target);
 					return;
 				}
-				if (!inspection.ok) {
+				if ("ok" in snapshot) {
 					this.last = "store inspection refused; see /mind doctor";
 					if (explicit) report(target, "Mind optimization result", `Bounded review stopped before worker admission: ${this.last}.`, "inspection refused; no worker started", true);
 					if (explicit) return;
 					continue;
 				}
+				const { inspection, newest, nextBefore } = snapshot;
 				if (inspection.target !== target) {
 					this.last = "store inspection returned a different tier; no worker started";
 					if (explicit) report(target, "Mind optimization result", `Bounded review stopped before worker admission: ${this.last}.`, "inspection returned the wrong target; no worker started", true);
 					if (explicit) return;
 					continue;
 				}
-				const page = selectAutoInputPage(inspection, owner.persona, cursor.withinPage, newestInspection);
+				const page = selectAutoInputPage(inspection, owner.persona, cursor.withinPage, { ...(newest ? { newest } : {}), ...(cursor.order ? { order: cursor.order } : {}) });
 				nextCursor = page.pageComplete
-					? { offset: inspection.nextOffset ?? 0, withinPage: 0 }
-					: { offset: cursor.offset, withinPage: page.nextRotation };
+					? { offset: inspection.nextOffset ?? 0, withinPage: 0, ...(nextBefore ? { before: nextBefore } : {}) }
+					: { offset: cursor.offset, withinPage: page.nextRotation, order: page.order, ...(nextBefore ? { nextBefore } : {}) };
 				const input = page.input;
 				if (!input) {
 					if (explicit) this.retryTargets.delete(target);
@@ -514,19 +510,19 @@ export class AutoOptimizeScheduler {
 			}
 			// One actual attempt may leave other dirty tiers pending; they need the input floor
 			// and cooldown. Only the same interrupted tier bypasses the token floor.
-			if (!explicit && attemptRecorded && this.pending.size > 0 && current() && !retryRequiresSettled) this.settled();
+			if (running.settledGeneration === this.generation || (!explicit && attemptRecorded && current() && !retryRequiresSettled)) this.settled();
 		}
 	}
 }
 
-export function formatAutoInputSkip(target: Target, inspection: OptimizeInspection, page: Extract<AutoInputPage, { reason: AutoInputSkipReason }>): string {
+export function formatAutoInputSkip(target: Target, inspection: OptimizeInspection, page: Pick<Extract<AutoInputPage, { reason: AutoInputSkipReason }>, "reason" | "eligibleCount" | "nextRotation" | "pageComplete">): string {
 	const offset = Number.isSafeInteger(inspection.offset) && inspection.offset >= 0 ? inspection.offset : 0;
 	const returned = Array.isArray(inspection.entries) ? inspection.entries.length : 0;
 	const matched = Number.isSafeInteger(inspection.matched) && inspection.matched >= 0 ? inspection.matched : 0;
 	const total = Number.isSafeInteger(inspection.total) && inspection.total >= 0 ? inspection.total : 0;
 	const eligible = Number.isSafeInteger(page.eligibleCount) && page.eligibleCount >= 0 ? page.eligibleCount : 0;
-	const coverage = page.pageComplete ? "candidate page covered" : `within-page rotation continues at ${page.nextRotation}`;
-	const morePages = inspection.nextOffset === undefined ? "" : `; further inspection page starts at ${inspection.nextOffset}`;
+	const coverage = page.pageComplete ? "end of candidate page reached" : `within-page rotation continues at ${page.nextRotation}`;
+	const morePages = inspection.nextOffset === undefined ? "" : `; next rotation page position ${inspection.nextOffset}`;
 	const reasons = {
 		"invalid-input": "the bounded input or owner identity was invalid",
 		"empty-page": "the selected page is empty or exhausted; this does not establish that the whole target is empty",
@@ -541,7 +537,7 @@ export function formatAutoInputSkip(target: Target, inspection: OptimizeInspecti
 		"single-short-record": "single fact under 1,200 characters",
 		"input-budget": "full-record input budget too small",
 	};
-	return `Target: ${target} — skipped: ${headlines[page.reason]}; no worker started, no memory changed.\nSelected page offset ${offset}: ${returned} record(s) returned of ${matched} inspection matches; ${eligible} safe/owned eligible record(s); ${total} active record(s) in this target; ${coverage}${morePages}.\nReason: ${reasons[page.reason]}.`;
+	return `Target: ${target} — skipped: ${headlines[page.reason]}; no worker started, no memory changed.\nSelected page position ${offset}: ${returned} record(s) returned of ${matched} inspection matches; ${eligible} safe/owned eligible record(s); ${total} active record(s) in this target; ${coverage}${morePages}.\nReason: ${reasons[page.reason]}.`;
 }
 
 /**

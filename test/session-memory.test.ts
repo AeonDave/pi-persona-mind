@@ -152,8 +152,14 @@ test("native notes survive compaction and resume on the same active branch but n
 test("active note and lifetime event quotas refuse growth without evicting existing notes", () => {
 	const f = fixture();
 	for (let i = 0; i < MAX_SESSION_NOTES; i++) assert.ok(f.notes.remember(f.ctx, { kind: "note", text: `bounded note ${i}` }).ok);
+	const repeated = f.notes.remember(f.ctx, { kind: "note", text: "bounded note 0" }, { reuseIdentical: true });
+	assert.ok(repeated.ok && !repeated.created, "an existing capture can still be acknowledged at quota");
+	assert.ok(!f.notes.remember(f.ctx, { kind: "note", text: "bounded note 0", source: "other" }, { reuseIdentical: true }).ok);
 	assert.equal(f.notes.remember(f.ctx, { kind: "note", text: "over quota" }).ok, false);
 	assert.equal(f.notes.snapshot(f.ctx).notes.length, MAX_SESSION_NOTES);
+	assert.ok(f.notes.forget(f.ctx, repeated.entry.id).ok);
+	const restored = f.notes.remember(f.ctx, { kind: "note", text: "bounded note 0" }, { reuseIdentical: true });
+	assert.ok(restored.ok && restored.created && restored.entry.id !== repeated.entry.id, "a retired capture can be recorded again");
 	const g = fixture();
 	for (let i = 0; i < MAX_SESSION_NOTE_EVENTS / 2; i++) {
 		const saved = g.notes.remember(g.ctx, { kind: "note", text: `event ${i}` });

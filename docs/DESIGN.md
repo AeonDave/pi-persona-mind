@@ -9,10 +9,14 @@ the user workflow is in [README](../README.md). Local design rationale and evalu
 This design contract describes the current development tree; released changes are recorded separately
 in CHANGELOG.md.
 
-Target the latest stable Pi only, currently 1.6.1, and Node >=22.19. All four development Pi packages
+Target the latest stable Pi only, currently 1.7.0, and Node >=22.19. All four development Pi packages
 are pinned together; runtime host/typebox packages remain optional wildcard peers. No second host
 runtime or historical hook-shape adapter is bundled. A development-only security override does not
 patch an installed host.
+
+Mind and Persona use the profile Pi selects through `--agent-dir` or `PI_CODING_AGENT_DIR`.
+`PI_AGENT_DIR` applies when it is the only profile override. Mind resolves the profile when the
+extension loads, after Pi has applied the CLI flag.
 
 Mind requires a loaded compatible pi-persona through its versioned local companion handshake.
 Missing/incompatible presence leaves tools inactive and suppresses capture, storage/import,
@@ -127,10 +131,28 @@ Admission and replay both scan content. No append occurs after owner revocation;
 includes the native manager, session ID and file. No asynchronous gap separates validation and append.
 
 Receipts distinguish session storage from memory-only storage; Pi controls disk flushing.
+An identical automatic capture reuses the active note when kind, text and source match.
+It consumes no additional note or history slot and produces no new notification. After a
+branch-local forget, the user can capture it again. Explicit writes keep their own provenance.
 Injection is reference data, escaped and bounded to a 600-token planning estimate (UTF-8 bytes / 3)
 with excerpts of at most 700 characters. It shares the total memory budget. Current task matching
 precedes recency, with objective priority. Omitted entries and clipping are disclosed. Explicit read returns the whole note.
 An in-memory session is not advertised as restart-durable.
+
+The supervisor gets one request-local, labelled memory reference. Pi converts it to user-role
+content for the provider. On ordinary tool continuations the reference stays at the turn's
+starting input. If Pi compacts inside the run, Mind rebuilds it from the current owner's stores
+and active-branch notes and places it before the native summary. This preserves changes made by
+tools since the run began. Mind adds no reference to the session log or summary prompt.
+The worker retains its separate lean system-prompt contract and selected skills. Explicit
+memory tool arguments, results and anything the model repeats follow Pi's ordinary history rules.
+
+Pi can also replay a previously sent request to warm an eligible provider cache. If the memory
+owner changes, that replay can still contain the previous owner's reference. Pi 1.7.0 reuses the
+original request context. Its warming decision exposes costs and an action without a request ID,
+so Mind cannot reliably veto only that replay. Pi's global `cacheWarming`
+setting defaults to `"idle"` for eligible, cost-effective requests. `"streaming"` limits warming
+to active runs, and `"off"` disables warm requests. [Pi 1.7.0 settings](https://github.com/earendil-works/pi/blob/v1.7.0/packages/coding-agent/docs/settings.md)
 
 ## Cross-session handoffs
 
@@ -305,8 +327,14 @@ do not recursively schedule automatic workers. Shared memories are excluded.
 Persona hosts a real asynchronous Mind worker, visible in its standard agent view. The exact current
 session model is the only allowed selection: no alternate provider/model or fallback. The worker has
 no arbitrary tools, a 180-second deadline, and at most 12 full source records within 24,000 JSON
-characters, with explicit IDs and provenance. Selection reserves the newest eligible record and
-rotates bounded windows within a page and across older pages. Progress is session/scope-local and
+characters, with explicit IDs and provenance. Selection normally reserves the newest eligible
+record. If it would crowd out the next full record or separate a same-kind pair that fits without
+it, that window gives the older records priority. Selection rotates within and across pages.
+Each tier keeps the current page's
+ordered IDs in memory (up to 100). The next page follows a recording-time and ID boundary, so new
+writes and changes to last-seen time cannot push older facts continually out of reach. The next
+sweep can include records restored behind an already traversed boundary. Reactivation starts from
+the first page. Progress is session/scope-local and
 advances only for completed reviews or explicitly ineligible/already-reviewed sets; cancelled work
 does not count as reviewed. Byte-excluded records remain eligible on later passes. Coverage requires
 further admitted triggers, never an unbounded autonomous sweep. Its output is strict JSON with at most four replacement
@@ -317,6 +345,10 @@ an automatic retry loop. Single-record correction remains available through expl
 selected automatic window with no same-kind pair starts no worker and consumes no actual-attempt
 allowance. A merge count alone still does not establish semantic truth; conflicting conclusions must
 not be adjudicated by the background reviewer.
+
+A foreground settle observed while cancelled work finishes still counts toward the next eligible
+retry. New foreground input invalidates that idle signal. Competing sessions may review the same
+tier, and the fingerprint check prevents a stale proposal from overwriting newer facts.
 
 The parent rejects malformed, unsafe, unattributed, stale or foreign-owner changes and applies accepted
 replacements through the existing plan/CAS boundary. Kind does not change lifetime: consolidating
@@ -560,7 +592,7 @@ language detector, language-specific factor, local tokenizer execution or runtim
 The reference encoding is not the current model's billing counter, and eight curated vectors do not
 establish broad language coverage or justify automatic budget tuning. The runtime budget is unchanged.
 
-Tests isolate PI_PERSONA_* and a throwaway PI_AGENT_DIR, use the actual Pi 1.6.1 SDK/tool pipeline and
+Tests isolate PI_PERSONA_* and use a throwaway profile, the actual Pi 1.7.0 SDK/tool pipeline and
 offline providers, and join session_shutdown before SDK disposal. Native session tests cover persisted
 reopen, branch/fork, in-memory behavior and owner revocation. Store tests cover lost writes, stale plans,
 invalid inputs and concurrent apply. Installed-host/package qualification complements source tests.

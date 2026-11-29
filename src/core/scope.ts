@@ -84,17 +84,13 @@ export function sanitizePersona(name: string, platform: NodeJS.Platform | string
 }
 
 /**
- * The agent dir the mind should use, mirroring pi-persona's own `PI_AGENT_DIR || getAgentDir()`
- * precedence so both extensions co-locate their data: an explicit override (tests) wins, else
- * `PI_AGENT_DIR`, else `undefined` — signalling the caller to fall back to Pi's `getAgentDir()`
- * (kept lazy so tests that inject a dir never invoke the SDK). Env is injectable for tests.
+ * An explicit override wins. Otherwise, `undefined` delegates native profile resolution to Pi.
+ * The Persona alias supplies the root only when Pi has no explicit profile selection.
  */
 export function preferredAgentDir(explicit: string | undefined, env: NodeJS.ProcessEnv = process.env): string | undefined {
 	if (explicit !== undefined) return explicit;
-	// Raw value with a truthiness check, exactly as pi-persona does (`PI_AGENT_DIR || getAgentDir()`);
-	// trimming here would make the two extensions resolve different dirs for a padded value.
-	const override = env.PI_AGENT_DIR;
-	return override ? override : undefined;
+	if (env.PI_CODING_AGENT_DIR) return undefined;
+	return env.PI_AGENT_DIR || undefined;
 }
 
 export interface ProjectSlugOptions {

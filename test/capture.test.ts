@@ -95,6 +95,13 @@ test("recognises explicit Italian persistence cues and extracts a declarative ca
 	}
 });
 
+test("repeated direct requests leave room for distinct facts in the same input", () => {
+	const first = "Remember that releases are signed.";
+	const second = "Remember that reports use UTC.";
+	const cues = detectCaptureCues([first, first, first, first, second].join("\n"));
+	assert.deepEqual(cues.map((cue) => cue.snippet), [first, second]);
+});
+
 test("recognises explicit persistence requests in user-owned bullet and numbered lists", () => {
 	const cues = detectCaptureCues([
 		"- Remember that releases are signed.",

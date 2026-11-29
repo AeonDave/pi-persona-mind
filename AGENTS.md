@@ -9,7 +9,7 @@ coupled through a versioned local companion handshake to
 - Typecheck: `npm run typecheck` (`tsc --noEmit`, strict + `exactOptionalPropertyTypes`)
 - Tests: `npm test` · both: `npm run verify`
 - Hermetic choke point: `node --import tsx --import ./test/setup/hermetic-env.ts --test test/*.test.ts`
-- Installed Pi 1.6.1 qualification: `node --import tsx scripts/qualify-host.mjs <absolute-pi-package-root> <absolute-pi-persona-extension-path> [<absolute-packed-mind-extension-path>]`
+- Installed Pi 1.7.0 qualification: `node --import tsx scripts/qualify-host.mjs <absolute-pi-package-root> <absolute-pi-persona-extension-path> [<absolute-packed-mind-extension-path>]`
   (isolated profile, offline synthetic provider; no cloud authentication/model-quality claim).
 
 ## Conventions
@@ -17,13 +17,15 @@ coupled through a versioned local companion handshake to
 - User-requested commits use **AeonDave** as both author and committer, retaining the user's configured
   email. Never add `Co-authored-by` or assistant/bot attribution; do not push unless explicitly requested.
 - Erasable-syntax-only TS. `src/core/*` is pure (no Pi imports) and unit-tested.
-- Target the latest stable Pi only (currently 1.6.1), Node 22.19.0+. Keep host packages and
+- Target the latest stable Pi only (currently 1.7.0), Node 22.19.0+. Keep host packages and
   typebox as optional peers on `*`, with all four Pi development packages pinned together.
   No historical-host branches; never bundle a second host runtime. Scope development security
   overrides to their affected parent/version and remove them when that graph no longer needs them.
 - Tests clear `PI_PERSONA_*` case-insensitively and pin `PI_AGENT_DIR` plus the SDK's
   `PI_CODING_AGENT_DIR` to the same throwaway directory.
   Keep the hermetic import on every direct test invocation. Real SDK tests use an offline provider.
+- Honor Pi's explicit profile (`--agent-dir` or `PI_CODING_AGENT_DIR`) for Mind settings and stores.
+  Use `PI_AGENT_DIR` when it is the only profile override, matching Persona.
 - Require the loaded companion protocol at session activation and tool call time; missing or
   incompatible Persona means no capture, storage/migration, injection or scheduler activity.
   Settings files alone do not prove presence. Resolve the actual active persona through the

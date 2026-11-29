@@ -6,6 +6,7 @@ import { cardFrameDetailHint, cardFramePresentation, type MindCardUI } from "./c
 interface SessionNoteCardModel {
 	title: string;
 	body: string;
+	summary?: string;
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -30,13 +31,14 @@ function sessionNoteCardModel(value: unknown): SessionNoteCardModel | undefined 
 	}
 	return {
 		title: `session note · ${note.kind}`,
+		summary: note.text,
 		body: [
 			`id: ${note.id}`,
 			`recorded: ${note.recordedAt}`,
 			`origin session: ${note.originSessionId} (provenance only; not auto-resolved)`,
 			note.source === undefined ? "" : `source: ${note.source}`,
 			"",
-		note.text,
+			note.text,
 		].filter((line) => line !== "").join("\n"),
 	};
 }
@@ -45,7 +47,7 @@ function sessionNoteCardModel(value: unknown): SessionNoteCardModel | undefined 
 export function registerSessionNoteRenderer(pi: Pick<ExtensionAPI, "registerEntryRenderer">, cardUI: MindCardUI): void {
 	pi.registerEntryRenderer<unknown>(SESSION_NOTE_ENTRY_TYPE, (entry, { expanded, keyHint }, theme) => {
 		const model = sessionNoteCardModel(entry.data);
-		return model ? cardUI.renderCard(cardFramePresentation(model.title, model.body), {
+		return model ? cardUI.renderCard(cardFramePresentation(model.title, model.body, model.summary), {
 			expanded,
 			theme,
 			outputPad: cardUI.outputPad(),

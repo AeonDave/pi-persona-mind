@@ -140,6 +140,7 @@ export function detectCaptureCues(userText: string): CaptureCue[] {
 			if (!cue.re.test(sentence)) continue;
 			const snippet = sentence.length > MAX_SNIPPET ? `${sentence.slice(0, MAX_SNIPPET - 1)}…` : sentence;
 			const candidate = candidateFor(sentence);
+			if (found.some((prior) => prior.kind === cue.kind && prior.strong === candidate.explicit && prior.candidate === candidate.text)) break;
 			found.push({ snippet, kind: cue.kind, term: "session", strong: candidate.explicit, candidate: candidate.text });
 			break;
 		}

@@ -1,5 +1,17 @@
 # Changelog
 
+## [Unreleased]
+
+- Require Pi 1.7.0. Mind reads settings and stores memory in the profile selected by `--agent-dir`
+  or `PI_CODING_AGENT_DIR`. `PI_AGENT_DIR` still works when it is the only profile override.
+- Refresh the supervisor's memory from its active branch and scoped stores after native
+  compaction inside a tool loop. A cue saved during that run can reach the next model response.
+- Automatic consolidation reaches older records while new ones arrive, advances past records
+  that exceed a window's budget and honors a foreground settle during cancellation. An unrelated
+  record between two compatible notes no longer keeps them out of the same review window when the pair fits.
+- Repeating an identical automatic capture reuses its active session note and stays quiet.
+  Collapsed note cards show the note text. Optional suggestions preserve storage warnings.
+
 ## [0.9.6](https://github.com/AeonDave/pi-persona-mind/releases/tag/v0.9.6) - 2026-11-27
 
 - Delegated workers can receive their selected skills and Mind memory together. Previously Mind

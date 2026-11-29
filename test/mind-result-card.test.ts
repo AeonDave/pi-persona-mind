@@ -46,7 +46,7 @@ test("collapsed optimization skip card keeps target, reason, and no-write outcom
 	const content = formatAutoInputSkip("project", inspection, { eligibleCount: 0, nextRotation: 0, pageComplete: true, reason: "empty-page" });
 	const collapsed = render({ data: { title: "Mind optimization result — project", content } }, { expanded: false, keyHint }, theme)?.render(200).join("\n") ?? "";
 	assert.match(collapsed, /Target: project — skipped: empty\/exhausted page; no worker started, no memory changed\./);
-	assert.match(collapsed, /Selected page offset 0/);
+	assert.match(collapsed, /Selected page position 0/);
 });
 
 test("a parent-authored bounded no-op summary is compact while the complete worker report remains expandable", () => {

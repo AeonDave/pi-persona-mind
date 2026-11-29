@@ -1,0 +1,255 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fauxAssistantMessage, fauxToolCall, type Message } from "@earendil-works/pi-ai";
+import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { createExtension } from "../src/index.ts";
+import { resolveScope } from "../src/core/scope.ts";
+import { MindService } from "../src/core/service.ts";
+import { runtimeHarness } from "./setup/pi-runtime.ts";
+
+const isReference = (message: Message) => message.role === "user" && Array.isArray(message.content)
+  && message.content[0]?.type === "text" && message.content[0].text.startsWith("[Mind reference data");
+
+test("reference stays before the accepting trigger across tool calls and moves after prior history on the next prompt", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "mind-request-prefix-"));
+  const requests: Message[][] = [];
+  const build = t.mock.method(MindService.prototype, "buildInjection");
+  const fixture: ExtensionFactory = (pi) => {
+    pi.on("before_agent_start", () => ({ message: { customType: "fixture-annotation", content: "After the trigger", display: false } }));
+    pi.registerTool({ name: "peek_fixture", label: "Peek", description: "Peek", parameters: Type.Object({}),
+      execute: async () => ({ content: [{ type: "text", text: "Peek result" }], details: {} }) });
+  };
+  let h: Awaited<ReturnType<typeof runtimeHarness>> | undefined;
+  try {
+    h = await runtimeHarness(root, createExtension, [fixture]);
+    await h.bind();
+    h.session.setActiveToolsByName(["peek_fixture"]);
+    const trigger = "Repeat the same prompt";
+    const mind = new MindService(resolveScope(h.agentDir, h.cwd, { persona: null }));
+    h.faux.setResponses([fauxAssistantMessage("Older history")]);
+    await h.session.prompt(trigger);
+    assert.ok((await mind.remember({ term: "long", scope: "persona", kind: "note", text: "First cache marker" })).ok);
+    h.faux.setResponses([
+      (ctx) => { requests.push(structuredClone(ctx.messages)); return fauxAssistantMessage(fauxToolCall("peek_fixture", {}), { stopReason: "toolUse" }); },
+      (ctx) => { requests.push(structuredClone(ctx.messages)); return fauxAssistantMessage("Second answer"); },
+    ]);
+    await h.session.prompt(trigger);
+    assert.equal(build.mock.callCount(), 2, "the tool continuation reused its prepared reference");
+    assert.ok((await mind.remember({ term: "long", scope: "persona", kind: "note", text: "Changed cache marker" })).ok);
+    h.faux.setResponses([(ctx) => { requests.push(structuredClone(ctx.messages)); return fauxAssistantMessage("Third answer"); }]);
+    await h.session.prompt(trigger);
+    const [first, tool, next] = requests;
+    assert.ok(first && tool && next);
+    const before = first.findIndex(isReference);
+    assert.ok(before > 1, "older conversation remains before the reference");
+    assert.match(JSON.stringify(first[before - 1]), /Older history/);
+    assert.match(JSON.stringify(first[before + 1]), /Repeat the same prompt/);
+    assert.match(JSON.stringify(first[before + 2]), /After the trigger/);
+    assert.deepEqual(tool.slice(0, first.length), first);
+    assert.equal(tool.at(-2)?.role, "assistant");
+    assert.equal(tool.at(-1)?.role, "toolResult");
+    assert.deepEqual(next.slice(0, before), first.slice(0, before), "the history prefix before the earlier trigger stays byte-identical");
+    const last = next.findIndex(isReference);
+    assert.ok(last > before);
+    assert.match(JSON.stringify(next[last - 1]), /Second answer/);
+    assert.match(JSON.stringify(next[last]), /Changed cache marker/);
+    assert.match(JSON.stringify(next[last + 1]), /Repeat the same prompt/);
+    assert.equal(next.filter(isReference).length, 1);
+    assert.equal(build.mock.callCount(), 3);
+    assert.doesNotMatch(JSON.stringify(h.session.sessionManager.getBranch()), /\[Mind reference data/);
+  } finally { await h?.dispose(); await rm(root, { recursive: true, force: true }); }
+});
+
+test("native threshold compaction refreshes branch and durable Mind facts inside a single tool loop", async () => {
+  const root = await mkdtemp(join(tmpdir(), "mind-compact-loop-"));
+  const requests: string[] = [];
+  const summary = "Synthetic context summary";
+  let starts = 0;
+  let obsoleteId: string;
+  const reasons: string[] = [];
+  const fixture: ExtensionFactory = (pi) => {
+    pi.on("before_agent_start", () => { starts++; return { systemPrompt: "Other extension's prompt." }; });
+    pi.on("session_before_compact", ({ preparation }) => ({
+      compaction: { summary, firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore },
+    }));
+    pi.on("session_compact", ({ reason }) => { reasons.push(reason); });
+    pi.registerTool({
+      name: "record_finding", label: "Record finding", description: "Record fixture evidence", parameters: Type.Object({}),
+      execute: async (_id, _params, _signal, _update, ctx) => {
+        const removed = await ctx.executeTool("memory", { action: "forget", id: obsoleteId, scope: "persona" });
+        assert.equal(removed.isError, false, JSON.stringify(removed.result.content));
+        for (const args of [
+          { term: "session", text: "Native-session-sentinel" },
+          { term: "long", scope: "project", text: "Durable-project-sentinel" },
+        ]) {
+          const saved = await ctx.executeTool("memory", { action: "remember", kind: "note", ...args });
+          assert.equal(saved.isError, false, JSON.stringify(saved.result.content));
+        }
+        return { content: [{ type: "text", text: "synthetic output ".repeat(2000) }], details: {} };
+      },
+    });
+  };
+  let h: Awaited<ReturnType<typeof runtimeHarness>> | undefined;
+  try {
+    h = await runtimeHarness(root, createExtension, [fixture]);
+    await h.bind();
+    const mind = new MindService(resolveScope(h.agentDir, h.cwd, { persona: null }));
+    const old = await mind.remember({ term: "long", scope: "persona", kind: "note", text: "Obsolete-knowledge-sentinel" });
+    assert.ok(old.ok);
+    obsoleteId = old.entry.id;
+    h.session.settingsManager.applyOverrides({ compaction: { enabled: true, reserveTokens: 100, keepRecentTokens: 1 } });
+    await h.session.setModel({ ...h.faux.getModel(), contextWindow: 2000 });
+    h.session.setActiveToolsByName(["record_finding", "memory"]);
+    h.faux.setResponses([
+      (context) => { requests.push(JSON.stringify(context.messages)); return fauxAssistantMessage(fauxToolCall("record_finding", {}), { stopReason: "toolUse" }); },
+      (context) => { requests.push(JSON.stringify(context.messages)); return fauxAssistantMessage("Done."); },
+    ]);
+    await h.session.prompt("Run record_finding and report.");
+    assert.equal(starts, 1);
+    assert.ok(reasons.includes("threshold"), JSON.stringify(reasons));
+    assert.equal(requests.length, 2);
+    assert.match(requests[1]!, /Synthetic context summary/);
+    const injected = JSON.parse(requests[1]!) as Array<{ role: string; content: unknown }>;
+    const recovered = JSON.stringify(injected.filter((message) => message.role === "system" || message.role === "user"));
+    assert.match(requests[0]!, /Obsolete-knowledge-sentinel/);
+    assert.doesNotMatch(recovered, /Obsolete-knowledge-sentinel/);
+    for (const fact of ["Native-session-sentinel", "Durable-project-sentinel"]) {
+      assert.equal(requests[0]!.includes(fact), false);
+      assert.equal(recovered.split(fact).length - 1, 1, fact);
+    }
+    assert.equal(h.session.sessionManager.getBranch().filter((entry) => entry.type === "compaction").at(-1)?.summary, summary);
+  } finally {
+    await h?.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a revoked Persona owner cannot resurface the previous supervisor's prepared reference in the next request", async () => {
+  const root = await mkdtemp(join(tmpdir(), "mind-revoked-loop-"));
+  const requests: string[] = [];
+  let ready = true;
+  const fixture: ExtensionFactory = (pi) => {
+    pi.events.on("pi-persona:companion:v1", (value) => {
+      const query = value as { respond(value: unknown): void };
+      query.respond({ version: 1, provider: "pi-persona", role: "supervisor", capabilities: { memory: 1, activity: 1 } });
+    });
+    pi.events.on("pi-persona:memory-owner:v1", (value) => {
+      const query = value as { sessionId: string; respond(value: unknown): void };
+      query.respond({ version: 1, provider: "pi-persona", sessionId: query.sessionId, ready, persona: ready ? "alpha" : null });
+    });
+    pi.registerTool({
+      name: "revoke_owner", label: "Revoke", description: "Revoke the fixture owner", parameters: Type.Object({}),
+      execute: async () => { ready = false; return { content: [{ type: "text", text: "Revoked." }], details: {} }; },
+    });
+  };
+  let h: Awaited<ReturnType<typeof runtimeHarness>> | undefined;
+  try {
+    h = await runtimeHarness(root, createExtension, [fixture], { companion: false });
+    await h.bind();
+    h.session.setActiveToolsByName(["revoke_owner", "memory"]);
+    const saved = await new MindService(resolveScope(h.agentDir, h.cwd, { persona: "alpha" })).remember({
+      term: "long", scope: "persona", kind: "note", text: "Alpha-private-sentinel",
+    });
+    assert.equal(saved.ok, true);
+    h.faux.setResponses([
+      (context) => { requests.push(JSON.stringify(context.messages)); return fauxAssistantMessage(fauxToolCall("revoke_owner", {}), { stopReason: "toolUse" }); },
+      (context) => { requests.push(JSON.stringify(context.messages)); return fauxAssistantMessage("Done."); },
+    ]);
+    await h.session.prompt("Run revoke_owner.");
+    assert.equal(requests.length, 2);
+    assert.match(requests[0]!, /Alpha-private-sentinel/);
+    assert.doesNotMatch(requests[1]!, /Alpha-private-sentinel/);
+    assert.doesNotMatch(JSON.stringify(h.session.sessionManager.getBranch()), /Alpha-private-sentinel/);
+  } finally {
+    await h?.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("overflow recovery projects one refreshed reference before Pi's retry summary", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "mind-overflow-"));
+  const requests: Message[][] = [];
+  const build = t.mock.method(MindService.prototype, "buildInjection");
+  const reasons: string[] = [];
+  const fixture: ExtensionFactory = (pi) => {
+    pi.on("session_before_compact", ({ reason, preparation }) => {
+      reasons.push(reason);
+      return { compaction: { summary: "Overflow summary", firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore } };
+    });
+  };
+  let h: Awaited<ReturnType<typeof runtimeHarness>> | undefined;
+  try {
+    h = await runtimeHarness(root, createExtension, [fixture]);
+    await h.bind();
+    h.session.settingsManager.applyOverrides({ compaction: { enabled: true, reserveTokens: 100, keepRecentTokens: 1 } });
+    const mind = new MindService(resolveScope(h.agentDir, h.cwd, { persona: null }));
+    assert.ok((await mind.remember({ term: "long", scope: "persona", kind: "invariant", text: "Overflow-memory-sentinel" })).ok);
+    h.faux.setResponses([fauxAssistantMessage("Earlier answer")]);
+    await h.session.prompt("Create prior history.");
+    h.faux.setResponses([
+      (ctx) => {
+        requests.push(structuredClone(ctx.messages));
+        const error = fauxAssistantMessage("", { stopReason: "error" });
+        error.errorMessage = "Your input exceeds the context window of this model";
+        return error;
+      },
+      (ctx) => { requests.push(structuredClone(ctx.messages)); return fauxAssistantMessage("Recovered."); },
+    ]);
+    await h.session.prompt("Continue after recovery.");
+    assert.deepEqual(reasons, ["overflow"]);
+    assert.equal(requests.length, 2);
+    for (const request of requests) {
+      assert.equal(request.filter(isReference).length, 1);
+      assert.match(JSON.stringify(request.find(isReference)), /Overflow-memory-sentinel/);
+    }
+    const after = requests[1]!;
+    assert.match(JSON.stringify(after[after.findIndex(isReference) + 1]), /Overflow summary/);
+    assert.equal(build.mock.callCount(), 3, "two triggers plus one compaction");
+  } finally { await h?.dispose(); await rm(root, { recursive: true, force: true }); }
+});
+
+test("identical custom triggers and queued annotations keep their order, and branch navigation drops discarded notes", { timeout: 30_000 }, async () => {
+  const root = await mkdtemp(join(tmpdir(), "mind-custom-branch-"));
+  let h: Awaited<ReturnType<typeof runtimeHarness>> | undefined;
+  try {
+    h = await runtimeHarness(root, createExtension);
+    await h.bind();
+    const mind = new MindService(resolveScope(h.agentDir, h.cwd, { persona: null }));
+    assert.ok((await mind.remember({ term: "long", scope: "persona", kind: "note", text: "Durable-branch-sentinel" })).ok);
+    const custom = { customType: "fixture-owned", content: "Identical custom text", display: false };
+    h.faux.setResponses([fauxAssistantMessage("Original branch point")]);
+    await h.session.sendCustomMessage(custom, { triggerTurn: true });
+    const previous = h.session.sessionManager.getLeafId();
+    assert.ok(previous);
+    h.faux.setResponses([fauxAssistantMessage("Acknowledged")]);
+    await h.session.prompt("Remember that this branch uses a pearl sentinel.", { source: "interactive" });
+
+    const requests: Message[][] = [];
+    const respond = () => h!.faux.setResponses([(ctx) => {
+      requests.push(structuredClone(ctx.messages));
+      return fauxAssistantMessage("Completed.");
+    }]);
+    respond();
+    await h.session.sendCustomMessage(custom, { deliverAs: "nextTurn" });
+    await h.session.sendCustomMessage(custom, { triggerTurn: true });
+    const latest = requests[0]!;
+    const index = latest.findIndex(isReference);
+    assert.ok(index >= 0, "the custom trigger gets one request-local reference");
+    assert.match(JSON.stringify(latest[index]), /pearl sentinel/);
+    assert.match(JSON.stringify(latest[index - 1]), /Acknowledged/);
+    assert.match(JSON.stringify(latest[index + 1]), /Identical custom text/);
+    assert.match(JSON.stringify(latest[index + 2]), /Identical custom text/);
+
+    await h.session.navigateTree(previous, { summarize: false });
+    respond();
+    await h.session.prompt("Continue on this branch.");
+    const onBranch = requests[1]!.filter(isReference);
+    assert.equal(onBranch.length, 1);
+    assert.match(JSON.stringify(onBranch), /Durable-branch-sentinel/);
+    assert.doesNotMatch(JSON.stringify(onBranch), /pearl sentinel/);
+  } finally { await h?.dispose(); await rm(root, { recursive: true, force: true }); }
+});
