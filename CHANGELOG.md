@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Added a regression test for a corrected project convention across three native Pi compactions.
+  Even when the summary repeats the old convention, Mind supplies the current one on the next request.
+
 ## [0.9.8](https://github.com/AeonDave/pi-persona-mind/releases/tag/v0.9.8) - 2026-12-02
 
 - Explain how to retry `memory recall` with `scope` when a caller passes the write-only `term` field. Invalid calls are still rejected before lookup.

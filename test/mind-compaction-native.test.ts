@@ -128,6 +128,86 @@ test("native threshold compaction refreshes branch and durable Mind facts inside
   }
 });
 
+test("three native compactions preserve a revised convention in Mind despite a stale summary", async () => {
+  const root = await mkdtemp(join(tmpdir(), "mind-compact-supersedes-"));
+  const obsolete = "Request routing code uses ROUTE_LEGACY_TAG.";
+  const revised = "Request routing code uses ROUTE_CURRENT_TAG.";
+  const staleSummary = "Historical routing summary still says ROUTE_LEGACY_TAG.";
+  const summaryRequests: Message[][] = [];
+  let h: Awaited<ReturnType<typeof runtimeHarness>> | undefined;
+  try {
+    h = await runtimeHarness(root, createExtension);
+    await h.bind();
+    const { faux, session } = h;
+    session.settingsManager.applyOverrides({ compaction: { enabled: false, keepRecentTokens: 1 } });
+    session.setActiveToolsByName(["memory"]);
+    const mind = new MindService(resolveScope(h.agentDir, h.cwd, { persona: null }));
+    const destination = { term: "long", scope: "project", kind: "convention" } as const;
+    const old = await mind.remember({ ...destination, text: obsolete });
+    assert.ok(old.ok);
+
+    const summarize = (context: { messages: Message[] }) => {
+      summaryRequests.push(structuredClone(context.messages));
+      return fauxAssistantMessage(staleSummary);
+    };
+    const compact = async () => {
+      // Pi may make distinct summarization requests for prior turns and a split turn.
+      faux.setResponses([summarize, summarize]);
+      await session.compact();
+    };
+
+    faux.setResponses([(context) => {
+      const reference = context.messages.filter(isReference);
+      assert.equal(reference.length, 1);
+      assert.ok(JSON.stringify(reference).includes(obsolete));
+      return fauxAssistantMessage(obsolete);
+    }]);
+    await session.prompt("Describe the request routing convention.");
+    faux.setResponses([fauxAssistantMessage("The historical routing convention was reviewed.")]);
+    await session.prompt("Finish reviewing the historical request route.");
+    await compact();
+    assert.ok(JSON.stringify(summaryRequests).includes(obsolete), "historical text reaches the real summarizer");
+
+    const replacement = fauxToolCall("memory", {
+      action: "remember", ...destination, supersedes: old.entry.id, text: revised,
+    });
+    faux.setResponses([
+      fauxAssistantMessage(replacement, { stopReason: "toolUse" }),
+      fauxAssistantMessage("The new convention was recorded."),
+    ]);
+    await session.prompt("Record the corrected request routing convention.");
+    assert.deepEqual((await mind.recall("", "project", 8)).hits.map((entry) => entry.text), [revised]);
+    await compact();
+
+    faux.setResponses([fauxAssistantMessage("Routing fixture checked.")]);
+    await session.prompt("Inspect the request routing fixture.");
+    await compact();
+
+    assert.equal(session.sessionManager.getBranch().filter((entry) => entry.type === "compaction").length, 3);
+    assert.ok(summaryRequests.length >= 3);
+    assert.doesNotMatch(JSON.stringify(summaryRequests), /\[Mind reference data/);
+
+    const requests: Message[][] = [];
+    faux.setResponses([(context) => {
+      requests.push(structuredClone(context.messages));
+      return fauxAssistantMessage("Done.");
+    }]);
+    await session.prompt("Implement the request routing code.");
+    assert.equal(requests.length, 1);
+    const last = requests[0]!;
+    const references = last.filter(isReference);
+    assert.equal(references.length, 1);
+    const reference = JSON.stringify(references[0]);
+    assert.equal(reference.split(revised).length - 1, 1);
+    assert.doesNotMatch(reference, /ROUTE_LEGACY_TAG/);
+    assert.ok(JSON.stringify(last.filter((message) => !isReference(message))).includes(staleSummary));
+    assert.deepEqual((await mind.recall("", "project", 8)).hits.map((entry) => entry.text), [revised]);
+  } finally {
+    await h?.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("a revoked Persona owner cannot resurface the previous supervisor's prepared reference in the next request", async () => {
   const root = await mkdtemp(join(tmpdir(), "mind-revoked-loop-"));
   const requests: string[] = [];

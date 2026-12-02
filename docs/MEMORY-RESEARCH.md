@@ -91,6 +91,12 @@ owner isolation, session replay, bounded context and recovery paths. The offline
 synthetic retrieval cases against an explicit baseline. These checks answer narrower questions than
 whether a model will remember every useful detail on real project work.
 
+An offline regression test replaces a saved project convention, then inspects the model request
+after three manual compactions through Pi's native SDK. The fixture provider returns a scripted
+summary with the old convention on every cycle. The active project store and the single Mind
+reference carry the replacement. The fixture in `test/mind-compaction-native.test.ts` checks which
+information reaches the model. Whether a model then follows the convention requires a coding test.
+
 Useful evaluation cases include:
 
 - later corrections paired with historical queries, so current and earlier facts remain distinguishable;
