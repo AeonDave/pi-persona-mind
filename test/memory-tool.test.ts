@@ -87,6 +87,20 @@ async function execute(harness: ReturnType<typeof makeToolHarness>, params: Reco
 	return harness.tool.execute("call", params, undefined, undefined, harness.ctx);
 }
 
+test("recall rejects a write lifetime before lookup and explains the read-only retry", async () => {
+	const h = makeToolHarness();
+	const search = { action: "recall", scope: "session", query: "CodeQL", max: 2 };
+	const invalid = await execute(h, { ...search, term: "session" });
+	assert.equal(invalid.details.reason, "invalid_parameters");
+	assert.match(invalid.content[0]!.text, /term.*remember.*scope.*session/i);
+	assert.deepEqual(h.calls.sessionRecall, []);
+	assert.deepEqual(h.calls.mindRecall, []);
+	const result = await execute(h, search);
+	assert.equal(result.details.ok, true);
+	assert.deepEqual(h.calls.sessionRecall, [search.query]);
+	assert.deepEqual(h.calls.mindRecall, []);
+});
+
 test("save receipts promise retained retrieval rather than guaranteed context reinjection", async () => {
 	const h = makeToolHarness();
 	const result = await execute(h, { action: "remember", term: "long", scope: "project", kind: "note", text: "A stable repository fact." });

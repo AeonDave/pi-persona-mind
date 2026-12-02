@@ -1,6 +1,6 @@
 {
   "name": "@aeondave/pi-persona-mind",
-  "version": "0.9.7",
+  "version": "0.9.8",
   "private": false,
   "type": "module",
   "description": "Local memory for Pi with pi-persona — durable project and persona facts, session notes, bounded retrieval, and supervised automatic consolidation.",
@@ -52,7 +52,7 @@
     "verify": "npm run typecheck && npm test"
   },
   "pi": {
-    "image": "https://raw.githubusercontent.com/AeonDave/pi-persona-mind/v0.9.7/assets/banner.png",
+    "image": "https://raw.githubusercontent.com/AeonDave/pi-persona-mind/v0.9.8/assets/banner.png",
     "extensions": [
       "./src/index.ts"
     ]
@@ -79,6 +79,15 @@
     },
     "typebox": {
       "optional": true
+    }
+  },
+  "overrides": {
+    "@earendil-works/pi-coding-agent@1.7.0": {
+      "cross-spawn": "7.1.2",
+      "minimatch": "11.0.10"
+    },
+    "@earendil-works/pi-mcp@1.7.0": {
+      "cross-spawn": "7.1.2"
     }
   },
   "devDependencies": {

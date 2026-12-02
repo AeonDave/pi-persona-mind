@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.9.8](https://github.com/AeonDave/pi-persona-mind/releases/tag/v0.9.8) - 2026-12-02
+
+- Explain how to retry `memory recall` with `scope` when a caller passes the write-only `term` field. Invalid calls are still rejected before lookup.
+- Update vulnerable transitive dependencies in the Pi 1.7.0 development environment. This does not patch the user's installed Pi host.
+
 ## [0.9.7](https://github.com/AeonDave/pi-persona-mind/releases/tag/v0.9.7) - 2026-11-30
 
 - Require Pi 1.7.0. Mind reads settings and stores memory in the profile selected by `--agent-dir`
