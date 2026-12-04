@@ -103,6 +103,38 @@ test("native search owns split bracketed paste before submit or cancel commands"
   assert.match(requests.at(-1)!.query, /alpha.*beta/);
 });
 
+test("reopened search appends shifted xterm input to its prefilled query", async () => {
+  const requests: InspectorRequest[] = [];
+  const h = harness(async (request) => { requests.push(request); return page([]); }, () => true, undefined, theme, getKeybindings());
+  await tick();
+  h.component.focused = true;
+  for (const key of ["/", "route", "\u001b[D", "\r"]) h.component.handleInput(key);
+  await tick();
+  assert.equal(requests.at(-1)?.query, "route");
+
+  // xterm modifyOtherKeys Shift+colon and Shift+X.
+  for (const key of ["/", "\u001b[27;2;58~", "\u001b[27;2;88~", "\r"]) h.component.handleInput(key);
+  await tick();
+  assert.equal(requests.at(-1)?.query, "route:X");
+});
+
+test("inspector recognizes xterm and Kitty printable shortcuts outside the search editor", async () => {
+  const h = harness(async () => page([{ id: "a", title: "Alpha", body: "Record detail" }]), () => true, undefined, theme, getKeybindings());
+  await tick();
+  h.component.focused = true;
+  h.component.handleInput("\r");
+  h.component.handleInput("\u001b[27;2;63~"); // xterm modifyOtherKeys ?
+  assert.match(h.render(), /Memories › Help/);
+  h.component.handleInput("\u001b");
+  assert.match(h.render(), /Record detail/);
+  h.component.handleInput("\u001b");
+
+  h.component.handleInput("\u001b[47;5u"); // Kitty Ctrl+slash must stay distinct from slash.
+  assert.doesNotMatch(h.render(), /apply.*cancel/i);
+  h.component.handleInput("\u001b[47u");
+  assert.match(h.render(), /apply.*cancel/i);
+});
+
 test("search uses injected native submit/cancel bindings and restores the global manager", async () => {
   const global = getKeybindings();
   const bindings = new KeybindingsManager(TUI_KEYBINDINGS, { "tui.input.submit": "ctrl+g", "tui.select.cancel": "ctrl+q" });
@@ -558,7 +590,12 @@ test("native wrapper waits for custom overlay resolution and suppresses stale or
       ...(abort ? { signal: controller.signal } : {}),
       onAction: async (request) => { events.push(`action:${request.selectedId}`); },
     });
-    await tick(); component!.handleInput("a");
+    await tick();
+    for (const key of ["A", "\u001b[97;2u", "\u001b[97:65;2u", "\u001b[97;1:2u", "\u001b[97;1:3u"]) {
+      component!.handleInput(key);
+      assert.equal(doneCalled, false, `unexpected actions shortcut for ${JSON.stringify(key)}`);
+    }
+    component!.handleInput("\u001b[97;1:1u");
     assert.equal(doneCalled, true);
     assert.deepEqual(events, ["closed"], "action waits until custom() resolves");
     if (stale) current = false;

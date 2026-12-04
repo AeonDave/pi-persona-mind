@@ -1,5 +1,5 @@
 /** The extension targets current Pi only; this is a floor check, not a compatibility layer. */
-export const MIN_PI_VERSION = "1.7.0";
+export const MIN_PI_VERSION = "1.8.0";
 const minimum = MIN_PI_VERSION.split(".").map(Number);
 
 export function isSupportedPiVersion(version: string): boolean {

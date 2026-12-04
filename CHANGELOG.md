@@ -1,9 +1,10 @@
 # Changelog
 
-## Unreleased
+## [0.9.9](https://github.com/AeonDave/pi-persona-mind/releases/tag/v0.9.9) - 2026-12-04
 
-- Added a regression test for a corrected project convention across three native Pi compactions.
-  Even when the summary repeats the old convention, Mind supplies the current one on the next request.
+- Require Pi 1.8.0 and align all four development SDK packages with it. Remove the security overrides that applied to the Pi 1.7.0 development dependencies.
+- Fix F10 inspector input in terminals that use xterm or Kitty key sequences. Reopened searches append text at the end of the query. The inspector accepts encoded shortcuts for search, help, source, paging and refresh. Opening memory actions requires a fresh, unmodified `a` press.
+- Add a regression test for a corrected project convention across three native Pi compactions. Mind supplies the current convention on the next request even when the summary repeats the old one.
 
 ## [0.9.8](https://github.com/AeonDave/pi-persona-mind/releases/tag/v0.9.8) - 2026-12-02
 

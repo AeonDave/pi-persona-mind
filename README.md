@@ -5,7 +5,7 @@ the repository. Keep temporary constraints on the current session branch and car
 preferences across projects with the same persona.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/AeonDave/pi-persona-mind/v0.9.8/assets/banner.png" width="540" alt="pi-persona-mind — durable memory for Pi">
+  <img src="https://raw.githubusercontent.com/AeonDave/pi-persona-mind/v0.9.9/assets/banner.png" width="540" alt="pi-persona-mind — durable memory for Pi">
 </p>
 
 [![CI](https://github.com/AeonDave/pi-persona-mind/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/AeonDave/pi-persona-mind/actions/workflows/test.yml)
@@ -26,7 +26,7 @@ preferences across projects with the same persona.
 
 ## Quick start
 
-Mind requires **Pi 1.7.0**, **Node.js 22.19.0+** and a compatible **pi-persona 1.18.1+** release
+Mind requires **Pi 1.8.0**, **Node.js 22.19.0+** and a compatible **pi-persona 1.18.1+** release
 loaded in the same Pi instance. Install the current companion release for this Pi version.
 [pi-persona releases](https://github.com/AeonDave/pi-persona/releases)
 

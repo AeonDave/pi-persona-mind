@@ -1,5 +1,5 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { getKeybindings, setKeybindings, Input, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component, type Focusable, type TUI, type KeybindingsManager } from "@earendil-works/pi-tui";
+import { decodePrintableKey, getKeybindings, isKeyRelease, isKeyRepeat, setKeybindings, Input, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component, type Focusable, type TUI, type KeybindingsManager } from "@earendil-works/pi-tui";
 import type { InspectorItem, InspectorPage, InspectorRequest, InspectorScope, InspectorTab } from "../extension/inspector-data.ts";
 import { sanitizeCardText } from "./presentation.ts";
 import type { InspectorFrame } from "./inspector-frame.ts";
@@ -163,8 +163,11 @@ export class MemoryInspectorComponent implements Component, Focusable {
       else this.close();
       this.tui.requestRender(); return;
     }
+    const shortcut = decodePrintableKey(data) ?? data;
+    // Opening actions requires a fresh, unmodified press, including under Kitty's key reporting.
+    const openActions = matchesKey(data, "a") && !isKeyRelease(data) && !isKeyRepeat(data);
     if (this.view !== "list") {
-      if (data === "a" && this.tab === "memories" && this.view === "detail" && this.options.onAction) {
+      if (openActions && this.tab === "memories" && this.view === "detail" && this.options.onAction) {
         this.pendingAction = { ...this.request(), ...(this.item ? { selectedId: this.item.id } : {}) };
         this.close();
         return;
@@ -175,14 +178,14 @@ export class MemoryInspectorComponent implements Component, Focusable {
       else if (this.keybindings.matches(data, "tui.select.down")) this.setDetailScroll(currentScroll + 1);
       else if (this.keybindings.matches(data, "tui.select.pageUp") || this.keybindings.matches(data, "tui.altScreen.pageUp")) this.setDetailScroll(Math.max(0, currentScroll - delta));
       else if (this.keybindings.matches(data, "tui.select.pageDown") || this.keybindings.matches(data, "tui.altScreen.pageDown")) this.setDetailScroll(currentScroll + delta);
-      else if (data === "s" && this.view === "detail" && this.item?.source) {
+      else if (shortcut === "s" && this.view === "detail" && this.item?.source) {
         this.sourceReturn = "detail"; this.view = "source"; this.sourceScroll = 0;
-      } else if (data === "?" && this.view !== "help") {
+      } else if (shortcut === "?" && this.view !== "help") {
         this.helpReturn = this.view; this.helpScroll = 0; this.view = "help";
       }
       this.tui.requestRender(); return;
     }
-    if (data === "a" && this.tab === "memories" && this.options.onAction) {
+    if (openActions && this.tab === "memories" && this.options.onAction) {
       const selected = this.page?.items[this.selected];
       this.pendingAction = { ...this.request(), ...(selected ? { selectedId: selected.id } : {}) };
       this.close();
@@ -203,17 +206,17 @@ export class MemoryInspectorComponent implements Component, Focusable {
       this.scope = SCOPES[(SCOPES.indexOf(this.scope) + SCOPES.length - 1) % SCOPES.length]!; this.resetAndLoad();
     } else if (matchesKey(data, "right") && this.tab === "memories") {
       this.scope = SCOPES[(SCOPES.indexOf(this.scope) + 1) % SCOPES.length]!; this.resetAndLoad();
-    } else if (data === "/" && this.tab !== "context") {
+    } else if (shortcut === "/" && this.tab !== "context") {
       this.searchInput.setValue(this.query); this.setSearching(true);
-    } else if (data === "?") {
+    } else if (shortcut === "?") {
       this.helpReturn = "list"; this.helpScroll = 0; this.view = "help";
-    } else if (data === "s" && this.page?.items[this.selected]?.source) {
+    } else if (shortcut === "s" && this.page?.items[this.selected]?.source) {
       this.item = this.page.items[this.selected]; this.sourceReturn = "list"; this.view = "source"; this.sourceScroll = 0;
-    } else if (data === "n" && this.page?.nextOffset !== undefined) {
+    } else if (shortcut === "n" && this.page?.nextOffset !== undefined) {
       this.offsets.push(this.page.nextOffset); this.startLoad();
-    } else if (data === "p" && this.offsets.length > 1) {
+    } else if (shortcut === "p" && this.offsets.length > 1) {
       this.offsets.pop(); this.startLoad();
-    } else if (data === "r") this.startLoad();
+    } else if (shortcut === "r") this.startLoad();
     this.tui.requestRender();
   }
 
