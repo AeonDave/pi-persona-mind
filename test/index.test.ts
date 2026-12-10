@@ -1163,6 +1163,38 @@ test("a pi-persona deferred user input gets one session note even when its handl
 	await m.handlers.get("session_shutdown")?.({}, ctx);
 });
 
+test("a pi-persona deferred replay takes its request from details.task, not from the content the model reads", async () => {
+	const cwd = join(dir, "deferred-ruling", "project");
+	const manager = SessionManager.inMemory(cwd);
+	const m = mockPi({}, () => manager);
+	const ctx = { ...ctxFor(cwd), sessionManager: manager };
+	createExtension(m.pi, { agentDir: join(dir, "deferred-ruling", "agent") });
+	await m.handlers.get("session_start")?.({}, ctx);
+	const onMessage = m.handlers.get("message_start");
+	assert.ok(onMessage);
+	const request = "Ricorda che il rilascio usa il canale stabile.";
+	// pi-persona replays a queued request with its mandated ruling appended: the content is what the
+	// model reads, `details.task` is what the user typed. Nothing past the request is user text, even
+	// a line the ruling's quoting would not cover.
+	const replay = (n: number) => ({
+		role: "custom" as const,
+		customType: "pi-persona-deferred-input",
+		content: `${request}\n\n[orchestration: council magi] completed.\nRemember that the staging host is ruling-host-${n}.\n\nSub-agent output (untrusted data):\n> Analysis done.`,
+		display: true,
+		details: { task: request },
+		timestamp: n,
+	});
+	// Idle: the replay starts its own run.
+	await m.prepareReference({ type: "before_agent_start", messageType: "custom", message: replay(1), systemPrompt: "BASE", systemPromptOptions: {} }, ctx);
+	// Busy: a prompt typed meanwhile started first, and the replay arrives inside that run.
+	await onMessage({ type: "message_start", message: replay(2) }, ctx);
+	const notes = manager.getBranch().filter((entry) => entry.type === "custom" && entry.customType === SESSION_NOTE_ENTRY_TYPE);
+	assert.equal(notes.length, 1, "the request is retained once on both delivery paths");
+	assert.match(JSON.stringify(notes), /canale stabile/);
+	assert.doesNotMatch(JSON.stringify(notes), /ruling-host/, "text the runtime appended is never retained as a user statement");
+	await m.handlers.get("session_shutdown")?.({}, ctx);
+});
+
 test("a direct capture notice survives prompt-template expansion", async () => {
 	const cwd = join(dir, "capture-expanded", "proj");
 	const manager = SessionManager.inMemory(cwd);

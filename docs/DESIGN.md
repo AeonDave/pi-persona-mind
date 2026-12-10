@@ -113,8 +113,9 @@ After upgrading from 0.9.5, a worker saved with memory in a full-prompt override
 `prompt configuration` on resume. Start a fresh delegation with the same brief and skills in that case.
 
 Intercom/Exocom and worker output stay foreign reference material, not automatic capture requests.
-Only the reserved pi-persona-deferred-input custom type replays direct user input. This is a
-trusted-extension convention, not authentication against other code running in the same process.
+Only the reserved pi-persona-deferred-input custom type replays direct user input. Its request is
+`details.task` when present, because pi-persona appends a mandated ruling to the content the model
+reads; a replay without that field carries only the request. This is a trusted-extension convention, not authentication against other code running in the same process.
 Do not read Persona's private result archive. The supervisor explicitly retrieves a report through
 Intercom before curating a fact. A saved ref remains an opaque source string, not a cross-session grant.
 

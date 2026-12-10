@@ -981,6 +981,13 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 			.join("\n");
 	};
 
+	// pi-persona appends a mandated ruling to the content of a replayed request, so the model reads
+	// both; `details.task` holds the request alone. A replay without it carries only the request.
+	const deferredRequestText = (message: { content: unknown; details?: unknown }): string => {
+		const task = (message.details as { task?: unknown } | null | undefined)?.task;
+		return typeof task === "string" ? task : customMessageText(message.content);
+	};
+
 	// Custom messages bypass `input`. Idle custom-triggered starts are handled in before_agent_start;
 	// messages appended inside an existing run still arrive only here. A deferred input is replayed
 	// user text and may be auto-captured; async child/exocom reports remain foreign.
@@ -1007,11 +1014,12 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 			if (isDelegatedLeg || capturePolicy === "off") return;
 			if (deferredInputsProcessed.has(message)) return;
 			deferredInputsProcessed.add(message);
+			const request = deferredRequestText(message);
 			pendingInputProvenance = { source: "interactive" };
-			latestDirectInputPrompt = text;
-			rememberDirectInputPrompt(text);
-			const notice = await captureDirectCues(text, ctx, lifecycleGeneration, inputGeneration);
-			if (lifecycleGeneration === sessionLifecycleGeneration && inputGeneration === captureInputGeneration && latestDirectInputPrompt === text) {
+			latestDirectInputPrompt = request;
+			rememberDirectInputPrompt(request);
+			const notice = await captureDirectCues(request, ctx, lifecycleGeneration, inputGeneration);
+			if (lifecycleGeneration === sessionLifecycleGeneration && inputGeneration === captureInputGeneration && latestDirectInputPrompt === request) {
 				pendingCaptureNotice = notice;
 			}
 			return;
@@ -1079,7 +1087,7 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 		// Only the attributed deferred-input convention represents direct user text in a custom event.
 		// Other custom messages remain extension-authored, even if their bodies resemble user intent.
 		const directInputPrompt = customMessage
-			? customMessage.customType === "pi-persona-deferred-input" ? customMessageText(customMessage.content) : undefined
+			? customMessage.customType === "pi-persona-deferred-input" ? deferredRequestText(customMessage) : undefined
 			: userPrompt;
 		const delegatedReport = customMessage
 			? customMessage.customType === "pi-persona" ? customMessageText(customMessage.content) : undefined

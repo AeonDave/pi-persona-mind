@@ -35,7 +35,8 @@ coupled through a versioned local companion handshake to
   `mindCapture`/`mindNudge` session preference snapshots. Do not interpret retired state markers.
   Contribute effective Mind settings
   only from a supervisor via the shared settings event bus. Mirror `PI_PERSONA_LEG` /
-  `PI_PERSONA_CHILD`, and `pi-persona-deferred-input` by env/customType only.
+  `PI_PERSONA_CHILD`, and `pi-persona-deferred-input` by env/customType only. A replay's request is
+  its `details.task` when present (pi-persona appends the mandated ruling to the content), else its content.
 - Model configuration changes are not persona switches;
   `/persona models` must leave Mind's scope unchanged. Do not duplicate persona discovery here.
 - Wakes are display-only (`appendEntry` + toast). Never `sendUserMessage` / `triggerTurn`.
