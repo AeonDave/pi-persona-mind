@@ -1,9 +1,9 @@
 # Changelog
 
-## Unreleased
+## [0.9.10](https://github.com/AeonDave/pi-persona-mind/releases/tag/v0.9.10) - 2026-12-10
 
 - Require Pi 1.9.0 and align all four development SDK packages with it. Pi 1.9.0 still pins minimatch 11.0.9, so a development override scoped to that coding-agent version moves it to 11.0.10. This does not patch the user's installed Pi host.
-- Read a pi-persona replayed request from its `details.task`. pi-persona now appends the mandated ruling to the content of a request it queued behind a busy turn, and only the request is direct user input for capture and retrieval. A replay without that field is read from its content, as before.
+- Read a pi-persona replayed request from its `details.task`. pi-persona 1.21.0 appends the mandated ruling to the content of a request it queued behind a busy turn, and only the request is direct user input for capture and retrieval. Use this release with pi-persona 1.21.0 or later. A replay without that field, from an earlier pi-persona, is read from its content as before.
 
 ## [0.9.9](https://github.com/AeonDave/pi-persona-mind/releases/tag/v0.9.9) - 2026-12-04
 
