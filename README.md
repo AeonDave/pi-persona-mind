@@ -26,7 +26,7 @@ preferences across projects with the same persona.
 
 ## Quick start
 
-Mind requires **Pi 1.8.0**, **Node.js 22.19.0+** and a compatible **pi-persona 1.18.1+** release
+Mind requires **Pi 1.9.0**, **Node.js 22.19.0+** and a compatible **pi-persona 1.18.1+** release
 loaded in the same Pi instance. Install the current companion release for this Pi version.
 [pi-persona releases](https://github.com/AeonDave/pi-persona/releases)
 

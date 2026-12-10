@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Require Pi 1.9.0 and align all four development SDK packages with it. Pi 1.9.0 still pins minimatch 11.0.9, so a development override scoped to that coding-agent version moves it to 11.0.10. This does not patch the user's installed Pi host.
+
 ## [0.9.9](https://github.com/AeonDave/pi-persona-mind/releases/tag/v0.9.9) - 2026-12-04
 
 - Require Pi 1.8.0 and align all four development SDK packages with it. Remove the security overrides that applied to the Pi 1.7.0 development dependencies.
