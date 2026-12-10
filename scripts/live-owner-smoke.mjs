@@ -240,7 +240,11 @@ export default function(pi) { pi.registerProvider(createFixture().provider); }
 			const change = receipts[0].changes[0];
 			assert.deepEqual(change.before.map((entry) => entry.id).sort(), source.map((entry) => entry.id).sort(), "receipt retains both actual source facts");
 			for (const key of ["id", "kind", "text", "source", "derivedFrom"]) assert.deepEqual(saved[0][key], change.after[key], `inspected replacement ${key} matches the durable receipt`);
-			assert.deepEqual(new Set(saved[0].derivedFrom), new Set(source.map((entry) => entry.id)), "replacement preserves both source IDs");
+			// A replacement that keeps one source's exact text has that source's content-addressed ID, and
+			// an entry never lists itself in derivedFrom: its lineage is its own ID plus derivedFrom.
+			const lineage = new Set(saved[0].derivedFrom ?? []);
+			if (source.some((entry) => entry.id === saved[0].id)) lineage.add(saved[0].id);
+			assert.deepEqual(lineage, new Set(source.map((entry) => entry.id)), "replacement lineage covers both source IDs");
 			for (const entry of source) assert.ok(proposals[0].data.content.includes(entry.text), "proposal audit preserves each original fact");
 			const undone = await ctx.executeTool("memory", { action: "optimize", mode: "undo", target: "persona", receiptId: receipts[0].receiptId });
 			assert.equal(undone.isError, false);
