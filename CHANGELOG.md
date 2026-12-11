@@ -1,8 +1,8 @@
 # Changelog
 
-## [Unreleased]
+## [0.9.11](https://github.com/AeonDave/pi-persona-mind/releases/tag/v0.9.11) - 2026-12-11
 
-- Require Pi 1.9.1 and align the four development SDK packages. The scoped development override uses minimatch 11.0.12 to address the advisories affecting Pi's minimatch 11.0.9 dependency.
+- Require Pi 1.9.1 and align the four development SDK packages. The scoped development override uses minimatch 11.0.12 to address advisories affecting Pi's minimatch 11.0.9 dependency in this repository's development environment.
 - The offline host smoke waits for Pi's SDK session lifecycle and verifies that capture reads the replayed request from `details.task` while excluding the appended ruling.
 - Rebuild the supervisor's memory reference when the persona changes during a tool loop. Withhold results whose owner changed during the call. Ask Pi to stop warming after a reference is revoked or after reload, until a fresh request is confirmed.
 
