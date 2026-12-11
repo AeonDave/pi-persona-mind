@@ -7,8 +7,9 @@
  * parameters into MindService calls and formats the result the model sees.
  */
 
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import type { MindToolRegistrar } from "../extension/persona-dependency.ts";
 
 import { renderExpandableResult, toolResultText } from "../ui/presentation.ts";
 
@@ -121,7 +122,7 @@ export type GetOptimizer = (ctx: ExtensionContext) => MemoryOptimizer;
 export type GetMindActivity = (ctx: ExtensionContext) => MindActivityRunner | undefined;
 export type RunHandoff = (ctx: ExtensionContext, input: HandoffInput) => Promise<HandoffResult>;
 
-export function registerMemoryTool(pi: ExtensionAPI, getMind: GetMind, sessionMemory?: SessionMemory, getOptimizer?: GetOptimizer, getActivity?: GetMindActivity, handoff?: RunHandoff): void {
+export function registerMemoryTool(pi: MindToolRegistrar, getMind: GetMind, sessionMemory?: SessionMemory, getOptimizer?: GetOptimizer, getActivity?: GetMindActivity, handoff?: RunHandoff): void {
 	pi.registerTool({
 		name: "memory",
 		label: "Memory",

@@ -10,9 +10,8 @@
  * A compatible loaded pi-persona supplies the live memory owner; no selected persona uses `_default`.
  */
 
-import { closeSync, existsSync, fstatSync, lstatSync, openSync, readSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, fstatSync, lstatSync, openSync, readSync, unlinkSync, writeSync } from "node:fs";
 import { hostname } from "node:os";
-import { join } from "node:path";
 
 import { getAgentDir, VERSION } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -279,12 +278,13 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 	const resolveMindScope = (ctx: ExtensionContext) => resolveScope(agentDir, ctx.cwd, { persona: rawMindPersona(ctx) });
 	const captureMemoryOwner = (ctx: ExtensionContext): (() => boolean) => {
 		const generation = sessionLifecycleGeneration;
+		const ownerGeneration = memoryOwnerGeneration;
 		const manager = ctx.sessionManager;
 		const id = manager.getSessionId();
 		const file = manager.getSessionFile();
 		const scope = JSON.stringify(resolveMindScope(ctx));
 		return () => {
-			try { return generation === sessionLifecycleGeneration && ctx.sessionManager === manager && manager.getSessionId() === id && manager.getSessionFile() === file && available(ctx) && scope === JSON.stringify(resolveMindScope(ctx)); }
+			try { return generation === sessionLifecycleGeneration && ownerGeneration === memoryOwnerGeneration && ctx.sessionManager === manager && manager.getSessionId() === id && manager.getSessionFile() === file && available(ctx) && scope === JSON.stringify(resolveMindScope(ctx)); }
 			catch { return false; }
 		};
 	};
@@ -576,7 +576,11 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 	// Withhold the write tools from a worker: a leg reading/writing the supervisor persona's LTM/STM/
 	// backlog is exactly the bleed we prevent. It still INHERITS the lean block below (read-only, curated).
 	if (!isDelegatedLeg) {
-		const guardedTools = personaGuardedTools(pi, unavailableReason);
+		const guardedTools = personaGuardedTools(pi, unavailableReason, (ctx) => {
+			const owner = captureMemoryOwner(ctx);
+			const branch = sessionMemory.isCurrent(ctx) ? sessionMemory.captureOwner(ctx) : undefined;
+			return () => owner() && (branch?.() ?? true);
+		});
 		registerMemoryTool(guardedTools, getMind, sessionMemory, getOptimizer, getActivity, (ctx, input) => {
 			const ownerCurrent = captureMemoryOwner(ctx);
 			const sessionCurrent = sessionMemory.captureOwner(ctx);
@@ -620,7 +624,8 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 		if (ctx && currentSessionContext && ctx.sessionManager !== currentSessionContext.sessionManager) return;
 		if (personaUnavailable) return;
 		personaUnavailable = true;
-		supervisorReference = undefined;
+		memoryOwnerGeneration++;
+		if (supervisorReference) delete supervisorReference.projection;
 		clearInputState();
 		knowledgeReview.interrupt();
 		inspector.invalidate();
@@ -757,6 +762,7 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 	};
 	let activeScopeKey: string | undefined;
 	let sessionLifecycleGeneration = 0;
+	let memoryOwnerGeneration = 0;
 	const reconcileScope = async (ctx: ExtensionContext, lifecycleGeneration = sessionLifecycleGeneration): Promise<void> => {
 		if (lifecycleGeneration !== sessionLifecycleGeneration) return;
 		const scope = resolveMindScope(ctx);
@@ -766,7 +772,9 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 			return;
 		}
 		if (activeScopeKey === nextKey) return;
-		supervisorReference = undefined;
+		memoryOwnerGeneration++;
+		if (supervisorReference) delete supervisorReference.projection;
+		clearInputState();
 		knowledgeReview.interrupt();
 		inspector.invalidate();
 		discardOptimizer();
@@ -863,10 +871,10 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 		cueHinted.clear();
 		nestedBlockedRelays.clear();
 	};
-	const resetSessionTransientState = (): number => {
+	const resetSessionTransientState = (sameNativeSession = false): number => {
 		knowledgeReview.interrupt();
 		inspector.invalidate();
-		supervisorReference = undefined;
+		if (!sameNativeSession) supervisorReference = undefined;
 		sessionLifecycleGeneration++;
 		clearInputState();
 		emptyAnnounced = false;
@@ -992,9 +1000,15 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 	// messages appended inside an existing run still arrive only here. A deferred input is replayed
 	// user text and may be auto-captured; async child/exocom reports remain foreign.
 	pi.on("message_start", async (event, ctx) => {
-		if (!available(ctx)) return;
 		const message = event.message;
+		if (message.role === "assistant" && pendingWarmRequest) {
+			// A native assistant start confirms the SDK has installed the new real request in its
+			// warmer. A failed/aborted preparation cannot displace the prior request in this guard.
+			confirmedWarmRequest = pendingWarmRequest;
+			pendingWarmRequest = undefined;
+		}
 		supervisorReference?.anchor.observe(message);
+		if (!available(ctx)) return;
 		if (message.role !== "custom") return;
 		if (customMessagesHandledBeforeStart.has(message)) {
 			customMessagesHandledBeforeStart.delete(message);
@@ -1028,7 +1042,11 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 		pendingCaptureNotice = undefined;
 	});
 
-	let supervisorReference: { query: string; text: string; current: () => boolean; refresh: boolean; anchor: ReferenceAnchor } | undefined;
+	interface SupervisorReference { query: string; projection?: { text: string; current: () => boolean }; anchor: ReferenceAnchor }
+	let supervisorReference: SupervisorReference | undefined;
+	interface WarmRequest { referenceOwner?: () => boolean }
+	let pendingWarmRequest: WarmRequest | undefined;
+	let confirmedWarmRequest: WarmRequest | undefined;
 	const prepareInjection = async (ctx: ExtensionContext, query: string, cueHint: string, current: () => boolean, cleanup: boolean): Promise<string | undefined> => {
 		let block = "";
 		const sessionBlock = isDelegatedLeg ? "" : sessionMemory.injection(ctx, { query, maxTokens: 600 });
@@ -1064,7 +1082,15 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 
 	// A native run has one starting trigger, even when a compaction interrupts its tool loop.
 	pi.on("before_agent_start", async (event, ctx) => {
-		supervisorReference = undefined;
+		const customMessage = event.messageType === "custom" ? event.message : undefined;
+		const userPrompt = event.messageType === "user" ? event.prompt : undefined;
+		// Only the attributed deferred-input convention represents direct user text in a custom event.
+		const directInputPrompt = customMessage
+			? customMessage.customType === "pi-persona-deferred-input" ? deferredRequestText(customMessage) : undefined
+			: userPrompt;
+		const query = directInputPrompt ?? latestDirectInputPrompt ?? "";
+		const reference: SupervisorReference | undefined = isDelegatedLeg ? undefined : { query, anchor: new ReferenceAnchor(event) };
+		supervisorReference = reference;
 		if (!available(ctx)) return;
 		const lifecycleGeneration = sessionLifecycleGeneration;
 		const sameOwner = captureMemoryOwner(ctx);
@@ -1076,19 +1102,12 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 		if (!ownerCurrent()) return;
 		let provenance = pendingInputProvenance?.source;
 		pendingInputProvenance = undefined;
-		const customMessage = event.messageType === "custom" ? event.message : undefined;
 		if (customMessage) {
 			customMessagesHandledBeforeStart.add(customMessage);
 			provenance = customMessage.customType === "pi-persona-deferred-input" ? "interactive" : "extension";
 			const deferredWasAlreadyProcessed = customMessage.customType === "pi-persona-deferred-input" && deferredInputsProcessed.has(customMessage);
 			if (!deferredWasAlreadyProcessed) pendingCaptureNotice = undefined;
 		}
-		const userPrompt = event.messageType === "user" ? event.prompt : undefined;
-		// Only the attributed deferred-input convention represents direct user text in a custom event.
-		// Other custom messages remain extension-authored, even if their bodies resemble user intent.
-		const directInputPrompt = customMessage
-			? customMessage.customType === "pi-persona-deferred-input" ? deferredRequestText(customMessage) : undefined
-			: userPrompt;
 		const delegatedReport = customMessage
 			? customMessage.customType === "pi-persona" ? customMessageText(customMessage.content) : undefined
 			: userPrompt;
@@ -1140,12 +1159,11 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 				}
 			}
 		}
-		const query = directInputPrompt ?? latestDirectInputPrompt ?? "";
 		const current = inspector.captureContext(ctx);
 		const injected = await prepareInjection(ctx, query, cueHint, current, true);
 		if (injected === undefined) return;
-		if (!isDelegatedLeg) {
-			supervisorReference = { query, text: injected, current, refresh: false, anchor: new ReferenceAnchor(event) };
+		if (reference) {
+			reference.projection = { text: injected, current };
 			return;
 		}
 		if (!injected) return;
@@ -1164,28 +1182,39 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 	if (!isDelegatedLeg) {
 		pi.on("session_compact", () => {
 			if (supervisorReference) {
-				supervisorReference.refresh = true;
+				delete supervisorReference.projection;
 				supervisorReference.anchor.afterCompaction();
 			}
 		});
 		pi.on("context_with_system", async (event, ctx) => {
+			pendingWarmRequest = {};
 			const ref = supervisorReference;
 			if (!ref) return;
-			if (!ref.current()) { supervisorReference = undefined; return; }
-			if (ref.refresh) {
-				ref.refresh = false;
-				ref.text = await prepareInjection(ctx, ref.query, "", ref.current, false) ?? "";
-				if (supervisorReference !== ref || !ref.current()) return;
-			}
-			if (!ref.text) return;
 			// Pi's forced prompt replaces system messages after this hook. A request-only reference
 			// before the accepting trigger (or its summary) preserves earlier history and tool pairs.
 			const index = ref.anchor.position(event.messages);
 			if (index < 0) return;
+			if (!ref.projection?.current()) {
+				if (!available(ctx)) return;
+				const current = inspector.captureContext(ctx);
+				const text = await prepareInjection(ctx, ref.query, "", current, false);
+				if (text === undefined || supervisorReference !== ref || !current()) return;
+				ref.projection = { text, current };
+			}
+			const { text, current } = ref.projection;
+			if (!text) return;
 			const messages = event.messages.slice();
 			messages.splice(index, 0, { role: "custom", customType: "pi-persona-mind-reference", display: false,
-				content: ref.text, timestamp: messages[index]!.timestamp });
+				content: text, timestamp: messages[index]!.timestamp });
+			pendingWarmRequest = { referenceOwner: current };
 			return { messages };
+		});
+		pi.on("cache_warming_decision", () => {
+			// A reload can leave Pi warming the previous extension instance's request.
+			if (!confirmedWarmRequest) return { action: "stop" };
+			// Pi does not identify the replay in this event. During request handoff, either
+			// candidate can still be current; resume normal warming after native confirmation.
+			if (pendingWarmRequest?.referenceOwner?.() === false || confirmedWarmRequest.referenceOwner?.() === false) return { action: "stop" };
 		});
 		pi.on("agent_settled", () => { supervisorReference = undefined; });
 	}
@@ -1226,14 +1255,14 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 		return undefined;
 	});
 
-	const startSession = async (_event: unknown, ctx: ExtensionContext): Promise<void> => {
+	const startSession = async (ctx: ExtensionContext, sameNativeSession = false): Promise<void> => {
 		autoOptimize.revoke();
 		currentSessionContext = ctx;
 		discardOptimizer();
 		sessionMemory.deactivate();
 		const reason = unavailableReason(ctx);
 		if (!isDelegatedLeg && !reason) sessionMemory.activate(ctx);
-		const lifecycleGeneration = resetSessionTransientState();
+		const lifecycleGeneration = resetSessionTransientState(sameNativeSession);
 		const sessionId = sessionIdOf(ctx);
 		settingsCollectUnsubscribe?.();
 		settingsCollectUnsubscribe = undefined;
@@ -1259,7 +1288,6 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 		const mindSettings = resolveMindSettings(agentDir, process.env, sessionId);
 		capturePolicy = mindSettings.mindCapture;
 		nudgeEnabled = mindSettings.mindNudge;
-		autoOptimize.activate(ctx, true);
 		// A worker never arms/fires the supervisor's backlog wakes (nor shows a status line).
 		if (isDelegatedLeg) return;
 		settingsCollectUnsubscribe = pi.events.on("pi-persona:settings:collect:v1", (payload) => {
@@ -1279,6 +1307,7 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 			if (lifecycleGeneration !== sessionLifecycleGeneration) return;
 			await reconcileScope(ctx, lifecycleGeneration);
 			if (lifecycleGeneration !== sessionLifecycleGeneration) return;
+			autoOptimize.activate(ctx, true);
 			await armWakes(ctx);
 			if (lifecycleGeneration !== sessionLifecycleGeneration) return;
 			lastArmedMigrationGeneration = migrationGeneration;
@@ -1298,7 +1327,7 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 			}
 		}
 	};
-	pi.on("session_start", startSession);
+	pi.on("session_start", (_event, ctx) => startSession(ctx));
 	pi.events.on(PERSONA_MEMORY_OWNER_CHANGED, (value: unknown) => {
 		const ctx = currentSessionContext;
 		if (!ctx) return;
@@ -1307,11 +1336,12 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 		knowledgeReview.interrupt();
 		if (!changed.ready) { onPersonaUnavailable(); return; }
 		if (!available(ctx)) return;
-		autoOptimize.activate(ctx);
 		const generation = sessionLifecycleGeneration;
 		void (async () => {
-			if (!sessionActive && !sessionStarting) { await startSession({}, ctx); return; }
-			await reconcileScope(ctx, generation);
+			if (!sessionActive && !sessionStarting) { await startSession(ctx, true); return; }
+			const reconciled = reconcileScope(ctx, generation);
+			autoOptimize.activate(ctx);
+			await reconciled;
 			if (generation !== sessionLifecycleGeneration || !available(ctx)) return;
 			await ensureLegacyMigrated(ctx);
 			if (generation === sessionLifecycleGeneration && available(ctx)) await refreshStatus(ctx);

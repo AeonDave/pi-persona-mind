@@ -5,7 +5,7 @@ import { compactMemoryText, MEMORY_KINDS, MAX_MEMORY_ID_CHARS, MAX_MEMORY_SOURCE
 import type { MemoryEntry } from "../core/memory.ts";
 import type { MemoryOptimizer } from "../core/optimize-service.ts";
 import type { OptimizeUndone } from "../core/optimize-history.ts";
-import { isOptimizeTarget, MAX_OPTIMIZE_OPERATIONS, MAX_OPTIMIZE_SOURCES, type OptimizeApplied, type OptimizeFailure, type OptimizeInspection, type OptimizeOperation, type OptimizePlan, type OptimizeTarget } from "../core/optimize.ts";
+import { MAX_OPTIMIZE_OPERATIONS, MAX_OPTIMIZE_SOURCES, type OptimizeApplied, type OptimizeFailure, type OptimizeInspection, type OptimizeOperation, type OptimizePlan, type OptimizeTarget } from "../core/optimize.ts";
 
 import { formatMemoryHistory } from "./memory-history.ts";
 

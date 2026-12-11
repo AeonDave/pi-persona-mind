@@ -26,7 +26,7 @@ const companionFixture: ExtensionFactory = (pi) => {
   });
 };
 
-export async function runtimeHarness(root: string, extensionPath: string | ExtensionFactory, factories: ExtensionFactory[] = [], options: { companion?: boolean; additionalExtensionPaths?: string[] } = {}) {
+export async function runtimeHarness(root: string, extensionPath: string | ExtensionFactory, factories: ExtensionFactory[] = [], options: { companion?: boolean; additionalExtensionPaths?: string[]; warmCache?: boolean } = {}) {
   assert.equal(VERSION, MIN_PI_VERSION, "run against the supported current host");
   const cwd = join(root, "workspace");
   const agentDir = join(root, "agent");
@@ -59,12 +59,17 @@ export async function runtimeHarness(root: string, extensionPath: string | Exten
       modelsStorePath: join(agentDir, "offline-models.json"),
       refreshOnCreate: false, allowModelNetwork: false,
     });
-    const faux = fauxProvider({ provider: "companion-offline-test", models: [{ id: "offline" }] });
+    const faux = fauxProvider({
+      provider: "companion-offline-test",
+      models: [{ id: "offline", ...(options.warmCache ? { cost: { input: 100_000, output: 1, cacheRead: 0, cacheWrite: 100_000 } } : {}) }],
+    });
+    const model = faux.getModel();
+    if (options.warmCache) model.promptCache = { short: 11 };
     runtime.registerNativeProvider(faux.provider);
     await runtime.setRuntimeApiKey("companion-offline-test", "synthetic-not-transmitted");
     const { session } = await createAgentSession({
       cwd, agentDir, resourceLoader: loader, settingsManager: settings,
-      modelRuntime: runtime, model: faux.getModel(), sessionManager: SessionManager.inMemory(cwd),
+      modelRuntime: runtime, model, sessionManager: SessionManager.inMemory(cwd),
       noTools: "builtin",
     });
     createdSession = session;

@@ -206,7 +206,7 @@ after(async () => {
 	await rm(dir, { recursive: true, force: true });
 });
 
-test("the Pi host floor comparison requires Pi 1.9.0 or later", () => {
+test("the Pi host floor comparison requires Pi 1.9.1 or later", () => {
 	assert.equal(isSupportedPiVersion("0.99.9"), false);
 	assert.equal(isSupportedPiVersion("1.4.9"), false);
 	assert.equal(isSupportedPiVersion("1.5.1"), false);
@@ -220,9 +220,11 @@ test("the Pi host floor comparison requires Pi 1.9.0 or later", () => {
 	assert.equal(isSupportedPiVersion("1.8.0"), false);
 	assert.equal(isSupportedPiVersion("1.8.99"), false);
 	assert.equal(isSupportedPiVersion("1.9.0-rc.1"), false);
-	assert.equal(isSupportedPiVersion("1.9.0"), true);
-	assert.equal(isSupportedPiVersion("1.9.0+host.1"), true);
-	assert.equal(isSupportedPiVersion("1.9.1-alpha.1"), true);
+	assert.equal(isSupportedPiVersion("1.9.0"), false);
+	assert.equal(isSupportedPiVersion("1.9.1-alpha.1"), false);
+	assert.equal(isSupportedPiVersion("1.9.1"), true);
+	assert.equal(isSupportedPiVersion("1.9.1+host.1"), true);
+	assert.equal(isSupportedPiVersion("1.9.2-alpha.1"), true);
 	assert.equal(isSupportedPiVersion("2.0.0"), true);
 	assert.equal(isSupportedPiVersion("unknown"), false);
 	assert.equal(isSupportedPiVersion("01.0.0"), false);
@@ -1837,14 +1839,19 @@ test("a blocked delegated leg surfaces a backlog nudge on both delivery paths", 
 	assert.equal(status.filter((value) => /backlog add/.test(value)).length, 0, "a non-delegation tool result never nudges");
 });
 
-test("Pi 1.2 custom before_agent_start reports use message metadata, not a user prompt", async () => {
+test("native custom before_agent_start reports use message metadata, not a user prompt", async (t) => {
 	const m = mockPi();
 	const status: string[] = [];
 	const cwd = join(dir, "blocked-custom-before", "proj");
 	const ctx = { ...ctxFor(cwd), cwd, mode: "tui", hasUI: true, ui: { setStatus: (_k: string, value: string) => status.push(value), notify: () => {}, theme: { fg: (_c: string, s: string) => s } } };
 	createExtension(m.pi, { agentDir: join(dir, "blocked-custom-before", "agent") });
+	t.after(async () => { await m.handlers.get("session_shutdown")?.({}, ctx); });
+	await m.handlers.get("session_start")?.({}, ctx);
+	// A pending migration legitimately owns the status line. Test trigger provenance once Mind is ready.
+	await waitForCondition("migration has yielded the status line", () => /^mind 0L/.test(status.at(-1) ?? ""), 5_000);
+	status.length = 0;
 
-	// Pi 1.2 BeforeAgentStartEvent's custom variant carries messageType + message, and has no prompt.
+	// BeforeAgentStartEvent's custom variant carries messageType + message, and has no prompt.
 	const makeMessage = (runId: string, text: string) => ({
 		role: "custom" as const,
 		customType: "pi-persona",

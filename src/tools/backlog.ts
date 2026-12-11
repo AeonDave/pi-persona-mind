@@ -7,8 +7,9 @@
  * Thin glue over MindService.
  */
 
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import type { MindToolRegistrar } from "../extension/persona-dependency.ts";
 
 import { renderExpandableResult, toolResultText } from "../ui/presentation.ts";
 
@@ -66,7 +67,7 @@ export function formatDueTime(epochMs: number, now = Date.now()): string {
 	return delta > 0 ? `in ${durationLabel(delta)}` : `${durationLabel(-delta)} overdue`;
 }
 
-export function registerBacklogTool(pi: ExtensionAPI, getMind: GetMind): void {
+export function registerBacklogTool(pi: MindToolRegistrar, getMind: GetMind): void {
 	pi.registerTool({
 		name: "backlog",
 		label: "Backlog",

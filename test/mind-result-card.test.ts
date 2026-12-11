@@ -6,7 +6,7 @@ import { Text, type Component } from "@earendil-works/pi-tui";
 import { formatAutoInputSkip } from "../src/extension/auto-optimize.ts";
 import type { OptimizeInspection } from "../src/core/optimize.ts";
 import { CARD_FRAME_EVENT, createMindCardUI, type CardFrameFactory } from "../src/ui/card-frame.ts";
-import { MIND_RESULT_ENTRY_TYPE, registerMindResultRenderer } from "../src/ui/mind-result-card.ts";
+import { registerMindResultRenderer } from "../src/ui/mind-result-card.ts";
 
 type CardTheme = { fg: (_name: string, text: string) => string; bold: (text: string) => string };
 type Renderer = (entry: { data?: unknown }, options: { expanded: boolean; keyHint: (id: string, description: string) => string }, theme: CardTheme) => Component | undefined;

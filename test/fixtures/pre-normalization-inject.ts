@@ -1,12 +1,12 @@
 /** Frozen repository MIT source, evaluation only. Original git blob:
- * 9b4358f0af28745f0fc76c13a35fe845e75cf177 (only relative imports relocated).
+ * 9b4358f0af28745f0fc76c13a35fe845e75cf177 (imports relocated and unused type import omitted).
  * Snapshot retains the real pinning, tier selection, wrappers and token-fitting behavior.
  */
 /** Deterministic, model-free rendering of the supervisor's persistent memory reference block. */
 
 import type { BacklogEntry } from "../../src/core/backlog.ts";
 import { DEFAULT_MEMORY_CONTEXT_TOKENS, estimateTokens, fitContextItems, type ContextBudgetCandidate } from "../../src/core/context-budget.ts";
-import { ageLabel, compactMemoryText, type MemoryEntry, type MemoryKind, MAX_MEMORY_TEXT_CHARS, nearExpiry } from "../../src/core/memory.ts";
+import { ageLabel, compactMemoryText, type MemoryEntry, MAX_MEMORY_TEXT_CHARS, nearExpiry } from "../../src/core/memory.ts";
 import { rankMemoryEntries, rankRetrievalEntries } from "./pre-normalization-retrieval.ts";
 import { scanContent } from "../../src/core/scanner.ts";
 

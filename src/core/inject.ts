@@ -2,7 +2,7 @@
 
 import type { BacklogEntry } from "./backlog.ts";
 import { DEFAULT_MEMORY_CONTEXT_TOKENS, estimateTokens, fitContextItems, type ContextBudgetCandidate } from "./context-budget.ts";
-import { ageLabel, compactMemoryText, type MemoryEntry, type MemoryKind, MAX_MEMORY_TEXT_CHARS, nearExpiry } from "./memory.ts";
+import { ageLabel, compactMemoryText, type MemoryEntry, MAX_MEMORY_TEXT_CHARS, nearExpiry } from "./memory.ts";
 import { rankMemoryEntries, rankRetrievalEntries } from "./retrieval.ts";
 import { scanContent } from "./scanner.ts";
 

@@ -9,7 +9,7 @@ the user workflow is in [README](../README.md). Local design rationale and evalu
 This design contract describes the current development tree; released changes are recorded separately
 in CHANGELOG.md.
 
-Target the latest stable Pi only, currently 1.9.0, and Node >=22.19. All four development Pi packages
+Target the latest stable Pi only, currently 1.9.1, and Node >=22.19. All four development Pi packages
 are pinned together; runtime host/typebox packages remain optional wildcard peers. No second host
 runtime or historical hook-shape adapter is bundled. A development-only security override does not
 patch an installed host.
@@ -142,18 +142,30 @@ An in-memory session is not advertised as restart-durable.
 
 The supervisor gets one request-local, labelled memory reference. Pi converts it to user-role
 content for the provider. On ordinary tool continuations the reference stays at the turn's
-starting input. If Pi compacts inside the run, Mind rebuilds it from the current owner's stores
-and active-branch notes and places it before the native summary. This preserves changes made by
-tools since the run began. Mind adds no reference to the session log or summary prompt.
+starting input. A Persona switch invalidates the stored projection while keeping its turn anchor.
+On the next request, Mind builds the reference from the current owner's stores and active-branch
+notes. If Pi compacts inside the run, Mind refreshes the same data and places the result before the
+native summary. This preserves changes made by tools since the run began. Mind adds no reference to
+the session log or summary prompt. Mind also checks the accepting owner and branch when a tool
+finishes, withholding stale results even if the original persona was selected again.
 The worker retains its separate lean system-prompt contract and selected skills. Explicit
 memory tool arguments, results and anything the model repeats follow Pi's ordinary history rules.
 
-Pi can also replay a previously sent request to warm an eligible provider cache. If the memory
-owner changes, that replay can still contain the previous owner's reference. Pi 1.9.0 reuses the
-original request context. Its warming decision exposes costs and an action without a request ID,
-so Mind cannot reliably veto only that replay. Pi's global `cacheWarming`
-setting defaults to `"idle"` for eligible, cost-effective requests. `"streaming"` limits warming
-to active runs, and `"off"` disables warm requests. [Pi 1.9.0 settings](https://github.com/earendil-works/pi/blob/v1.9.0/packages/coding-agent/docs/settings.md)
+Mind checks the reference owner before returning its projection to Pi. Pi can await later context
+handlers or provider preparation before dispatch. An owner switch in that interval can still send
+the projection prepared for the previous owner.
+
+Pi 1.9.1 warms eligible provider caches by replaying the original request context. Because the
+warming decision supplies no request ID, Mind stops warming if a pending projection or the last
+assistant-confirmed request carries a revoked reference. Pi can retain a scheduled replay across
+`/reload`, so a new Mind instance also requests a stop until it sees its own request confirmed.
+A native assistant start confirms the request and restores Pi's normal decision. Mind
+checks the owner when its decision hook runs. Pi awaits each handler and accepts subsequent
+overrides, so a later extension can delay dispatch past an owner switch or replace Mind's action.
+Requests already sent and copies retained by the provider are outside the hook's control. Pi's
+global `cacheWarming` setting defaults to `"idle"`
+for eligible, cost-effective requests. `"streaming"` limits warming to active runs, and `"off"` disables
+warm requests. [Pi 1.9.1 settings](https://github.com/earendil-works/pi/blob/v1.9.1/packages/coding-agent/docs/settings.md)
 
 ## Cross-session handoffs
 
@@ -593,7 +605,7 @@ language detector, language-specific factor, local tokenizer execution or runtim
 The reference encoding is not the current model's billing counter, and eight curated vectors do not
 establish broad language coverage or justify automatic budget tuning. The runtime budget is unchanged.
 
-Tests isolate PI_PERSONA_* and use a throwaway profile, the actual Pi 1.9.0 SDK/tool pipeline and
+Tests isolate PI_PERSONA_* and use a throwaway profile, the actual Pi 1.9.1 SDK/tool pipeline and
 offline providers, and join session_shutdown before SDK disposal. Native session tests cover persisted
 reopen, branch/fork, in-memory behavior and owner revocation. Store tests cover lost writes, stale plans,
 invalid inputs and concurrent apply. Installed-host/package qualification complements source tests.

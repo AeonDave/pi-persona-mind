@@ -443,7 +443,7 @@ test("action payload tracks actual list/detail selection and is unavailable with
   const otherTab = createMemoryInspectorComponent(
     { terminal: { rows: 24 }, requestRender() {} } as never, theme as never,
     { getKeys: (action: string) => ({ "tui.select.up": ["up"], "tui.select.down": ["down"], "tui.select.confirm": ["enter"], "tui.input.submit": ["enter"], "tui.select.cancel": ["escape"] }[action] ?? []), matches: (data: string, action: string) => ({ "tui.select.cancel": data === "ESC" || data === "\u001b" }[action] ?? false) } as never,
-    () => {}, { frame, load: async (request) => page([{ id: "context-id", title: "Context row", body: "body" }]), isCurrent: () => true, initialTab: "context", onAction: async () => {} },
+    () => {}, { frame, load: async () => page([{ id: "context-id", title: "Context row", body: "body" }]), isCurrent: () => true, initialTab: "context", onAction: async () => {} },
   );
   await tick(); otherTab.handleInput("a");
   assert.equal(otherTab.takeAction(), undefined, "context and timeline tabs never expose the mutation launcher");
@@ -505,7 +505,7 @@ test("mid-detail scroll shows both range indicators and keeps the complete back/
 
 test("navigation labels fit, reverse tabs work, source return paths and help preserve scroll", async () => {
   const longBody = Array.from({ length: 50 }, (_, i) => `detail-${i}`).join("\\n");
-  const h = harness(async (r) => page([{ id: "one", title: "Selected", body: longBody, source: { title: "Origin", body: "source body" } }], 0, 12));
+  const h = harness(async () => page([{ id: "one", title: "Selected", body: longBody, source: { title: "Origin", body: "source body" } }], 0, 12));
   await tick();
   const list = h.render(80, 24);
   const mediumList = h.render(80, 12);

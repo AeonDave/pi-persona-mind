@@ -1,8 +1,8 @@
 <h1 align="center">pi-persona-mind</h1>
 
-**Local memory for Pi and pi-persona.** Save a decision once and recall it the next time you open
-the repository. Keep temporary constraints on the current session branch and carry personal
-preferences across projects with the same persona.
+**Local memory for Pi and pi-persona.** Recall repository decisions in a new session, carry
+preferences across projects with the same persona, and keep temporary notes on the active session
+branch.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/AeonDave/pi-persona-mind/v0.9.10/assets/banner.png" width="540" alt="pi-persona-mind — durable memory for Pi">
@@ -12,21 +12,9 @@ preferences across projects with the same persona.
 [![npm version](https://img.shields.io/npm/v/@aeondave/pi-persona-mind?logo=npm)](https://www.npmjs.com/package/@aeondave/pi-persona-mind)
 [![License](https://img.shields.io/github/license/AeonDave/pi-persona-mind)](LICENSE)
 
-## Features
-
-| What you can do | How it works |
-|---|---|
-| Choose who remembers | Save a fact for one session branch, one repository, one persona across projects, or explicitly share it across personas. |
-| Recover context after compaction | After Pi compacts a tool loop, Mind refreshes the supervisor’s reference from the active branch and scoped stores. It can include a fact saved moments earlier. |
-| Find and inspect a decision | Search by words, code identifiers, tags or paths. Press **F10** to browse complete records, see the last context Mind prepared, or read the active-branch timeline. |
-| Give workers relevant context | Delegated workers get a short memory selection alongside their assigned skills. The supervisor keeps the session notes and memory-writing tools. |
-| Pick up unfinished work | Save a handoff with the goal, progress, next step and references. Open it in a later session with the same project and persona. |
-| Defer a task | Add it to the project backlog with a reminder. Pi notifies you while it is open without waking the model. |
-| Maintain saved knowledge | Consolidate related facts, inspect the history of a changed decision, or review a fact against evidence you select. |
-
 ## Quick start
 
-Mind requires **Pi 1.9.0**, **Node.js 22.19.0+** and a compatible **pi-persona 1.18.1+** release
+Mind requires **Pi 1.9.1**, **Node.js 22.19.0+** and a compatible **pi-persona 1.18.1+** release
 loaded in the same Pi instance. Install the current companion release for this Pi version.
 [pi-persona releases](https://github.com/AeonDave/pi-persona/releases)
 
@@ -36,15 +24,29 @@ pi install npm:@aeondave/pi-persona-mind
 ```
 
 Restart Pi or run **`/reload`**. For an existing installation, run `pi update <source>` for each
-package, using the same `npm:` sources shown above. Mind stores project, persona and shared facts
-in the active Pi profile, selected by `pi --agent-dir <dir>` or `PI_CODING_AGENT_DIR`.
+package, using the same `npm:` sources shown above. Mind uses the active Pi profile for project,
+persona and shared storage.
 
-Try this in a repository:
+Try this in a repository.
 
 1. Ask **“Save this as a durable project decision: every database schema change needs a migration.”**
 2. Open a fresh Pi session in the same repository and ask **“What did we decide about schema changes?”**
-3. Press **F10 → Memories** to read the full saved record. **Context** shows which excerpts Mind
-   selected for the turn. Use **`/mind doctor`** to inspect the active settings or a storage warning.
+3. Press **F10** and select **Memories** to read the full saved record. **Context** shows the last
+   reference Mind prepared. Use `/mind doctor` to check active settings or storage warnings.
+
+## Features
+
+- **Ranked recall.** Search saved facts by words, code identifiers, tags or paths. Mind supplies
+  relevant excerpts within a context budget and refreshes the supervisor’s reference after Pi
+  compacts a tool loop.
+- **Memory inspector.** Use **F10** to browse full records, inspect prepared context or read the
+  active branch’s timeline.
+- **Worker context.** Delegated workers receive a short selection of objectives and durable facts
+  alongside their assigned skills. Session notes and memory tools stay with the supervisor.
+- **Handoffs and reminders.** Save the goal, progress, next step and references for a later session
+  with the same project and persona. Backlog reminders appear in Pi without starting a model turn.
+- **Maintenance.** Consolidate related facts, inspect replacement history or review a fact against
+  evidence you select.
 
 ## Choose what persists
 
@@ -53,10 +55,9 @@ Repeating the same capture reuses the existing note on that branch. Session note
 and resuming the saved branch. A new session starts with its own notes.
 
 For **durable memory**, name the destination when asking the agent to save a fact. **Project** keeps
-a repository decision available across personas. **Persona** carries a preference across projects.
-**Shared** makes a fact available across personas. These facts have no automatic expiry. Mind
-selects relevant excerpts within a context budget and sends them to the session model. Ask for
-the complete record when you need an exact command or the conditions under which a workaround applies.
+a repository decision available to personas working in that repository. **Persona** carries a fact
+across projects with the same persona. **Shared** makes a fact available across personas and
+projects in the same Pi profile. Durable facts have no automatic expiry.
 
 **Working project memory** and **backlog items** expire after 48 hours by default. A reminder set
 for a later date extends the item's expiry. For longer work, ask the agent to save a handoff.

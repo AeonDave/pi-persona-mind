@@ -1,5 +1,6 @@
 /** Mind requires the loaded Persona extension's public, synchronous capability protocol. */
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { TSchema } from "typebox";
 
 export const PERSONA_COMPANION_CHANNEL = "pi-persona:companion:v1";
 export const PERSONA_MEMORY_OWNER_CHANNEL = "pi-persona:memory-owner:v1";
@@ -60,17 +61,36 @@ export function queryPersonaDependency(pi: Pick<ExtensionAPI, "events">): Person
 	} catch { return { ok: false, reason: PERSONA_REQUIRED_REASON }; }
 }
 
-/** Active tool selection is discovery only; this wrapper also guards direct programmatic execution. */
-export function personaGuardedTools(pi: ExtensionAPI, unavailableReason: (ctx: ExtensionContext) => string | undefined): ExtensionAPI {
-	const guarded = Object.create(pi) as ExtensionAPI;
-	guarded.registerTool = (definition) => pi.registerTool({
-		...definition,
-		async execute(...args) {
-			const reason = unavailableReason(args[4]);
-			// Pi converts thrown tool errors to its native error result, also for executeTool().
-			if (reason) throw new Error(reason);
-			return definition.execute(...args);
-		},
-	});
-	return guarded;
+export interface MindToolRegistrar {
+	registerTool<TParams extends TSchema>(definition: ToolDefinition<TParams, Record<string, unknown>>): void;
+}
+
+/** Active tool selection is discovery only; admission and settlement also cover programmatic calls. */
+export function personaGuardedTools(
+	pi: Pick<ExtensionAPI, "registerTool">,
+	unavailableReason: (ctx: ExtensionContext) => string | undefined,
+	captureOwner: (ctx: ExtensionContext) => () => boolean,
+): MindToolRegistrar {
+	return {
+		registerTool: (definition) => pi.registerTool({
+			...definition,
+			async execute(...args) {
+				const ctx = args[4];
+				const reason = unavailableReason(ctx);
+				// Pi converts thrown tool errors to its native error result, also for executeTool().
+				if (reason) throw new Error(reason);
+				const current = captureOwner(ctx);
+				try {
+					const result = await definition.execute(...args);
+					if (current()) return result;
+				} catch (error) {
+					if (current()) throw error;
+				}
+				return {
+					content: [{ type: "text", text: "The Mind owner changed while this call was running. Inspect the original scope before retrying a change." }],
+					details: { ok: false, reason: "owner_changed" },
+				};
+			},
+		}),
+	};
 }

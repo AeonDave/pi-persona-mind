@@ -6,7 +6,6 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { resolveScope } from "../src/core/scope.ts";
-import { MindService } from "../src/core/service.ts";
 import type { MemoryEntry } from "../src/core/memory.ts";
 
 const fixture = fileURLToPath(new URL("./fixtures/memory-process.ts", import.meta.url));
