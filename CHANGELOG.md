@@ -1,10 +1,11 @@
 # Changelog
 
-## Unreleased
+## [0.9.12](https://github.com/AeonDave/pi-persona-mind/releases/tag/v0.9.12) - 2026-12-12
 
 - Require Pi 1.10.0 and align all four development SDK packages. Pi still pins minimatch 11.0.9, so the development override retains 11.0.12.
 - Show where recalled facts are stored and when working facts expire. Refuse an expiry on a permanent save.
 - Improve matching for Italian questions, paths and long requests. Reuse ranking scores and avoid repeating identical facts across memory tiers.
+- Preserve whole Unicode characters when shortening notes, handoffs and memory references.
 - Reject malformed direct tool calls before they can route a note to the wrong scope or close a backlog item.
 - Keep project memory tied to the physical workspace. Recheck ownership and expiry on writes and avoid replaying a stale reference after a failed request.
 - Keep pending reminders through branch changes and cleanup. Page missed reminders under a single notification and acknowledge only displayed deadlines.
