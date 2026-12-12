@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { realpathSync } from "node:fs";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
@@ -91,32 +91,42 @@ test("projectSlug is a deterministic slug + 24-hex hash", () => {
 	assert.match(a, /^my-proj-[0-9a-f]{24}$/);
 });
 
-test("projectSlug caches successful default canonicalization but leaves injected seams uncached", async () => {
-	const project = join(dir, "canonical-cache-project");
-	await mkdir(project, { recursive: true });
-	const original = realpathSync.native;
-	let calls = 0;
-	realpathSync.native = ((path: string) => {
-		calls++;
-		return original(path);
-	}) as typeof realpathSync.native;
-	try {
-		const first = projectSlug(project);
-		const second = projectSlug(project);
-		assert.equal(first, second);
-		assert.equal(calls, 1, "the successful default canonical path is reused");
-	} finally {
-		realpathSync.native = original;
-	}
+for (const existingAlias of [true, false]) {
+	test(`resolveScope follows the current target after ${existingAlias ? "retargeting a workspace link" : "replacing a workspace directory with a link"}`, async () => {
+		const root = join(dir, existingAlias ? "retarget" : "replacement");
+		const workspace = join(root, "workspace");
+		const first = existingAlias ? join(root, "first") : workspace;
+		const second = join(root, "second");
+		const agentDir = join(root, "agent");
+		const options = { persona: "elite" };
+		const linkType = process.platform === "win32" ? "junction" : "dir";
+		for (const project of [first, second]) await mkdir(join(project, ".git"), { recursive: true });
+		if (existingAlias) await symlink(first, workspace, linkType);
+		const initial = resolveScope(agentDir, workspace, options);
+		assert.deepEqual(initial.paths, resolveScope(agentDir, first, options).paths);
+		if (existingAlias) await unlink(workspace);
+		else await rename(workspace, join(root, "moved-first"));
+		await symlink(second, workspace, linkType);
 
-	let seamCalls = 0;
-	const seam = (path: string): string => {
-		seamCalls++;
-		return path;
-	};
-	projectSlug(project, { realpath: seam });
-	projectSlug(project, { realpath: seam });
-	assert.equal(seamCalls, 2, "injected realpath seams remain observable");
+		const switched = resolveScope(agentDir, workspace, options);
+		assert.notEqual(switched.paths.projectLtm, initial.paths.projectLtm);
+		assert.deepEqual(switched.paths, resolveScope(agentDir, second, options).paths);
+		assert.equal(switched.projectRoot, realpathSync.native(second));
+	});
+}
+
+test("a link to a repository subdirectory selects the physical Git root", async () => {
+	const project = join(dir, "subdirectory-repo");
+	const nested = join(project, "src");
+	const alias = join(dir, "subdirectory-alias");
+	const agentDir = join(dir, "subdirectory-agent");
+	await mkdir(join(project, ".git"), { recursive: true });
+	await mkdir(nested);
+	await symlink(nested, alias, process.platform === "win32" ? "junction" : "dir");
+	const options = { persona: "elite" };
+	const physical = resolveScope(agentDir, nested, options);
+	assert.equal(physical.projectRoot, realpathSync.native(project));
+	assert.deepEqual(resolveScope(agentDir, alias, options), physical);
 });
 
 test("projectSlug canonicalizes realpath aliases and Windows case through testable seams", () => {
@@ -151,12 +161,20 @@ test("findProjectRoot never treats the home directory as a git project root", ()
 
 test("resolveScope marks the home directory itself as an isolated workspace", async () => {
 	const home = join(dir, "fake-home");
-	await mkdir(home, { recursive: true });
-	const scope = resolveScope(join(dir, "home-agent"), home, { persona: null, homedir: home });
+	const alias = join(dir, "fake-home-alias");
+	await mkdir(join(home, ".git"), { recursive: true });
+	await symlink(home, alias, process.platform === "win32" ? "junction" : "dir");
+	const agentDir = join(dir, "home-agent");
+	const scope = resolveScope(agentDir, home, { persona: null, homedir: home });
 	assert.equal(scope.homeWorkspace, true);
+	assert.deepEqual(resolveScope(agentDir, alias, { persona: null, homedir: home }), scope);
+	assert.deepEqual(resolveScope(agentDir, home, { persona: null, homedir: alias }), scope);
+	const scratch = join(home, "scratch");
+	await mkdir(scratch);
+	assert.equal(resolveScope(agentDir, join(alias, "scratch"), { persona: null, homedir: home }).projectRoot, realpathSync.native(scratch));
 	const proj = join(dir, "real-proj");
 	await mkdir(join(proj, ".git"), { recursive: true });
-	const real = resolveScope(join(dir, "home-agent"), proj, { persona: null, homedir: home });
+	const real = resolveScope(agentDir, proj, { persona: null, homedir: home });
 	assert.equal(real.homeWorkspace, undefined);
 });
 

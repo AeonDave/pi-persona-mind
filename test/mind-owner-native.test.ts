@@ -169,3 +169,80 @@ for (const reload of [false, true]) test(`the native cache warmer drops a revoke
     assert.equal(requests[2]!.text, requests[3]!.text, "Pi replayed exactly the current request context");
   } finally { t.mock.timers.reset(); await h?.dispose(); await rm(root, { recursive: true, force: true }); }
 });
+
+test("an assistant error before provider dispatch cannot confirm a replacement cache request", { timeout: 20_000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "mind-warming-failed-preparation-"));
+  const owner = liveOwner();
+  const requests: string[] = [];
+  let release!: () => void;
+  let entered!: () => void;
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  const failedPreparation = new Promise<void>((resolve) => { entered = resolve; });
+  let h!: Harness;
+  let run: Promise<void> | undefined;
+  let invalidateContext = false;
+  const fixture: ExtensionFactory = (pi) => {
+    createExtension(pi);
+    pi.registerTool({
+      name: "select_beta", label: "Select beta", description: "Change the offline memory owner.", parameters: Type.Object({}),
+      execute: async () => {
+        owner.select(h, "beta");
+        invalidateContext = true;
+        return { content: [{ type: "text", text: "Selected." }], details: {} };
+      },
+    });
+    pi.on("context_with_system", ({ messages }) => {
+      // Simulate a later extension producing malformed context that native Pi cannot convert.
+      if (invalidateContext) return { messages: [...messages, null as never] };
+    });
+    pi.on("message_start", async ({ message }) => {
+      if (message.role === "assistant" && message.stopReason === "error") {
+        entered();
+        // The last provider response still carries usage until Pi persists this failure.
+        await released;
+      }
+    });
+  };
+  try {
+    h = await runtimeHarness(root, fixture, [owner.companion], { companion: false, warmCache: true });
+    await h.bind();
+    await seed(h);
+    h.session.setActiveToolsByName(["select_beta", "memory"]);
+    h.faux.setResponses([
+      (ctx) => { requests.push(JSON.stringify(ctx.messages)); return fauxAssistantMessage(fauxToolCall("select_beta", {}), { stopReason: "toolUse" }); },
+      (ctx) => { requests.push(JSON.stringify(ctx.messages)); return fauxAssistantMessage("Cache warmed."); },
+    ]);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    run = h.session.prompt("Start as alpha and switch to beta.");
+    await Promise.race([failedPreparation, run.then(() => assert.fail("native context conversion did not fail"))]);
+    assert.equal(requests.length, 1, "beta's request failed before reaching the provider");
+    assert.match(requests[0]!, new RegExp(ALPHA));
+    assert.equal(h.session.cacheWarmingStatus?.decision?.action, "warm");
+    t.mock.timers.tick(1000);
+    await setImmediate();
+    assert.equal(requests.length, 1, "the previously scheduled alpha replay was stopped");
+    assert.equal(h.session.cacheWarmingStatus?.reason, "stopped by extension");
+
+    release();
+    await run;
+    invalidateContext = false;
+    const respond: FauxResponseFactory = (ctx) => {
+      requests.push(JSON.stringify(ctx.messages));
+      return fauxAssistantMessage("Recovered as beta.");
+    };
+    h.faux.setResponses([respond, respond]);
+    await h.session.prompt("Retry as beta.");
+    t.mock.timers.tick(1000);
+    await setImmediate();
+    assert.equal(requests.length, 3, "a successful beta request restores ordinary warming");
+    assert.match(requests[2]!, new RegExp(BETA));
+    assert.doesNotMatch(requests[2]!, new RegExp(ALPHA));
+    assert.equal(requests[2], requests[1]);
+  } finally {
+    release();
+    await run?.catch(() => {});
+    t.mock.timers.reset();
+    await h?.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});

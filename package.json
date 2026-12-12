@@ -82,18 +82,18 @@
     }
   },
   "overrides": {
-    "@earendil-works/pi-coding-agent@1.9.1": {
+    "@earendil-works/pi-coding-agent@1.10.0": {
       "minimatch": "11.0.12"
     }
   },
   "devDependencies": {
-    "@earendil-works/pi-agent-core": "1.9.1",
-    "@earendil-works/pi-ai": "1.9.1",
-    "@earendil-works/pi-coding-agent": "1.9.1",
-    "@earendil-works/pi-tui": "1.9.1",
+    "@earendil-works/pi-agent-core": "1.10.0",
+    "@earendil-works/pi-ai": "1.10.0",
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@earendil-works/pi-tui": "1.10.0",
     "@types/node": "^22.0.0",
     "tsx": "^4.19.0",
-    "typebox": "*",
+    "typebox": "1.3.27",
     "typescript": "^7.0.2"
   }
 }

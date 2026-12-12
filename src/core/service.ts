@@ -10,8 +10,12 @@
  */
 
 import { randomUUID } from "node:crypto";
-import type { BacklogEntry, BacklogState, TransitionResult } from "./backlog.ts";
-import { clampBacklogMax, compactTerminal, makeBacklog, openItems, orderBacklog, pruneExpired as pruneExpiredBacklog, transition, validateBacklog, viewFor, MAX_BACKLOG_NOTE_CHARS, MAX_BACKLOG_TAGS, MAX_BACKLOG_TAG_CHARS, MAX_BACKLOG_TEXT_CHARS } from "./backlog.ts";
+import {
+	type BacklogEntry, type BacklogState, type TransitionResult,
+	clampBacklogMax, compactTerminal, hasPendingWake, isExpired as isBacklogExpired, makeBacklog, openItems,
+	orderBacklog, pruneExpired as pruneExpiredBacklog, retainedBacklog, transition, validateBacklog, viewFor,
+	MAX_BACKLOG_NOTE_CHARS, MAX_BACKLOG_TAGS, MAX_BACKLOG_TAG_CHARS, MAX_BACKLOG_TEXT_CHARS,
+} from "./backlog.ts";
 import { contentId } from "./ids.ts";
 import type { MindBudget } from "./inject.ts";
 import { renderMind } from "./inject.ts";
@@ -19,8 +23,14 @@ import { readMemory, memoryTargets, type MemoryReadResult, type MemoryReadScope 
 import { MemoryOptimizer } from "./optimize-service.ts";
 import { OptimizeHistoryStore, type OptimizeReceipt } from "./optimize-history.ts";
 import { samePersistedMemory, type OptimizeTarget } from "./optimize.ts";
-import type { MemoryEntry, MemoryInput, MemoryKind } from "./memory.ts";
-import { clampRecallMax, isExpired, isMemoryId, isSafeMemoryContent, makeMemory, memoryContentKey, memoryIdMatches, promoteToLong, pruneExpired, recall, sameMemoryContent, supersedeTargets, upsertMemory, validateLongMemory, validateShortMemory, MAX_MEMORY_DERIVED_IDS, MAX_MEMORY_ID_CHARS, MAX_MEMORY_SOURCE_CHARS, MAX_MEMORY_TAGS, MAX_MEMORY_TAG_CHARS, MAX_MEMORY_TEXT_CHARS } from "./memory.ts";
+import {
+	type DurableScope, type MemoryDestination, type MemoryEntry, type MemoryInput, type MemoryKind,
+	clampRecallMax, isDurableScope, isExpired, isMemoryId, isSafeMemoryContent, makeMemory,
+	memoryContentKey, memoryIdMatches, memoryWriteTarget, promoteToLong, pruneExpired, recall,
+	sameMemoryContent, supersedeTargets, upsertMemory, validateLongMemory, validateShortMemory,
+	MAX_MEMORY_DERIVED_IDS, MAX_MEMORY_ID_CHARS, MAX_MEMORY_SOURCE_CHARS, MAX_MEMORY_TAGS,
+	MAX_MEMORY_TAG_CHARS, MAX_MEMORY_TEXT_CHARS,
+} from "./memory.ts";
 import { scanContent } from "./scanner.ts";
 import { memoryMutationLockPath, type Scope } from "./scope.ts";
 import { JsonStore, type JsonStoreOptions, type StoreFile, withFileLock } from "./store.ts";
@@ -34,7 +44,7 @@ export interface MindServiceOptions {
 	now?: () => number;
 	onWarn?: (message: string) => void;
 	budget?: MindBudget;
-	/** Runtime owner snapshot for remember admission/commit; omitted by standalone store callers. */
+	/** Runtime owner snapshot for memory mutations; omitted by standalone store callers. */
 	isCurrent?: () => boolean;
 }
 
@@ -42,16 +52,13 @@ interface RememberInputBase {
 	kind: MemoryKind;
 	text: string;
 	tags?: string[];
-	ttlHours?: number;
 	supersedes?: string;
 	source?: string;
 	derivedFrom?: string[];
 }
 
 /** Long writes name their destination; short working memory is project-scoped by default. */
-export type RememberInput =
-	| (RememberInputBase & { term: "long"; scope: "project" | "persona" | "shared" })
-	| (RememberInputBase & { term: "short"; scope?: "project" });
+export type RememberInput = RememberInputBase & MemoryDestination;
 
 export interface BacklogAddInput {
 	text: string;
@@ -73,7 +80,10 @@ export interface BacklogListPage {
 	withheld: number;
 }
 
-export type Recallable = MemoryReadScope;
+interface FactLocations {
+	targets: OptimizeTarget[];
+	workingExpiresAt?: string;
+}
 
 /** One of the distinct facts a shared historical handle addresses, named by an id of its own. */
 export interface AmbiguousMemory {
@@ -140,6 +150,7 @@ function validateNewTextAndTags(text: string, tags: readonly string[] | undefine
 	if (tags.length > maxTags) return `${label} has more than ${maxTags} tags`;
 	if (tags.some((tag) => typeof tag !== "string" || tag.length > maxTagChars)) return `${label} tag exceeds ${maxTagChars} characters`;
 	for (const tag of tags) {
+		if (tag.trim().toLowerCase().length > maxTagChars) return `${label} normalized tag exceeds ${maxTagChars} characters`;
 		const scan = scanContent(tag);
 		if (!scan.ok) return `${label} tag rejected: ${scan.reason ?? "content policy"}`;
 	}
@@ -245,10 +256,11 @@ export class MindService {
 
 	/** Store a memory (long or short term). Scanned + non-empty-checked before it is persisted. */
 	async remember(input: RememberInput): Promise<RememberResult> {
-		if (!this.rememberOwnerCurrent()) return { ok: false, reason: "memory owner is unavailable; no memory was stored" };
+		if (!this.ownerCurrent()) return { ok: false, reason: "memory owner is unavailable; no memory was stored" };
 		if (input.term !== "long" && input.term !== "short") return { ok: false, reason: "unknown memory term" };
-		if (input.scope !== undefined && !["project", "persona", "shared"].includes(input.scope)) return { ok: false, reason: "unknown memory scope" };
+		if (input.scope !== undefined && !isDurableScope(input.scope)) return { ok: false, reason: "unknown memory scope" };
 		if (input.term === "long" && input.scope === undefined) return { ok: false, reason: "long-term memory requires an explicit scope: project, persona, or shared" };
+		if (input.term === "long" && input.ttlHours !== undefined) return { ok: false, reason: "ttlHours applies only to short-term memory" };
 		if (input.term === "short" && input.scope !== undefined && input.scope !== "project") return { ok: false, reason: "short-term memory belongs to the project" };
 		const now = this.now();
 		const text = input.text.trim();
@@ -288,31 +300,33 @@ export class MindService {
 		if (term === "short" || input.scope === "project") makeInput.persona = this.scope.persona;
 
 		const entry = makeMemory(makeInput, now);
-		const target: OptimizeTarget = term === "short" ? "project" : input.scope === "project" ? "project-long" : input.scope === "shared" ? "shared" : "persona";
+		const target = memoryWriteTarget(input);
 		const store = this.memoryStores()[target];
 		try {
 			const result = await withFileLock(this.memoryMutationLock, async (): Promise<RememberResult> => {
-				this.assertRememberOwner();
+				this.assertMemoryOwner("remember");
 				if (entry.supersedes !== undefined) return this.rememberSuperseding(entry, target);
 				const updated = await store.update((es) => {
-					this.assertRememberOwner();
-					return upsertMemory(term === "short" ? pruneExpired(es, this.now()) : es, entry);
+					this.assertMemoryOwner("remember");
+					const commitTime = this.now();
+					if (isExpired(entry, commitTime)) throw new Error("the memory expired before commit; record the current fact again");
+					return upsertMemory(term === "short" ? pruneExpired(es, commitTime) : es, entry);
 				});
 				return { ok: true, entry: updated.entries.find((candidate) => sameMemoryContent(candidate, entry)) ?? entry };
 			});
-			if (result.ok && !this.rememberOwnerCurrent()) return { ok: false, reason: "memory owner changed while remember was running; the write may have committed in its original scope; inspect that scope before retrying" };
+			if (result.ok && !this.ownerCurrent()) return { ok: false, reason: "memory owner changed while remember was running; the write may have committed in its original scope; inspect that scope before retrying" };
 			return result;
 		} catch (err) {
 			return { ok: false, reason: storageFailure(err) };
 		}
 	}
 
-	private rememberOwnerCurrent(): boolean {
+	private ownerCurrent(): boolean {
 		try { return this.isCurrent(); } catch { return false; }
 	}
 
-	private assertRememberOwner(): void {
-		if (!this.rememberOwnerCurrent()) throw new Error("memory owner changed; remember refused before commit");
+	private assertMemoryOwner(operation: string): void {
+		if (!this.ownerCurrent()) throw new Error(`memory owner changed; ${operation} refused before commit`);
 	}
 
 	/**
@@ -321,8 +335,8 @@ export class MindService {
 	 * exists but could not be used could hold the very id being superseded, so they refuse instead of passing as
 	 * an empty tier.
 	 */
-	private async loadCompletely(store: JsonStore<MemoryEntry>): Promise<StoreFile<MemoryEntry>> {
-		const refuse = (detail: string): Error => new Error(`memory store ${store.filePath} was not read completely, so it cannot be checked for an ambiguous supersedes id: ${detail}`);
+	private async loadCompletely(store: JsonStore<MemoryEntry>, identity = "supersedes id"): Promise<StoreFile<MemoryEntry>> {
+		const refuse = (detail: string): Error => new Error(`memory store ${store.filePath} was not read completely, so it cannot be checked for an ambiguous ${identity}: ${detail}`);
 		let read;
 		try {
 			read = await store.loadChecked();
@@ -354,7 +368,7 @@ export class MindService {
 		}
 		const retired = supersedeTargets(active, entry.supersedes!).targets.filter((candidate) => !sameMemoryContent(candidate, entry));
 		const mutate = (entries: MemoryEntry[]) => {
-			this.assertRememberOwner();
+			this.assertMemoryOwner("remember");
 			if (isExpired(entry, this.now())) throw new Error("the replacement expired before commit; record the current fact again");
 			return upsertMemory(target === "project" ? pruneExpired(entries, this.now()) : entries, entry);
 		};
@@ -370,7 +384,7 @@ export class MindService {
 			createdAt: new Date(this.now()).toISOString(), state: "prepared", storePath: store.filePath, changes: [{ before, after }] };
 		const history = new OptimizeHistoryStore(`${store.filePath}.optimize-history.json`, this.now);
 		const updated = await history.commit(store, snapshot.fingerprint, receipt, () => structuredClone(next), () => {
-			this.assertRememberOwner();
+			this.assertMemoryOwner("remember");
 			if (before.some((source) => isExpired(source, this.now()))) throw new Error("a superseded source expired before commit; record the current fact again");
 			if (isExpired(after, this.now())) throw new Error("the replacement expired before commit; record the current fact again");
 		});
@@ -379,11 +393,13 @@ export class MindService {
 	}
 
 	/** Preserve repository scope unless the caller explicitly selects a broader durable tier. */
-	async promote(id: string, target: "project" | "persona" | "shared" = "project"): Promise<{ ok: true; entry: MemoryEntry; ambiguousSupersedes?: string } | { ok: false; reason?: string }> {
-		if (!["project", "persona", "shared"].includes(target)) return { ok: false, reason: "unknown promotion scope" };
+	async promote(id: string, target: DurableScope = "project"): Promise<{ ok: true; entry: MemoryEntry; ambiguousSupersedes?: string } | { ok: false; reason?: string }> {
+		if (!isDurableScope(target)) return { ok: false, reason: "unknown promotion scope" };
+		if (!this.ownerCurrent()) return { ok: false, reason: "memory owner is unavailable; promotion refused" };
 		try {
 			return await withFileLock(this.memoryMutationLock, async () => {
-				const stm = await this.stm.load();
+				this.assertMemoryOwner("promotion");
+				const stm = await this.loadCompletely(this.stm, "promotion source");
 				const matches = stm.entries.filter((e) => memoryIdMatches(e, id));
 				if (matches.length !== 1) return { ok: false, reason: "source missing or ambiguous" } as const;
 				const found = matches[0]!;
@@ -391,17 +407,20 @@ export class MindService {
 				if (!isSafeMemoryContent(found)) return { ok: false, reason: "source contains unsafe memory content; promotion refused" } as const;
 				const promoted = promoteToLong(found, this.now());
 				if (target === "project") promoted.persona = this.scope.persona;
-				const destination = target === "project" ? this.projectLtm : target === "shared" ? this.shared : this.ltm;
+				const destination = this.memoryStores()[memoryWriteTarget({ term: "long", scope: target })];
 				// Write the durable tier FIRST, then remove from short-term: a crash between the two leaves a
-				// harmless duplicate (collapsed by id on recall/inject) rather than losing the entry entirely.
+				// harmless duplicate (collapsed by content on recall/inject) rather than losing the entry entirely.
 				let globallyAmbiguous = false;
 				if (promoted.supersedes !== undefined) {
-					const loaded = await Promise.all(Object.values(this.memoryStores()).map((store) => store.load()));
-					const visible = loaded.flatMap((snapshot) => pruneExpired(snapshot.entries, this.now()));
+					const otherStores = Object.values(this.memoryStores()).filter((store) => store !== this.stm);
+					const loaded = await Promise.all(otherStores.map((store) => this.loadCompletely(store)));
+					const visible = [stm, ...loaded].flatMap((snapshot) => pruneExpired(snapshot.entries, this.now()));
 					globallyAmbiguous = supersedeTargets(visible, promoted.supersedes).ambiguous;
 				}
 				let unretired: string | undefined;
 				const updated = await destination.update((es) => {
+					this.assertMemoryOwner("promotion");
+					if (isExpired(found, this.now())) throw new Error("promotion source expired before commit");
 					// The lineage handle rides along from the short-term entry, so it can be one of the shared v1
 					// ids `upsertMemory` refuses to act on. The graduation still stands, but a caller told only
 					// "promoted" would believe the retirement happened. Re-derived per attempt: the store may
@@ -409,7 +428,14 @@ export class MindService {
 					unretired = promoted.supersedes !== undefined && (globallyAmbiguous || supersedeTargets(es, promoted.supersedes).ambiguous) ? promoted.supersedes : undefined;
 					return upsertMemory(es, promoted, unretired === undefined);
 				});
-				await this.stm.update((es) => es.filter((e) => !samePersistedMemory(e, found)));
+				const assertOwnerAfterWrite = () => {
+					if (!this.ownerCurrent()) throw new Error("memory owner changed after the durable copy was written; inspect the original scope before retrying");
+				};
+				await this.stm.update((es) => {
+					assertOwnerAfterWrite();
+					return es.filter((e) => !samePersistedMemory(e, found));
+				});
+				assertOwnerAfterWrite();
 				const entry = updated.entries.find((e) => sameMemoryContent(e, promoted)) ?? promoted;
 				return unretired === undefined ? ({ ok: true, entry } as const) : ({ ok: true, entry, ambiguousSupersedes: unretired } as const);
 			});
@@ -418,44 +444,54 @@ export class MindService {
 		}
 	}
 
-	/** Merge shared ⊕ persona long-term memory (the persona's entry wins on an id conflict). */
-	private async longMemories(): Promise<MemoryEntry[]> {
-		const [shared, persona] = await Promise.all([this.shared.load(), this.ltm.load()]);
-		const merged = new Map<string, MemoryEntry>();
-		for (const e of [...shared.entries, ...persona.entries]) {
-			merged.set(memoryContentKey(e), e);
+	/** Historical ids may differ across copies. Keep one ranked fact and all its visible stores.
+	 * Identity injection prefers the persona copy, explicit discovery the most recently seen. */
+	private async visibleFacts(targets: readonly OptimizeTarget[], prefer: "persona" | "recent") {
+		const stores = this.memoryStores();
+		const loaded = await Promise.all(targets.map(async (target) => ({ target, file: await stores[target].load() })));
+		const now = this.now();
+		const facts = new Map<string, { entry: MemoryEntry; locations: FactLocations }>();
+		for (const { target, file } of loaded) {
+			for (const entry of file.entries) {
+				if (isExpired(entry, now)) continue;
+				const key = memoryContentKey(entry);
+				let fact = facts.get(key);
+				if (!fact) {
+					fact = { entry, locations: { targets: [] } };
+					facts.set(key, fact);
+				} else if (prefer === "persona" ? target === "persona" : Date.parse(entry.lastSeenAt) > Date.parse(fact.entry.lastSeenAt)) {
+					fact.entry = entry;
+				}
+				if (!fact.locations.targets.includes(target)) fact.locations.targets.push(target);
+				if (target === "project" && entry.expiresAt) fact.locations.workingExpiresAt = new Date(entry.expiresAt).toISOString();
+			}
 		}
-		return [...merged.values()];
+		return facts;
 	}
 
-	/** Lexical/path recall across the requested tier(s). Returns the top `max` plus the TOTAL
-	 *  number of matches, so the caller can tell the model what it withheld. Short-term is pruned first. */
-	async recall(query: string, term: Recallable, max: number): Promise<{ hits: MemoryEntry[]; total: number; withheldUnsafe: number }> {
-		const limit = clampRecallMax(max);
-		const stores = this.memoryStores();
-		const loaded = await Promise.all(memoryTargets(term).map((target) => stores[target].load()));
-		const pool = loaded.flatMap((snapshot) => pruneExpired(snapshot.entries, this.now()));
-		// A fact can live in both tiers under different historical IDs (e.g. after migration) — collapse
-		// by semantic content (keep the most-recently-seen) so it is neither returned twice nor counted.
-		const deduped = new Map<string, MemoryEntry>();
-		for (const e of pool) {
-			const key = memoryContentKey(e);
-			const previous = deduped.get(key);
-			if (!previous || Date.parse(e.lastSeenAt) > Date.parse(previous.lastSeenAt)) deduped.set(key, e);
-		}
-		const all = recall([...deduped.values()], query, this.now(), { max: Number.MAX_SAFE_INTEGER });
+	private longMemories() {
+		return this.visibleFacts(["shared", "persona"], "persona");
+	}
+
+	/** Discovery metadata follows each ranked slot and is never persisted. */
+	async recall(query: string, term: MemoryReadScope, max: number) {
+		const facts = await this.visibleFacts(memoryTargets(term), "recent");
+		const all = recall(Array.from(facts.values(), (fact) => fact.entry), query, this.now(), { max: Number.MAX_SAFE_INTEGER });
+		const page = all.slice(0, clampRecallMax(max));
+		const locations = page.map((entry) => facts.get(memoryContentKey(entry))!.locations);
 		let withheldUnsafe = 0;
-		const safe = all.map((entry) => {
+		const hits = page.map((entry) => {
 			const guarded = safePersistedText(entry.text);
 			if (guarded.withheld) withheldUnsafe++;
 			return guarded.withheld ? { ...entry, text: guarded.text } : entry;
 		});
-		return { hits: safe.slice(0, limit), total: safe.length, withheldUnsafe };
+		return { hits, locations, total: all.length, withheldUnsafe };
 	}
 
 	/** Remove a memory by id from every memory tier it appears in. Returns how many were removed. */
 	async forget(id: string, scope: MemoryReadScope = "both"): Promise<ForgetResult> {
 		return withFileLock(this.memoryMutationLock, async () => {
+			this.assertMemoryOwner("forget");
 			const allStores = this.memoryStores();
 			const stores = memoryTargets(scope).map((target) => allStores[target]);
 			const loaded = await Promise.all(stores.map((store) => store.load()));
@@ -473,6 +509,7 @@ export class MindService {
 				if (!selected.length) continue;
 				let removedHere = 0;
 				await stores[i]!.update((entries) => {
+					this.assertMemoryOwner("forget");
 					// Imports and normal sessions share the profile lock. Still preserve out-of-band
 					// edits made through the lower-level store: an alias never selects future facts.
 					if (selected.some((source) => !entries.some((entry) => samePersistedMemory(entry, source)) && entries.some((entry) => entry.id === source.id))) throw new Error("selected memory changed since lookup; read again before forgetting");
@@ -490,6 +527,7 @@ export class MindService {
 
 	/** Add a deferred intent (open). Scanned + non-empty-checked. */
 	async backlogAdd(input: BacklogAddInput): Promise<BacklogAddResult> {
+		if (!this.ownerCurrent()) return { ok: false, reason: "backlog owner is unavailable" };
 		const now = this.now();
 		const text = input.text.trim();
 		if (!text) return { ok: false, reason: "backlog text is empty" };
@@ -508,20 +546,27 @@ export class MindService {
 			let refused: BacklogEntry | undefined;
 			let kept: BacklogEntry | undefined;
 			await this.backlog.update((es) => {
-				const existing = es.find((e) => e.id === entry.id);
+				this.assertMemoryOwner("backlog add");
+				const commitTime = this.now();
+				if (isBacklogExpired(entry, commitTime)) throw new Error("backlog item expired before commit");
+				refused = undefined;
+				kept = undefined;
+				const retained = retainedBacklog(es, commitTime, entry.id);
+				const existing = retained.find((e) => e.id === entry.id);
 				if (existing && existing.state !== "open") {
 					refused = existing;
 					return es;
 				}
 				if (existing) {
 					const merged: BacklogEntry = { ...existing };
-					if (entry.expiresAt !== undefined) merged.expiresAt = entry.expiresAt;
 					if (entry.dueAtEpochMs !== undefined) merged.dueAtEpochMs = entry.dueAtEpochMs;
+					if (entry.expiresAt !== undefined) merged.expiresAt = new Date(Math.max(Date.parse(entry.expiresAt), merged.dueAtEpochMs ?? -Infinity)).toISOString();
 					kept = merged;
-					return es.map((e) => (e.id === entry.id ? merged : e));
+					return es.map((e) => (e === existing ? merged : e));
 				}
-				return [...compactTerminal(pruneExpiredBacklog(es, now)), entry];
+				return [...compactTerminal(retained), entry];
 			});
+			if (!this.ownerCurrent()) return { ok: false, reason: "backlog owner changed; the add may have committed in its original scope" };
 			if (refused) return { ok: false, reason: `backlog item already ${refused.state} — use a new wording, or done/drop first` };
 			return { ok: true, entry: kept ?? entry };
 		} catch (err) {
@@ -529,10 +574,16 @@ export class MindService {
 		}
 	}
 
+	/** The active view must be correct even when disk cleanup is deferred. */
+	private liveBacklog(rows: readonly BacklogEntry[], now: number, opts: BacklogListOptions = {}): BacklogEntry[] {
+		const entries = viewFor(pruneExpiredBacklog(rows, now), this.scope.persona, opts.all ?? false);
+		return opts.state ? entries.filter((e) => e.state === opts.state) : openItems(entries);
+	}
+
 	private async backlogView(opts: BacklogListOptions): Promise<BacklogEntry[]> {
-		const entries = viewFor((await this.backlog.load()).entries, this.scope.persona, opts.all ?? false);
-		const selected = opts.state ? entries.filter((e) => e.state === opts.state) : openItems(entries);
-		return this.safeBacklog(orderBacklog(selected, this.now()));
+		const snapshot = await this.backlog.load();
+		const now = this.now();
+		return this.safeBacklog(orderBacklog(this.liveBacklog(snapshot.entries, now, opts), now));
 	}
 
 	/** The persona's unfinished view by default; `all` crosses personas and `state` selects history. */
@@ -550,6 +601,7 @@ export class MindService {
 
 	/** Transition one backlog item; ok=false when the id is unknown. */
 	async backlogSet(id: string, state: BacklogState, note?: string): Promise<BacklogSetResult> {
+		if (!this.ownerCurrent()) return { ok: false, reason: "backlog owner is unavailable" };
 		if (note !== undefined && (typeof note !== "string" || note.length > MAX_BACKLOG_NOTE_CHARS)) {
 			return { ok: false, reason: `backlog note exceeds ${MAX_BACKLOG_NOTE_CHARS} characters` };
 		}
@@ -560,9 +612,14 @@ export class MindService {
 		try {
 			let outcome: TransitionResult = { ok: false, entries: [], reason: "not_found" };
 			const store = await this.backlog.update((es) => {
-				outcome = transition(es, id, state, note);
+				this.assertMemoryOwner("backlog transition");
+				const current = es.find((entry) => entry.id === id);
+				outcome = current && isBacklogExpired(current, this.now())
+					? { ok: false, entries: es, reason: "not_found" }
+					: transition(es, id, state, note);
 				return outcome.entries;
 			});
+			if (!this.ownerCurrent()) return { ok: false, reason: "backlog owner changed; the transition may have committed in its original scope" };
 			if (outcome.ok) {
 				const entry = store.entries.find((e) => e.id === id);
 				return entry ? { ok: true, entry } : { ok: false, reason: "backlog item disappeared during update" };
@@ -584,15 +641,16 @@ export class MindService {
 		}
 	}
 
-	/** Open backlog items whose wake time has passed (for the session-start re-arm and timer fire). */
+	/** Include overdue alarms until acknowledged, even at their item's expiry. */
+	async pendingWakeItems(): Promise<BacklogEntry[]> {
+		const entries = (await this.backlog.load()).entries.filter(hasPendingWake);
+		return this.safeBacklog(orderBacklog(entries, this.now()));
+	}
+
 	async dueBacklog(): Promise<BacklogEntry[]> {
+		const pending = await this.pendingWakeItems();
 		const now = this.now();
-		return openItems((await this.backlog.load()).entries)
-			.filter((e) => e.dueAtEpochMs !== undefined && e.dueAtEpochMs <= now)
-			.map((entry) => {
-				const guarded = safePersistedText(entry.text);
-				return guarded.withheld ? { ...entry, text: guarded.text } : entry;
-			});
+		return pending.filter((entry) => entry.dueAtEpochMs! <= now);
 	}
 
 	/**
@@ -612,12 +670,12 @@ export class MindService {
 				if (stmRemoved > 0) await this.stm.update(() => kept);
 			});
 			const backlog = await this.backlog.load();
-			const keptB = pruneExpiredBacklog(backlog.entries, now);
+			const keptB = retainedBacklog(backlog.entries, now);
 			if (keptB.length < backlog.entries.length) {
 				// Another supervisor may append or settle work after the unlocked read. Prune the
 				// current locked state instead of replacing it with that earlier snapshot.
 				await this.backlog.update((entries) => {
-					const kept = pruneExpiredBacklog(entries, now);
+					const kept = retainedBacklog(entries, now);
 					backlogRemoved = entries.length - kept.length;
 					return kept;
 				});
@@ -630,21 +688,21 @@ export class MindService {
 
 	/** Acknowledge only the shown deadline; a concurrent renewal must keep its new alarm. */
 	async acknowledgeDue(shown: readonly { id: string; dueAtEpochMs: number }[]): Promise<number> {
-		if (shown.length === 0) return 0;
+		if (shown.length === 0 || !this.ownerCurrent()) return 0;
 		const wanted = new Map(shown.map((item) => [item.id, item.dueAtEpochMs]));
 		let cleared = 0;
 		try {
-			await this.backlog.update((es) =>
-				es.map((e) => {
-					if (e.dueAtEpochMs === undefined) return e;
-					if (wanted.get(e.id) !== e.dueAtEpochMs) return e;
-					if (e.state !== "open" && e.state !== "taken") return e;
+			await this.backlog.update((es) => {
+				this.assertMemoryOwner("reminder acknowledgement");
+				cleared = 0;
+				return es.map((e) => {
+					if (!hasPendingWake(e) || wanted.get(e.id) !== e.dueAtEpochMs) return e;
 					cleared++;
-					const next = { ...e };
+					const next: BacklogEntry = { ...e };
 					delete next.dueAtEpochMs;
 					return next;
-				}),
-			);
+				});
+			});
 			return cleared;
 		} catch {
 			return 0;
@@ -663,14 +721,19 @@ export class MindService {
 			let stmRemoved = 0;
 			let backlogRemoved = 0;
 			await withFileLock(this.memoryMutationLock, async () => {
-				const before = await this.stm.load();
-				stmRemoved = before.entries.length;
-				if (stmRemoved > 0) await this.stm.update(() => []);
+				this.assertMemoryOwner("reset");
+				if ((await this.stm.load()).entries.length) await this.stm.update((entries) => {
+					this.assertMemoryOwner("reset");
+					stmRemoved = entries.length;
+					return [];
+				});
 			});
-			const backlogBefore = await this.backlog.load();
-			backlogRemoved = backlogBefore.entries.length;
-			if (backlogRemoved > 0) await this.backlog.update(() => []);
-			const ltmKept = (await this.longMemories()).length + (await this.projectLtm.load()).entries.length;
+			if ((await this.backlog.load()).entries.length) await this.backlog.update((entries) => {
+				this.assertMemoryOwner("backlog reset");
+				backlogRemoved = entries.length;
+				return [];
+			});
+			const ltmKept = (await this.longMemories()).size + (await this.projectLtm.load()).entries.length;
 			return { ok: true, stmRemoved, backlogRemoved, ltmKept };
 		} catch (err) {
 			return { ok: false, reason: storageFailure(err) };
@@ -680,8 +743,8 @@ export class MindService {
 	/** Cheap counts for the status line and `/mind` header (expired STM and closed backlog excluded). */
 	async summary(): Promise<{ ltm: number; projectLtm: number; stm: number; backlogOpen: number }> {
 		const now = this.now();
-		const [ltm, stm, backlog] = await Promise.all([this.longMemories(), this.stm.load(), this.backlog.load()]);
-		return { ltm: ltm.length, projectLtm: (await this.projectLtm.load()).entries.length, stm: pruneExpired(stm.entries, now).length, backlogOpen: openItems(viewFor(backlog.entries, this.scope.persona, false)).length };
+		const [ltm, project, stm, backlog] = await Promise.all([this.longMemories(), this.projectLtm.load(), this.stm.load(), this.backlog.load()]);
+		return { ltm: ltm.size, projectLtm: project.entries.length, stm: pruneExpired(stm.entries, now).length, backlogOpen: this.liveBacklog(backlog.entries, now).length };
 	}
 
 	/**
@@ -697,23 +760,27 @@ export class MindService {
 		// already filter expiry; defer disk hygiene until a later turn rather than joining that import.
 		if (!opts.lean && opts.cleanup !== false) await this.sweepExpired();
 		const now = this.now();
-		const context = { ...(opts.query === undefined ? {} : { query: opts.query }), ...(opts.fixedBlocks === undefined ? {} : { fixedBlocks: opts.fixedBlocks }) };
-		if (opts.lean || this.scope.homeWorkspace) {
-			const ltm = this.safeMemories(await this.longMemories(), "long-term");
-			if (opts.lean) {
-				return renderMind({ persona: this.scope.persona, ltm, stm: [], backlog: [], now: opts.leanReferenceTime ?? now, lean: true, ...context, ...(this.budget ? { budget: this.budget } : {}) });
-			}
-			return renderMind({ persona: this.scope.persona, ltm, stm: [], backlog: [], now, ...context, ...(this.budget ? { budget: this.budget } : {}) });
-		}
-		const [ltm, projectRaw, stmRaw, backlogRaw] = await Promise.all([this.longMemories(), this.projectLtm.load(), this.stm.load(), this.backlog.load()]);
+		const project = !opts.lean && !this.scope.homeWorkspace;
+		const [identity, projectRaw, stmRaw, backlogRaw] = await Promise.all([
+			this.longMemories(), project ? this.projectLtm.load() : undefined,
+			project ? this.stm.load() : undefined, project ? this.backlog.load() : undefined,
+		]);
+		const shared = new Set<MemoryEntry>();
+		const ltm = Array.from(identity.values(), ({ entry, locations }) => {
+			if (locations.targets.includes("shared")) shared.add(entry);
+			return entry;
+		});
 		return renderMind({
 			persona: this.scope.persona,
 			ltm: this.safeMemories(ltm, "long-term"),
-			projectLtm: this.safeMemories(projectRaw.entries, "project long-term"),
-			...context,
-			stm: this.safeMemories(pruneExpired(stmRaw.entries, now), "short-term"),
-			backlog: this.safeBacklog(orderBacklog(openItems(viewFor(backlogRaw.entries, this.scope.persona, false)), now)),
-			now,
+			shared,
+			projectLtm: this.safeMemories(projectRaw?.entries ?? [], "project long-term"),
+			stm: this.safeMemories(pruneExpired(stmRaw?.entries ?? [], now), "short-term"),
+			backlog: this.safeBacklog(orderBacklog(this.liveBacklog(backlogRaw?.entries ?? [], now), now)),
+			now: opts.lean ? opts.leanReferenceTime ?? now : now,
+			...(opts.lean ? { lean: true } : {}),
+			...(opts.query === undefined ? {} : { query: opts.query }),
+			...(opts.fixedBlocks === undefined ? {} : { fixedBlocks: opts.fixedBlocks }),
 			...(this.budget ? { budget: this.budget } : {}),
 		});
 	}

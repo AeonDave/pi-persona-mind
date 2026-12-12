@@ -203,6 +203,18 @@ test("scope alias migration moves a Windows case-folded project slug from the cu
 	assert.equal(await readFile(oldPath, "utf8"), oldBytes, "alias migration is read-only on sources");
 });
 
+test("a retargeted project cannot inherit an alias import begun for its predecessor", async () => {
+	const agentDir = join(dir, "alias-changed");
+	const root = join(dir, "first");
+	const project = { realpath: () => join(dir, "second") };
+	const path = join(agentDir, "persona-mind", "memory", "stm", `${oldProjectSlug(root)}.json`);
+	const original = await putStore(path, [makeMemory({ term: "short", kind: "note", text: "Private to first." }, 3_000_000)]);
+	const report = await migrateCurrentScopeAliases(agentDir, "dev", root, { expectedProjectSlug: projectSlug(root), project });
+	assert.equal(report.entriesAdded, 0);
+	assert.match(report.warnings.join(" "), /project.*changed/);
+	assert.equal(await readFile(path, "utf8"), original);
+});
+
 test("scope alias migration moves lossy and reserved persona filenames", async () => {
 	const agentDir = join(dir, "alias-persona-agent");
 	const projectRoot = join(dir, "alias-persona-project");

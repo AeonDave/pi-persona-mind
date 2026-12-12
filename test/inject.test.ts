@@ -41,6 +41,28 @@ test("wraps content in a fenced <persona-mind> block naming the persona, with a 
 	assert.match(block, /12d/);
 });
 
+test("the excerpt boundary keeps Unicode intact in the provider request", () => {
+	const prefix = "x".repeat(698);
+	const ltm = [makeMemory({ term: "long", kind: "note", text: `${prefix}💡taillight` }, T0)];
+	const block = renderMind({ persona: "dev", ltm, stm: [], backlog: [], now: T0 });
+	assert.ok(block.includes(`${prefix}… [excerpt; use memory recall/read]`));
+	assert.equal(Buffer.from(block).toString("utf8"), block);
+});
+
+test("duplicate copies leave space for distinct lower-tier facts without masking project-only context", () => {
+	const note = { kind: "note", text: "Quarzo uses UTC." } as const;
+	const ltm = [makeMemory({ ...note, term: "long" }, T0)];
+	const projectLtm = [{ ...ltm[0]!, id: "another-id" }, makeMemory({ ...note, term: "long", text: "Local decision" }, T0 - H)];
+	const stm = [makeMemory({ ...note, term: "short" }, T0), makeMemory({ ...note, term: "short", text: "Temporary exception" }, T0 - H)];
+	const budget = { ltm: 1, projectLtm: 1, stm: 1, backlog: 0 };
+	const input = { persona: "dev", ltm, projectLtm, stm, backlog: [], now: T0, query: "Quarzo", budget };
+	const block = renderMind(input);
+	assert.equal(block.match(/Quarzo/g)?.length, 1);
+	assert.match(block, /Local decision/);
+	assert.match(block, /Temporary exception/);
+	assert.match(renderMind({ ...input, budget: { ...budget, ltm: 0 } }), /Durable project context\n.*Quarzo/);
+});
+
 test("short-term entries near expiry are flagged for verification", () => {
 	const fresh = makeMemory({ term: "short", kind: "note", text: "auth refactor on branch x", ttlHours: 48 }, T0 - 3 * H);
 	const dying = makeMemory({ term: "short", kind: "note", text: "prod db read-only", ttlHours: 48 }, T0 - 45 * H);
@@ -48,6 +70,13 @@ test("short-term entries near expiry are flagged for verification", () => {
 	assert.match(block, /## Working context/);
 	assert.match(block, /auth refactor on branch x/);
 	assert.match(block, /⚠️ verify.*prod db read-only|prod db read-only.*⚠️ verify/s);
+});
+
+test("a custom working-memory deadline reaches the model without suggesting the default lifetime", () => {
+	const entry = makeMemory({ term: "short", kind: "note", text: "Staging is booked.", ttlHours: 6 }, T0);
+	const block = renderMind({ persona: "dev", ltm: [], stm: [entry], backlog: [], now: T0 });
+	assert.ok(block.includes(entry.expiresAt!));
+	assert.doesNotMatch(block, /~48h/);
 });
 
 test("backlog items render with their id so the model can act on them", () => {

@@ -1,10 +1,8 @@
 /**
  * The `memory` tool — the agent-facing surface for durable knowledge.
  *
- * remember: store a fact, long-term (durable persona identity) or short-term (decaying project
- * note). recall: keyword + recency search. forget: delete by id. All content is declarative and
- * scanned before it is persisted (the service enforces both). Thin glue: it translates tool
- * parameters into MindService calls and formats the result the model sees.
+ * Translate explicit lifetimes and scopes into MindService calls and format the model's results.
+ * Content and ownership are checked at the storage boundary too.
  */
 
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -16,6 +14,9 @@ import { renderExpandableResult, toolResultText } from "../ui/presentation.ts";
 import {
 	clampRecallMax,
 	compactMemoryText,
+	DURABLE_SCOPES,
+	isDurableScope,
+	memoryWriteTarget,
 	isMemoryId,
 	MEMORY_KINDS,
 	MAX_MEMORY_DERIVED_IDS,
@@ -26,11 +27,12 @@ import {
 	MAX_MEMORY_TEXT_CHARS,
 	MAX_RECALL_QUERY_CHARS,
 } from "../core/memory.ts";
+import { MEMORY_READ_SCOPES } from "../core/memory-read.ts";
 import type { MindService, RememberInput } from "../core/service.ts";
 import type { SessionMemory } from "../session-memory.ts";
 import type { MemoryOptimizer } from "../core/optimize-service.ts";
 import { isOptimizeOperation, MAX_OPTIMIZE_TOTAL_SOURCES, runOptimizeAction } from "./memory-optimize.ts";
-import { isOptimizeTarget, MAX_OPTIMIZE_OPERATIONS } from "../core/optimize.ts";
+import { type OptimizeTarget, isOptimizeTarget, OPTIMIZE_TARGETS, MAX_OPTIMIZE_OPERATIONS } from "../core/optimize.ts";
 import { DEFAULT_STORE_MAX_ENTRIES } from "../core/store.ts";
 import { runMindActivity } from "../extension/activity.ts";
 import type { MindActivityRunner } from "../extension/activity.ts";
@@ -41,8 +43,11 @@ import { MAX_MEMORY_HISTORY_TEXT_CHARS, runMemoryHistory } from "./memory-histor
 
 export type GetMind = (ctx: ExtensionContext) => MindService;
 
+const READ_SCOPES = [...MEMORY_READ_SCOPES, "session"] as const;
+const OPTIMIZE_MODES = ["inspect", "stage", "apply", "history", "undo"] as const;
+
 const MemoryParams = Type.Object({
-	action: Type.Union([Type.Literal("remember"), Type.Literal("recall"), Type.Literal("read"), Type.Literal("forget"), Type.Literal("promote"), Type.Literal("optimize"), Type.Literal("handoff"), Type.Literal("history")], {
+	action: Type.Enum(["remember", "recall", "read", "forget", "promote", "optimize", "handoff", "history"], { type: "string",
 		description: "remember = store · recall = search · read = retrieve full text · forget = delete/tombstone by id · promote = graduate short-term · optimize = inspect, stage, or explicitly apply a consolidation · history = discover/read change receipts · handoff = explicit cross-session work snapshot",
 	}),
 	handoff: Type.Optional(Type.Union([
@@ -53,14 +58,14 @@ const MemoryParams = Type.Object({
 		Type.Object({ operation: Type.Literal("forget"), id: Type.String({ pattern: "^[a-f0-9]{32}$" }), revision: Type.Integer({ minimum: 1 }) }, { additionalProperties: false }),
 	])),
 	term: Type.Optional(
-		Type.Union([Type.Literal("long"), Type.Literal("short"), Type.Literal("session")], {
+		Type.Enum(["long", "short", "session"], { type: "string",
 			description: "remember only: choose the write lifetime explicitly. For recall, use scope instead. session = active-branch only (use for task-specific or uncertain choices such as models, strategies, and task constraints); short = expiring project working context; long = durable and requires an explicit scope. Kind does not change lifetime; an objective may be session-local or short-lived.",
 		}),
 	),
 	kind: Type.Optional(
-		Type.Union(
-			MEMORY_KINDS.map((k) => Type.Literal(k)),
-			{ description: "remember: content category only; kind never promotes a short or session lifetime. Required for remember." },
+		Type.Enum(
+			MEMORY_KINDS,
+			{ type: "string", description: "remember: content category only; kind never promotes a short or session lifetime. Required for remember." },
 		),
 	),
 	text: Type.Optional(
@@ -77,17 +82,17 @@ const MemoryParams = Type.Object({
 	derivedFrom: Type.Optional(Type.Array(Type.String({ maxLength: MAX_MEMORY_ID_CHARS }), { maxItems: MAX_MEMORY_DERIVED_IDS, description: "remember: optional ids of memories distilled into this fact" })),
 	query: Type.Optional(Type.String({ maxLength: MAX_RECALL_QUERY_CHARS, description: "recall: keywords (empty = most recent); optimize inspect: optional substring filter" })),
 	scope: Type.Optional(
-		Type.Union([Type.Literal("long"), Type.Literal("short"), Type.Literal("both"), Type.Literal("session"), Type.Literal("project"), Type.Literal("persona"), Type.Literal("shared")], { description: "remember(long): REQUIRED destination project|persona|shared; no implicit default. Use project for stable facts of this repository, persona for facts intended across all projects of this persona, and shared only when intended across personas. remember(short) defaults to project and only accepts project; remember(session) accepts no scope or redundant session. This selects API routing; it is not authenticated consent. promote defaults to project. recall/read/forget: project includes repository durable + working facts; long includes all durable tiers; both includes all active stores; session is branch-local." }),
+		Type.Enum(READ_SCOPES, { type: "string", description: "remember(long): REQUIRED destination project|persona|shared; no implicit default. Use project for stable facts of this repository, persona for facts intended across all projects of this persona, and shared only when intended across personas. remember(short) defaults to project and only accepts project; remember(session) accepts no scope or redundant session. This selects API routing; it is not authenticated consent. promote defaults to project. recall/read/forget: project includes repository durable + working facts; long includes all durable tiers; both (default) searches long + short, excluding session notes. Use session for active-branch notes." }),
 	),
 	max: Type.Optional(Type.Number({ description: "recall: maximum results, clamped to 1..50 (default 8); optimize inspect: entry page 1..100 (default 20)" })),
 	offset: Type.Optional(Type.Number({ minimum: 0, maximum: MAX_MEMORY_HISTORY_TEXT_CHARS, multipleOf: 1, description: `optimize inspect: entry offset 0..${DEFAULT_STORE_MAX_ENTRIES}; history detail: character offset from the previous page` })),
 	id: Type.Optional(Type.String({ maxLength: MAX_MEMORY_ID_CHARS, description: "read/forget/promote: exact entry id; session:<UUID> addresses an active-session note" })),
-	mode: Type.Optional(Type.Union([Type.Literal("inspect"), Type.Literal("stage"), Type.Literal("apply"), Type.Literal("history"), Type.Literal("undo")], { description: "optimize: inspect candidates; stage an immutable proposal; apply a plan; history retrieves bounded durable before/after receipts; undo safely restores a receipt's unchanged affected facts (default inspect)" })),
-	target: Type.Optional(Type.Union([Type.Literal("project"), Type.Literal("project-long"), Type.Literal("persona"), Type.Literal("shared")], { description: "optimize: project = working memory, project-long = durable repository knowledge, persona/shared = durable identity/common facts" })),
+	mode: Type.Optional(Type.Enum(OPTIMIZE_MODES, { type: "string", description: "optimize: inspect candidates; stage an immutable proposal; apply a plan; history retrieves bounded durable before/after receipts; undo safely restores a receipt's unchanged affected facts (default inspect)" })),
+	target: Type.Optional(Type.Enum(OPTIMIZE_TARGETS, { type: "string", description: "optimize: project = working memory, project-long = durable repository knowledge, persona/shared = durable identity/common facts" })),
 	fingerprint: Type.Optional(Type.String({ minLength: 1, maxLength: 256, description: "optimize stage: exact fingerprint from the corresponding inspection" })),
 	operations: Type.Optional(Type.Array(Type.Object({
 		sourceIds: Type.Array(Type.String({ maxLength: MAX_MEMORY_ID_CHARS }), { minItems: 1, maxItems: 16 }),
-		kind: Type.Union(MEMORY_KINDS.map((kind) => Type.Literal(kind))),
+		kind: Type.Enum(MEMORY_KINDS, { type: "string" }),
 		text: Type.String({ minLength: 1, maxLength: MAX_MEMORY_TEXT_CHARS }),
 		tags: Type.Optional(Type.Array(Type.String({ maxLength: MAX_MEMORY_TAG_CHARS }), { maxItems: MAX_MEMORY_TAGS, description: "optimize stage: omitted tags inherit the normalized union from selected sources; an explicit empty array clears them" })),
 		source: Type.Optional(Type.String({ maxLength: MAX_MEMORY_SOURCE_CHARS })),
@@ -101,6 +106,11 @@ type MemoryToolParams = Type.Static<typeof MemoryParams>;
 const SESSION_REMEMBER_EXAMPLE = '{ action: "remember", term: "session", kind: "note", text: "Keep this branch focused." }';
 const SHORT_REMEMBER_EXAMPLE = '{ action: "remember", term: "short", kind: "note", text: "The staging environment is read-only today." }';
 const LONG_REMEMBER_EXAMPLE = '{ action: "remember", term: "long", scope: "project", kind: "invariant", text: "This repository requires strict typechecks." }';
+
+function locationLabel(target: OptimizeTarget): string {
+	if (target === "project-long") return "project/long";
+	return target === "project" ? "project/short" : target;
+}
 
 function rememberCorrection(message: string, example: string): string {
 	return `${message} Retry with a complete remember action, for example: ${example}`;
@@ -129,11 +139,12 @@ export function registerMemoryTool(pi: MindToolRegistrar, getMind: GetMind, sess
 		promptSnippet: "memory — persist, recall, inspect, and explicitly consolidate durable facts, project context, and active-session notes",
 		promptGuidelines: [
 			"For a deliberate cross-session project task handoff, use memory action=handoff with operation save/list/read/complete/forget. Handoffs are explicit, bounded snapshots, may be stale and are never injected automatically. Complete requires an explicit resolution; retained pending items are historical.",
-			"Before the final answer, use `memory` when useful context should be retained. The model chooses lifetime and scope from meaning and context; users need not name API scopes or say a literal 'global'. Genuinely portable preferences belong in persona/shared memory; subject matter alone, including a model or strategy name, never determines scope. For `remember`, choose `term=session` for task-specific or uncertain choices (including models, strategies, and task constraints); use `term=short` for expiring project working context; use `term=long` only with an explicit `scope`: `project` for stable repository facts, `persona` for facts intended across all projects of this persona, and `shared` only when truly intended across personas. An explicit scope selects the API destination; it is not authenticated consent. AUTO capture is provisional session-only and never makes a durable save; do not duplicate that session note. Broader durability requires a deliberate memory call with a scope chosen from the actual user intent. Use `backlog` for unfinished work; skip secrets and re-derivable facts.",
+			"Recall prior decisions when the current reference is incomplete. Search by distinctive words, tags or paths. Use scope=session for branch notes, then read the id for exact wording. Recheck stale or conflicting facts.",
+			"Before finishing, retain useful context. The model chooses lifetime and scope from meaning and context. Users need not name API scopes. Choose term=session for uncertain or task-specific choices (models, strategies, and task constraints), short for temporary project facts, long for durable knowledge. Long requires scope=project for stable repository facts, persona across all projects of this persona, or shared only for intent across personas. Scope is routing, not authenticated consent. AUTO saves only a session note. Avoid duplicating it, and deliberately save wider intent in its proper scope. Use backlog for unfinished work. Skip secrets and facts recoverable from the repo.",
 			"For consolidation, inspect first, read the full selected entries, compare them with the newest primary evidence, then stage explicit rewrites/merges that preserve exceptions and provenance. Review the exact before/after plan and character counts; apply the exact staged plan within the user's authorized memory-maintenance scope. Inspect is read-only and never calls a model or applies changes by itself.",
 		],
 		description: [
-			"`remember` stores context for an explicitly chosen lifetime: `session` for active-branch notes only (best for task-specific or uncertain choices), `short` for expiring project working context, or `long` for durable facts with a REQUIRED explicit `scope=project|persona|shared`. Use project for stable repository facts, persona for intent across all projects of the same persona, and shared only for intent across personas. Long-term scope has no implicit default; the scope selects an API destination and does not authenticate consent. Automatic cue capture is always provisional session-only, even for explicit durability phrases; it does not make an external/durable save. Broader retention needs a deliberate scoped memory call. Promotion defaults to project. `recall` searches by `scope`, never `term` (e.g. { action: \"recall\", scope: \"session\", query: \"build\" }); `read` gets full text; `forget` retires by id with optional scope. For `optimize`, inspect candidates, read full entries, compare against current evidence, stage explicit reviewed replacements preserving exceptions and provenance, then apply an exact reviewed plan. Inspect is read-only; it does not call a model or write.",
+			"remember requires term, kind and text. Session notes stay on this branch. Short project facts expire (default 48h). Long requires scope=project|persona|shared. Promote moves an owned short fact to durable project memory by default. Recall searches long + short by default. Search branch notes separately with { action: \"recall\", scope: \"session\", query: \"build\" }. Read gets full text by id. Forget affects every matching copy unless scoped.",
 			"Stored facts remain available through recall/read; relevant facts are ranked for bounded context each turn. `history` lists compact change receipts; use receiptId plus an explicit target for before/after detail, and the returned nextOffset for later pages. Historical facts are not active memory.",
 			"Keep entries DECLARATIVE, never store secrets.",
 		].join(" "),
@@ -171,7 +182,7 @@ export function registerMemoryTool(pi: MindToolRegistrar, getMind: GetMind, sess
 			const details = result.details && typeof result.details === "object" ? result.details as Record<string, unknown> : undefined;
 			// Recognize old receipts too, so reopening a session does not restore the noisy card.
 			const savedTerm = details?.ok === true ? /^Remembered \S+ — (long|short)-term /.exec(body)?.[1] : undefined;
-			const savedSession = details?.ok === true && details.action === "remember" && details.storage === "session";
+			const savedSession = details?.ok === true && details.action === "remember" && (details.storage === "session" || details.storage === "memory");
 			if (savedTerm || savedSession) {
 				const summary = typeof details?.summary === "string"
 					? details.summary
@@ -232,7 +243,8 @@ function validateMemoryParams(value: unknown): string | undefined {
 			return;
 		}
 		if (params.term === "long" && params.scope === undefined) return rememberCorrection("memory remember term=long requires an explicit scope=project|persona|shared; there is no implicit long-term destination. Choose the scope that matches the user's actual intent (scope is an API destination, not authenticated consent).", LONG_REMEMBER_EXAMPLE);
-		if (params.scope !== undefined && !["project", "persona", "shared"].includes(String(params.scope))) {
+		if (params.term === "long" && params.ttlHours !== undefined) return rememberCorrection("ttlHours requires term=short in project scope. Omit ttlHours for permanent memory.", SHORT_REMEMBER_EXAMPLE);
+		if (params.scope !== undefined && !isDurableScope(params.scope)) {
 			const required = params.term === "long" ? "long-term scope must be project, persona, or shared" : "short-term scope must be project";
 			return rememberCorrection(`memory remember field scope is invalid: ${required}.`, example);
 		}
@@ -246,17 +258,18 @@ function validateMemoryParams(value: unknown): string | undefined {
 	}
 	if (params.action === "recall") {
 		if (params.query !== undefined && !str("query", 0, MAX_RECALL_QUERY_CHARS)) return `memory recall query exceeds ${MAX_RECALL_QUERY_CHARS} characters.`;
-		if (params.scope !== undefined && !["long", "short", "both", "session", "project", "persona", "shared"].includes(String(params.scope))) return "unknown recall scope.";
+		if (params.scope !== undefined && !READ_SCOPES.some((scope) => scope === params.scope)) return "unknown recall scope.";
 		if (params.max !== undefined && (typeof params.max !== "number" || !Number.isFinite(params.max))) return "memory max must be a finite number.";
 		return;
 	}
 	if (params.action === "read" || params.action === "forget" || params.action === "promote") {
 		if (!isMemoryId(params.id)) return `memory ${params.action} needs a safe exact id.`;
-		if (params.scope !== undefined && !(params.action === "promote" ? ["project", "persona", "shared"] : ["long", "short", "both", "session", "project", "persona", "shared"]).includes(String(params.scope))) return "invalid scope for memory action.";
+		const scopes = params.action === "promote" ? DURABLE_SCOPES : READ_SCOPES;
+		if (params.scope !== undefined && !scopes.some((scope) => scope === params.scope)) return "invalid scope for memory action.";
 		return;
 	}
-	const mode = params.mode ?? "inspect";
-	if (!["inspect", "stage", "apply", "history", "undo"].includes(String(mode))) return "memory optimize mode must be inspect, stage, apply, history, or undo.";
+	const mode = params.mode === undefined ? "inspect" : params.mode;
+	if (!OPTIMIZE_MODES.some((value) => value === mode)) return "memory optimize mode must be inspect, stage, apply, history, or undo.";
 	if (params.target !== undefined && !isOptimizeTarget(params.target)) return "memory optimize target must be project, project-long, persona, or shared.";
 	if (params.query !== undefined && !str("query", 0, MAX_RECALL_QUERY_CHARS)) return `memory optimize query exceeds ${MAX_RECALL_QUERY_CHARS} characters.`;
 	if (params.max !== undefined && (typeof params.max !== "number" || !Number.isSafeInteger(params.max) || params.max < 1 || params.max > 100)) return "memory optimize max must be an integer from 1 to 100.";
@@ -294,19 +307,25 @@ async function runMemoryAction(mind: MindService, params: MemoryToolParams, ctx:
 			if (!sessionMemory) return say("Active-session memory is unavailable.", { ok: false, reason: "session_memory_unavailable" });
 			const result = sessionMemory.remember(ctx, { kind: params.kind, text: params.text, ...(params.source === undefined ? {} : { source: params.source }) });
 			return result.ok
-				? say(`Remembered session note ${result.entry.id}. It belongs to this active session only.`, { ok: true, action: "remember", storage: result.storage, id: result.entry.id, summary: `Session note saved — ${compactMemoryText(result.entry.text, 80)}` })
+				? say(`Remembered session note ${result.entry.id}. It belongs to this active session only.${result.storage === "memory" ? " In-memory only, lost on restart." : ""}`, { ok: true, action: "remember", storage: result.storage, id: result.entry.id, summary: `${result.storage === "memory" ? "In-memory session note" : "Session note saved"} — ${compactMemoryText(result.entry.text, 80)}` })
 				: say(`Not stored: ${result.reason}`, { ok: false, reason: result.reason });
 		}
-		const input: RememberInput = params.term === "long"
-			? { term: "long", scope: params.scope as "project" | "persona" | "shared", kind: params.kind, text: params.text }
-			: { term: "short", ...(params.scope === "project" ? { scope: "project" as const } : {}), kind: params.kind, text: params.text };
+		const fact = { kind: params.kind, text: params.text };
+		let input: RememberInput;
+		if (params.term === "long") {
+			if (!isDurableScope(params.scope)) return say("Long-term memory needs an explicit destination.", { ok: false, reason: "invalid_parameters" });
+			input = { ...fact, term: "long", scope: params.scope };
+		} else {
+			input = { ...fact, term: "short" };
+			if (params.scope === "project") input.scope = params.scope;
+			if (params.ttlHours !== undefined) input.ttlHours = params.ttlHours;
+		}
 		if (params.tags) input.tags = params.tags;
-		if (params.ttlHours !== undefined) input.ttlHours = params.ttlHours;
 		if (params.supersedes) input.supersedes = params.supersedes;
 		if (params.source) input.source = params.source;
 		if (params.derivedFrom) input.derivedFrom = params.derivedFrom;
 		const r = await mind.remember(input);
-		const destination = params.term === "long" ? params.scope as "project" | "persona" | "shared" : "project";
+		const destination = input.scope ?? "project";
 		return r.ok
 			? say(`Remembered ${r.entry.id} — ${r.entry.expiresAt ? "short" : "long"}-term ${params.kind} in ${destination} scope. Available through memory recall/read and ranked for bounded context.${r.receiptId ? ` Replacement receipt: ${r.receiptId}.` : ""}${r.warning ? ` Warning: ${r.warning}` : ""}`, {
 				id: r.entry.id,
@@ -315,7 +334,7 @@ async function runMemoryAction(mind: MindService, params: MemoryToolParams, ctx:
 				...(r.warning ? { warning: r.warning } : {}),
 				scope: destination,
 				// Native receipt metadata, not model-supplied source authority or a new archive.
-				recording: { version: 1, persona: mind.inspectionScope().persona, projectRoot: mind.inspectionScope().projectRoot, target: params.term === "short" ? "project" : destination === "project" ? "project-long" : destination },
+				recording: { version: 1, persona: mind.inspectionScope().persona, projectRoot: mind.inspectionScope().projectRoot, target: memoryWriteTarget(input) },
 				summary: `${destination} · ${r.entry.expiresAt ? "working" : "durable"} saved${r.warning ? " · history warning; expand for details" : ` — ${compactMemoryText(r.entry.text, 80)}`}`,
 			})
 			: say(`Not stored: ${r.reason}`, { ok: false, reason: r.reason });
@@ -339,8 +358,12 @@ async function runMemoryAction(mind: MindService, params: MemoryToolParams, ctx:
 			return say(`${result.hits.length} session note(s)${result.withheld ? ` of ${result.total}` : ""}:\n${lines.join("\n")}${result.withheld ? `\n… +${result.withheld} more; narrow the query or raise max.` : ""}`, { ok: true, storage: result.storage, count: result.hits.length, total: result.total, withheld: result.withheld, max: result.max, ids: result.hits.map((note) => note.id) });
 		}
 		const nativeScope = params.scope ?? "both";
-		const { hits, total, withheldUnsafe } = await mind.recall(query, nativeScope, max);
-		if (hits.length === 0) return say(query ? "No memory matches the supplied query." : "Your memory is empty.", { count: 0, ok: true });
+		const { hits, locations, total, withheldUnsafe } = await mind.recall(query, nativeScope, max);
+		const targets = locations.map((location) => location.targets);
+		if (hits.length === 0) {
+			const hint = nativeScope === "both" ? " Search active-branch notes separately with scope=session." : "";
+			return say(`No ${query ? "matches" : "facts"} in scope=${nativeScope}.${hint}`, { ok: true, count: 0, total, max, withheld: 0, withheldUnsafe, ids: [], targets });
+		}
 		const withheld = total - hits.length;
 		const more = [
 			withheld > 0 ? `… +${withheld} more match(es) — narrow the query or raise max.` : "",
@@ -348,8 +371,16 @@ async function runMemoryAction(mind: MindService, params: MemoryToolParams, ctx:
 		]
 			.filter(Boolean)
 			.join("\n");
-		const lines = hits.map((e) => `- [${e.id}] (${e.kind}) ${compactMemoryText(e.text, 80)}`);
+		const lines = hits.map((entry, i) => {
+			const { targets, workingExpiresAt } = locations[i]!;
+			const labels = targets.map((target) => target === "project" && workingExpiresAt
+				? `${locationLabel(target)} expires ${workingExpiresAt}`
+				: locationLabel(target));
+			return `- [${entry.id}] (${labels.join(", ")} · ${entry.kind}) ${compactMemoryText(entry.text, 80)}`;
+		});
 		return say(`${hits.length} recalled${withheld > 0 ? ` of ${total}` : ""}:\n${lines.join("\n")}${more ? `\n${more}` : ""}`, {
+			ok: true,
+			targets,
 			count: hits.length,
 			total,
 			max,
@@ -372,7 +403,7 @@ async function runMemoryAction(mind: MindService, params: MemoryToolParams, ctx:
 		const nativeScope = params.scope ?? "both";
 		const result = await mind.readMemory(params.id, nativeScope);
 		if (!result.ok) return say(`Memory read refused: ${result.reason}`, { ok: false, reason: result.reason });
-		const lines = result.entries.map(({ entry, target }) => `${entry.id} (${target}/${entry.kind})\nrecorded: ${entry.recordedAt} · last seen: ${entry.lastSeenAt}${entry.expiresAt ? ` · expires: ${entry.expiresAt}` : ""}${entry.source ? `\nsource: ${entry.source}` : ""}${entry.derivedFrom?.length ? `\nderived from: ${entry.derivedFrom.join(", ")}` : ""}${entry.tags.length ? `\ntags: ${entry.tags.join(", ")}` : ""}\n\n${entry.text}`);
+		const lines = result.entries.map(({ entry, target }) => `${entry.id} (${locationLabel(target)} · ${entry.kind})\nrecorded: ${entry.recordedAt} · last seen: ${entry.lastSeenAt}${entry.expiresAt ? ` · expires: ${entry.expiresAt}` : ""}${entry.source ? `\nsource: ${entry.source}` : ""}${entry.derivedFrom?.length ? `\nderived from: ${entry.derivedFrom.join(", ")}` : ""}${entry.tags.length ? `\ntags: ${entry.tags.join(", ")}` : ""}\n\n${entry.text}`);
 		const suffix = result.withheld ? `\n\n${result.withheld} identical-scope copy/copies omitted.` : "";
 		return say(`${lines.join("\n\n---\n\n")}${suffix}`, { ok: true, total: result.total, withheld: result.withheld, entries: result.entries });
 	}

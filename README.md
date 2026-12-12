@@ -14,7 +14,7 @@ branch.
 
 ## Quick start
 
-Mind requires **Pi 1.9.1**, **Node.js 22.19.0+** and a compatible **pi-persona 1.18.1+** release
+Mind requires **Pi 1.10.0**, **Node.js 22.19.0+** and a compatible **pi-persona 1.18.1+** release
 loaded in the same Pi instance. Install the current companion release for this Pi version.
 [pi-persona releases](https://github.com/AeonDave/pi-persona/releases)
 
@@ -50,17 +50,24 @@ Try this in a repository.
 
 ## Choose what persists
 
-Automatic capture turns strong cues such as “remember this” into provisional **session notes**.
-Repeating the same capture reuses the existing note on that branch. Session notes survive compaction
-and resuming the saved branch. A new session starts with its own notes.
+Tell the agent who needs the information and for how long. It can choose the destination from
+plain language. You can check the result in **F10**.
 
-For **durable memory**, name the destination when asking the agent to save a fact. **Project** keeps
-a repository decision available to personas working in that repository. **Persona** carries a fact
-across projects with the same persona. **Shared** makes a fact available across personas and
-projects in the same Pi profile. Durable facts have no automatic expiry.
+| What you say | Where it belongs | Who can use it later |
+|---|---|---|
+| “For this investigation, compare both approaches.” | Session note | This Pi branch, including after compaction or resume |
+| “Staging is booked until 16:00 UTC today.” | Short-term project fact | Personas in this project until expiry (48 hours by default) |
+| “In this repo, keep export v1 for the warehouse scanners.” | Long-term project fact | All personas in this project |
+| “As reviewer, lead with the failing test in every repo.” | Persona preference | This persona across projects |
+| “Use UTC for me everywhere.” | Shared preference | Every persona and project in this Pi profile |
 
-**Working project memory** and **backlog items** expire after 48 hours by default. A reminder set
-for a later date extends the item's expiry. For longer work, ask the agent to save a handoff.
+Automatic capture saves provisional session notes. Repeated cues reuse the same note on that
+branch. A long-term save needs a deliberate destination and has no automatic expiry.
+Ask “What do you remember about staging, and where is that saved?” to check the source and expiry.
+For a branch-only decision, ask the agent to search **session notes** explicitly.
+
+Backlog items expire after 48 hours by default. A later reminder extends the item's lifetime.
+For longer work, ask the agent to save a handoff.
 Use `/mind handoff list` and `/mind handoff show <id>` to consult it when you return.
 
 ## Maintenance and model usage

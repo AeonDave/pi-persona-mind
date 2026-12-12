@@ -10,12 +10,12 @@
 import { createHash } from "node:crypto";
 
 /** Collapse trivial variation so the "same fact" hashes to the same id: trim, single-space, lowercase. */
-function normalizeText(text: string): string {
+export function normalizeText(text: string): string {
 	return text.trim().replace(/\s+/g, " ").toLowerCase();
 }
 
 /** Normalize a tag set: trim, lowercase, drop empties, dedup, sort — order-independent. */
-function normalizeTags(tags: readonly string[]): string[] {
+export function normalizeTags(tags: readonly string[]): string[] {
 	return [...new Set(tags.map((t) => t.trim().toLowerCase()).filter(Boolean))].sort();
 }
 

@@ -39,6 +39,7 @@ export function memoryMutationLockPath(paths: Pick<ScopePaths, "shared">): strin
 
 export interface Scope {
 	persona: string;
+	/** The physical project root, preserving its filesystem spelling. */
 	projectRoot: string;
 	slug: string;
 	paths: ScopePaths;
@@ -54,8 +55,6 @@ const RESERVED_SCOPES: ReadonlySet<string> = new Set([DEFAULT_PERSONA, SHARED_SC
 /** Windows reserved device base names: `NUL.json`/`CON.json`/… resolve to the device (a silent
  *  write-to-void) in legacy Win32 path resolution, so a persona named after one must not be a filename. */
 const WIN_RESERVED = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
-const MAX_CANONICAL_CACHE_ENTRIES = 256;
-const canonicalProjectCache = new Map<string, string>();
 
 function isReservedSegment(s: string): boolean {
 	const deviceBase = s.split(".", 1)[0] ?? s;
@@ -100,41 +99,35 @@ export interface ProjectSlugOptions {
 	platform?: NodeJS.Platform | string;
 }
 
-/** Canonical project identity: resolved, realpathed, and case-folded on Windows. */
-export function canonicalProjectIdentity(projectRoot: string, opts: ProjectSlugOptions = {}): string {
+function canonicalProjectPath(projectRoot: string, opts: ProjectSlugOptions = {}): string {
 	const platform = opts.platform ?? process.platform;
 	const resolved = platform === "win32" ? win32.resolve(projectRoot) : resolve(projectRoot);
-	// The default realpath provider is stable for a live project root and is the only path we cache.
-	// Injectable providers stay uncached so tests and alternate filesystems observe every call.
-	const cacheKey = opts.realpath === undefined ? `${platform}\0${platform === "win32" ? resolved.toLowerCase() : resolved}` : undefined;
-	if (cacheKey !== undefined) {
-		const cached = canonicalProjectCache.get(cacheKey);
-		if (cached !== undefined) return cached;
-	}
-	let canonical: string;
-	let cacheable = false;
+	// An existing path can be replaced with a link, including in an ancestor directory.
 	try {
-		canonical = (opts.realpath ?? ((path: string) => realpathSync.native(path)))(resolved);
-		cacheable = true;
+		return (opts.realpath ?? realpathSync.native)(resolved);
 	} catch {
-		canonical = resolved;
+		return resolved;
 	}
-	if (platform === "win32") canonical = canonical.toLowerCase();
-	if (cacheKey !== undefined && cacheable) {
-		if (canonicalProjectCache.size >= MAX_CANONICAL_CACHE_ENTRIES) {
-			const oldest = canonicalProjectCache.keys().next().value;
-			if (oldest !== undefined) canonicalProjectCache.delete(oldest);
-		}
-		canonicalProjectCache.set(cacheKey, canonical);
-	}
-	return canonical;
+}
+
+function foldProjectPath(path: string, platform: string = process.platform): string {
+	return platform === "win32" ? path.toLowerCase() : path;
+}
+
+/** Canonical project identity: resolved, realpathed, and case-folded on Windows. */
+export function canonicalProjectIdentity(projectRoot: string, opts: ProjectSlugOptions = {}): string {
+	return foldProjectPath(canonicalProjectPath(projectRoot, opts), opts.platform);
 }
 
 /** A stable per-project store name: sanitized basename + a 24-hex hash of the canonical path. */
 export function projectSlug(projectRoot: string, opts: ProjectSlugOptions = {}): string {
-	const canonical = canonicalProjectIdentity(projectRoot, opts);
+	return slugForProjectPath(canonicalProjectPath(projectRoot, opts), opts.platform);
+}
+
+function slugForProjectPath(projectRoot: string, platform: string = process.platform): string {
+	const canonical = foldProjectPath(projectRoot, platform);
 	const hash = createHash("sha256").update(canonical).digest("hex").slice(0, 24);
-	const baseName = (opts.platform ?? process.platform) === "win32" ? win32.basename(canonical) : basename(canonical);
+	const baseName = platform === "win32" ? win32.basename(canonical) : basename(canonical);
 	const base =
 		(baseName || "project")
 			.replace(/[^a-zA-Z0-9._-]+/g, "-")
@@ -188,14 +181,15 @@ export function resolveScope(agentDir: string, cwd: string, opts: ScopeResolutio
 	if (!opts || (opts.persona !== null && (typeof opts.persona !== "string" || !opts.persona.trim()))) throw new Error("live persona owner is unavailable");
 	const rawPersona = opts.persona;
 	const persona = rawPersona ? sanitizePersona(rawPersona) : DEFAULT_PERSONA;
-	const home = opts.homedir ?? homedir();
-	const start = resolve(cwd);
+	const home = canonicalProjectPath(opts.homedir ?? homedir());
+	const start = canonicalProjectPath(cwd);
+	const samePath = (a: string, b: string): boolean => foldProjectPath(a) === foldProjectPath(b);
 	const projectRoot = findProjectRoot(start, (d) => existsSync(join(d, ".git")), {
 		homedir: home,
-		samePath: (a, b) => canonicalProjectIdentity(a) === canonicalProjectIdentity(b),
+		samePath,
 	});
-	const slug = projectSlug(projectRoot);
+	const slug = slugForProjectPath(projectRoot);
 	const paths = mindPaths(agentDir, persona, slug);
-	const homeWorkspace = canonicalProjectIdentity(projectRoot) === canonicalProjectIdentity(home);
+	const homeWorkspace = samePath(projectRoot, home);
 	return homeWorkspace ? { persona, projectRoot, slug, paths, homeWorkspace: true } : { persona, projectRoot, slug, paths };
 }

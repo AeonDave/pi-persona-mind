@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { makeMemory } from "../src/core/memory.ts";
+import { renderMind } from "../src/core/inject.ts";
+import { makeMemory, recall } from "../src/core/memory.ts";
 import { rankMemoryEntries, rankRetrievalEntries } from "../src/core/retrieval.ts";
 
 const NOW = Date.parse("2026-10-25T00:00:00.000Z");
@@ -29,6 +30,53 @@ test("repository paths receive an exact path boost and expose the matched path",
 	const ranked = rankMemoryEntries([neighbor, target], "src/core/inject.ts");
 	assert.equal(ranked[0]?.entry.id, target.id);
 	assert.deepEqual(ranked[0]?.pathMatches, ["src/core/inject.ts"]);
+});
+
+test("a repository path in prose boosts the file, never a partial filename or directory component", () => {
+	const target = { id: "z", text: "D:\\workspace\\src\\unità\\owner.ts:27" };
+	const distractors = ["src/unità/owner.ts.bak", "oldsrc/unità/owner.ts", "src/unità/owner.tsx", "src/unità/owner.ts/notes"];
+	for (const query of ["Modifica src/unità/owner.ts.", "Check ./src/unità/owner.ts", "src\\unità\\owner.ts"]) {
+		const ranked = rankRetrievalEntries([target, ...distractors.map((text) => ({ id: text, text }))], query);
+		assert.equal(ranked[0]?.entry, target);
+		assert.deepEqual(ranked[0]?.pathMatches, ["src/unità/owner.ts"]);
+		assert.ok(ranked.slice(1).every((match) => match.pathMatches.length === 0));
+	}
+});
+
+test("a plus in a filename or build version does not truncate path comparisons", () => {
+	for (const [file, neighbor] of [["releases/1.2.3+build.7", "releases/1.2.3+build.8"], ["src/foo+bar.ts", "src/foo+baz.ts"]] as const) {
+		const matches = rankRetrievalEntries([{ text: neighbor }, { text: file }], file);
+		assert.deepEqual(matches[0]?.pathMatches, [file]);
+		assert.deepEqual(matches[1]?.pathMatches, []);
+	}
+});
+
+test("Italian prose recalls and injects the old release fact among 80 recent unrelated notes", () => {
+	const target = makeMemory({ term: "long", kind: "note", text: "Quasar 1.10.0 deve usare handshake asincrono." }, NOW - HOUR);
+	const distractors = Array.from({ length: 80 }, (_, i) =>
+		makeMemory({ term: "long", kind: "note", text: `La procedura per il colore della scheda ${i}.` }, NOW + i));
+	const pool = [...distractors, target];
+	const query = "Controlla la procedura per il problema della release Quasar 1.10.0";
+	assert.deepEqual(recall(pool, query, NOW, { max: 1 }), [target]);
+	assert.equal(recall(pool, "Qual è la data del solstizio?", NOW, { max: 3 }).length, 0);
+	assert.match(renderMind({ persona: "dev", projectLtm: pool, ltm: [], stm: [], backlog: [], now: NOW, query }), /handshake asincrono/);
+	assert.deepEqual(rankRetrievalEntries([{ text: "DI registration" }], "DI registration")[0]?.textTerms, ["di", "registration"]);
+	assert.deepEqual(rankRetrievalEntries([{ text: "ai safety" }], "ai safety")[0]?.textTerms, ["ai", "safety"]);
+	assert.deepEqual(rankRetrievalEntries([{ text: "non eseguire senza conferma" }], "non eseguire senza conferma")[0]?.textTerms, ["non", "eseguire", "senza", "conferma"]);
+});
+
+test("task text after a long preamble can select the memory, without accepting partial versions at the cuts", () => {
+	const target = makeMemory({ term: "long", kind: "note", text: "Quasar 1.10.0 richiede handshake asincrono." }, NOW - HOUR);
+	const newer = makeMemory({ term: "long", kind: "note", text: "Quasar 1.9.9 richiede sincronizzazione manuale." }, NOW);
+	for (const length of [65, 650]) {
+		const query = `${"Riepilogo ".repeat(length)}Quale handshake usa Quasar 1.10.0?`;
+		const block = renderMind({ persona: "dev", projectLtm: [newer, target], ltm: [], stm: [], backlog: [], now: NOW, query,
+			budget: { projectLtm: 1, ltm: 0, stm: 0, backlog: 0 } });
+		assert.match(block, /handshake asincrono/);
+		assert.doesNotMatch(block, /1\.9\.9/);
+	}
+	const cutVersion = `${" ".repeat(506)}1.10.0-rc.2 ${" ".repeat(1100)} 5.2.3-beta${" ".repeat(508)}`;
+	for (const text of ["1.10.0", "beta"]) assert.equal(rankRetrievalEntries([{ text }], cutVersion)[0]?.score, 0);
 });
 
 test("negation and exception words remain searchable as explicit terms", () => {

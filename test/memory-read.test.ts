@@ -8,6 +8,57 @@ import { mindPaths } from "../src/core/scope.ts";
 import { makeMemory, validateLongMemory, validateShortMemory } from "../src/core/memory.ts";
 import { DEFAULT_STORE_MAX_BYTES, DEFAULT_STORE_MAX_ENTRIES, JsonStore } from "../src/core/store.ts";
 import { estimateTokens } from "../src/core/context-budget.ts";
+import { registerMemoryTool } from "../src/tools/memory.ts";
+
+test("discovery preserves every visible lifetime without counting identical facts twice", async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "mind-locations-"));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const scope = { persona: "dev", projectRoot: dir, slug: "project", paths: mindPaths(dir, "dev", "project") };
+	const mind = new MindService(scope);
+	const fact = { kind: "note" as const, text: "Quarzo uses UTC." };
+	for (const destination of ["persona", "shared", "project"] as const) {
+		assert.ok((await mind.remember({ ...fact, term: "long", scope: destination })).ok);
+	}
+	const working = await mind.remember({ ...fact, term: "short" });
+	assert.ok(working.ok && working.entry.expiresAt);
+	assert.ok((await mind.remember({ ...fact, term: "long", scope: "persona" })).ok);
+	assert.ok((await mind.remember({ kind: "objective", text: "Portable objective", term: "long", scope: "shared" })).ok);
+	let memory!: (args: object) => Promise<string>;
+	registerMemoryTool({ registerTool(tool) {
+		memory = async (args) => {
+			const result = await tool.execute("probe", args as never, undefined, undefined, {} as never);
+			return result.content.map((block) => block.type === "text" ? block.text : "").join("");
+		};
+	} }, () => mind);
+	const all = await memory({ action: "recall", query: "Quarzo" });
+	assert.equal(all.match(/Quarzo/g)?.length, 1);
+	assert.match(all, /persona.*shared.*project.*short/);
+	assert.ok(all.includes(working.entry.expiresAt), "a newer permanent copy must not hide the working deadline");
+	const local = await memory({ action: "recall", query: "Quarzo", scope: "project" });
+	assert.match(local, /project.*short/);
+	assert.doesNotMatch(local, /persona|shared/);
+	assert.ok(!(await memory({ action: "recall", query: "Quarzo", scope: "long" })).includes(working.entry.expiresAt));
+	assert.match(await memory({ action: "recall", query: "nonesuch" }), /scope=session/);
+	const lean = await mind.buildInjection({ lean: true });
+	assert.match(lean, /\[shared\].*Portable objective/);
+	assert.match(lean, /\[shared\].*Quarzo/);
+	assert.equal(lean.match(/Quarzo/g)?.length, 1);
+	assert.equal((await mind.buildInjection()).match(/Quarzo/g)?.length, 1);
+});
+
+test("forget cannot commit after its persona has been revoked", async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "mind-forget-"));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const scope = { persona: "dev", projectRoot: dir, slug: "project", paths: mindPaths(dir, "dev", "project") };
+	let current = true;
+	const mind = new MindService(scope, { isCurrent: () => current });
+	const created = await mind.remember({ kind: "note", text: "Prior owner.", term: "long", scope: "persona" });
+	assert.ok(created.ok);
+	const deletion = mind.forget(created.entry.id);
+	current = false;
+	await assert.rejects(deletion, /owner changed/);
+	assert.equal((await new MindService(scope).recall("prior", "persona", 8)).total, 1);
+});
 
 test("a full-size store keeps an old fact reachable after reopen, bounded injection, capacity refusal and undo", { timeout: 30_000 }, async () => {
 	const dir = await mkdtemp(join(tmpdir(), "mind-read-capacity-"));

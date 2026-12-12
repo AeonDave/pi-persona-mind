@@ -1,3 +1,4 @@
+import { normalizeTags } from "./ids.ts";
 import type { MemoryEntry } from "./memory.ts";
 import { replaySessionNotes, SESSION_NOTE_ENTRY_TYPE } from "./session-memory.ts";
 
@@ -36,7 +37,7 @@ function callParams(call: unknown): Record<string, unknown> | undefined {
 function normalizedTags(value: unknown): string[] | undefined {
 	if (value === undefined) return [];
 	if (!Array.isArray(value) || !value.every((tag) => typeof tag === "string")) return undefined;
-	return [...new Set(value.map((tag) => tag.trim().toLowerCase()).filter(Boolean))].sort();
+	return normalizeTags(value);
 }
 export interface InspectorRecordingOwner { persona: string; projectRoot: string }
 export function findMemoryRecordingSource(memory: MemoryEntry, branch: readonly unknown[], target: "project" | "project-long" | "persona" | "shared", owner: InspectorRecordingOwner): InspectorTimelineItem["source"] {

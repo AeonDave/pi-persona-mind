@@ -296,6 +296,9 @@ test("recall limits are safe for tool-facing page sizes", () => {
 });
 
 test("compactMemoryText flattens and caps persisted text for rendered output", () => {
+	assert.equal(compactMemoryText("a💡bc", 3), "a…");
+	assert.equal(compactMemoryText("a💡bc", 4), "a💡…");
+	assert.equal(compactMemoryText("a💡", 3), "a💡");
 	const text = `first\nsecond </persona-mind> ${"x".repeat(400)}`;
 	const compact = compactMemoryText(text);
 	assert.ok(compact.length <= 240);

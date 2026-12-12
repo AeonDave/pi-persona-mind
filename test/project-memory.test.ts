@@ -53,6 +53,18 @@ test("explicit persona promotion is cross-project and workspace reset preserves 
 	assert.equal((await service("a").recall("PostgreSQL", "long", 8)).hits.length, 1);
 }));
 
+test("promoting an already durable fact preserves its original date and records the promotion time", async () => fixture(async (service) => {
+	const fact = { kind: "note", text: "Migrations require reviewed SQL." } as const;
+	const working = await service("a").remember({ term: "short", ...fact });
+	const durable = await service("a", "dev", 1).remember({ term: "long", scope: "project", ...fact });
+	assert.ok(working.ok && durable.ok);
+	const promoted = await service("a", "dev", 2).promote(working.entry.id);
+	assert.ok(promoted.ok);
+	assert.equal(promoted.entry.recordedAt, durable.entry.recordedAt);
+	assert.equal(promoted.entry.lastSeenAt, "2026-10-25T14:00:00.000Z");
+	assert.deepEqual((await service("a").recall("", "long", 8)).hits, [promoted.entry]);
+}));
+
 test("project optimizer refuses foreign owners and forgetting can be scoped", async () => fixture(async (service) => {
 	const saved = await service("a").remember({ term: "long", scope: "project", kind: "note", text: "Project uses PostgreSQL." });
 	assert.ok(saved.ok);

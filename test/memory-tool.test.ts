@@ -33,7 +33,7 @@ function makeToolHarness(activity?: MindActivityRunner) {
 	const mind = {
 		inspectionScope: () => ({ persona: "elite", projectRoot: "/work/project" }),
 		remember: async (input: unknown) => { calls.nativeRememberInputs.push(input); return { ok: true, entry: nativeEntry }; },
-		recall: async (_query: string, scope: string) => { calls.mindRecall.push(scope); return { hits: [nativeEntry], total: 1, withheldUnsafe: 0 }; },
+		recall: async (_query: string, scope: string) => { calls.mindRecall.push(scope); return { hits: [nativeEntry], locations: [{ targets: ["persona"] }], total: 1, withheldUnsafe: 0 }; },
 		readMemory: async (id: string, scope: string) => ({ ok: true, entries: [{ entry: { ...nativeEntry, id }, target: scope === "short" ? "project" : "persona" }], total: 1, withheld: 0 }),
 		forget: async () => { calls.nativeForget++; return { removed: 1 }; },
 		promote: async () => ({ ok: true, entry: nativeEntry }),
@@ -69,6 +69,15 @@ function makeToolHarness(activity?: MindActivityRunner) {
 		releaseInspection: () => state.releaseInspection?.(inspection),
 	};
 }
+
+test("the model sees string choices for storage and retrieval without a nested literal union", () => {
+	const schema = JSON.parse(JSON.stringify(makeToolHarness().tool)).parameters;
+	for (const name of ["action", "term", "kind", "scope", "mode", "target"]) {
+		assert.equal(schema.properties[name].type, "string", name);
+		assert.ok(schema.properties[name].enum.length > 1, name);
+	}
+	assert.deepEqual(new Set(schema.properties.scope.enum), new Set(["long", "short", "both", "session", "project", "persona", "shared"]));
+});
 
 test("memory guidance maps task context and durable scopes without treating scope as consent", () => {
 	const h = makeToolHarness();
@@ -168,6 +177,28 @@ test("explicit long-term scope is forwarded unchanged for project, persona, and 
 		assert.equal(result.details.ok, true);
 	}
 	assert.deepEqual(h.calls.nativeRememberInputs.map((input) => (input as { scope?: string }).scope), ["project", "persona", "shared"]);
+});
+
+test("an array cannot coerce a direct caller's invalid promotion scope into the default destination", async () => {
+	const h = makeToolHarness();
+	const result = await execute(h, { action: "promote", id: nativeEntry.id, scope: ["shared"] });
+	assert.equal(result.details.reason, "invalid_parameters");
+});
+
+test("direct optimize calls reject non-string modes instead of defaulting or coercing", async () => {
+	const h = makeToolHarness();
+	for (const mode of [null, ["inspect"], ["apply"]]) {
+		const result = await execute(h, { action: "optimize", mode });
+		assert.equal(result.details.reason, "invalid_parameters");
+	}
+});
+
+test("a caller requesting an expiry cannot accidentally save a permanent fact", async () => {
+	const h = makeToolHarness();
+	const result = await execute(h, { action: "remember", term: "long", scope: "shared", kind: "note", text: "Temporary exception", ttlHours: 2 });
+	assert.equal(result.details.reason, "invalid_parameters");
+	assert.match(result.content[0]!.text, /ttlHours.*term=short/);
+	assert.deepEqual(h.calls.nativeRememberInputs, []);
 });
 
 test("memory remember and recall route explicit session scope to session notes only", async () => {

@@ -8,7 +8,7 @@
  * the user's own sentence; instruction-shaped prose quoted inside a report remains nudge-only.
  */
 
-import type { MemoryKind } from "./memory.ts";
+import { memoryExcerpt, type MemoryKind } from "./memory.ts";
 
 export interface CaptureCue {
 	/** The cued sentence (trimmed, length-capped) — quoted back in the nudge. */
@@ -138,7 +138,7 @@ export function detectCaptureCues(userText: string): CaptureCue[] {
 	for (const sentence of sentences(userText)) {
 		for (const cue of CUES) {
 			if (!cue.re.test(sentence)) continue;
-			const snippet = sentence.length > MAX_SNIPPET ? `${sentence.slice(0, MAX_SNIPPET - 1)}…` : sentence;
+			const snippet = memoryExcerpt(sentence, MAX_SNIPPET);
 			const candidate = candidateFor(sentence);
 			if (found.some((prior) => prior.kind === cue.kind && prior.strong === candidate.explicit && prior.candidate === candidate.text)) break;
 			found.push({ snippet, kind: cue.kind, term: "session", strong: candidate.explicit, candidate: candidate.text });

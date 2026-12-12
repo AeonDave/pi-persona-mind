@@ -3,8 +3,8 @@
  *
  * Wires the two agent-facing tools (memory, backlog), injects the deterministic <persona-mind>
  * block into request context, re-arms
- * durable backlog wake timers on session start AND surfaces any that came due while offline as a
- * collapsed, display-only transcript card (never a follow-up that starts a turn), and
+ * durable backlog wake timers on session start AND surfaces any that came due while offline in
+ * bounded, display-only transcript cards (never a follow-up that starts a turn), and
  * offers `/persona-mind` (`/mind` alias) for snapshots, session notes, diagnostics, and reviewed
  * optimization. All heavy lifting lives in the pure core.
  * A compatible loaded pi-persona supplies the live memory owner; no selected persona uses `_default`.
@@ -58,8 +58,10 @@ const MIGRATION_AWAIT_MS = 100;
 const MAX_TIMER_DELAY_MS = 2_147_000_000;
 const MAX_WAKE_REMINDERS = 20;
 const MAX_WAKE_TEXT_CHARS = 200;
+// Keep even a page of long imported IDs below 6,000 characters, including the heading.
+const MAX_WAKE_TEXT_AND_ID_CHARS = 280;
 const MAX_WAKE_OWNER_BYTES = 1024;
-type WakeState = Awaited<ReturnType<MindService["backlogList"]>>;
+type WakeState = Awaited<ReturnType<MindService["pendingWakeItems"]>>;
 // Unique per extension instance (not just per process): two instances in one process must not both
 // believe they own the wake lock. Date/random are fine in the real runtime (unlike workflow scripts).
 let ownerInstanceSeq = 0;
@@ -276,13 +278,13 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 		return owner.persona;
 	};
 	const resolveMindScope = (ctx: ExtensionContext) => resolveScope(agentDir, ctx.cwd, { persona: rawMindPersona(ctx) });
-	const captureMemoryOwner = (ctx: ExtensionContext): (() => boolean) => {
+	const captureMemoryOwner = (ctx: ExtensionContext, acceptedScope = resolveMindScope(ctx)): (() => boolean) => {
 		const generation = sessionLifecycleGeneration;
 		const ownerGeneration = memoryOwnerGeneration;
 		const manager = ctx.sessionManager;
 		const id = manager.getSessionId();
 		const file = manager.getSessionFile();
-		const scope = JSON.stringify(resolveMindScope(ctx));
+		const scope = JSON.stringify(acceptedScope);
 		return () => {
 			try { return generation === sessionLifecycleGeneration && ownerGeneration === memoryOwnerGeneration && ctx.sessionManager === manager && manager.getSessionId() === id && manager.getSessionFile() === file && available(ctx) && scope === JSON.stringify(resolveMindScope(ctx)); }
 			catch { return false; }
@@ -360,8 +362,15 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 		});
 	});
 
-	/** Human-visible due reminder: toast + collapsed card. Must never sendUserMessage / triggerTurn. */
-	const deliverWake = (ctx: ExtensionContext, body: string): void => {
+	/** A single toast for a batch. Further pages go only to the display-only transcript. */
+	const deliverWake = (ctx: ExtensionContext, body: string, notify = true): boolean => {
+		try {
+			pi.appendEntry(WAKE_ENTRY_TYPE, { content: body });
+		} catch {
+			surfaceWarning(ctx, "could not display a backlog reminder in the transcript");
+			return false;
+		}
+		if (!notify) return true;
 		const first = body.split("\n", 1)[0] ?? body;
 		const toast = first.length > 160 ? `${first.slice(0, 159)}…` : first;
 		try {
@@ -369,11 +378,7 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 		} catch {
 			/* headless / no UI */
 		}
-		try {
-			pi.appendEntry(WAKE_ENTRY_TYPE, { content: body });
-		} catch {
-			/* host without transcript entries */
-		}
+		return true;
 	};
 	let rootMigration: Promise<MigrationReport> | undefined;
 	let backgroundMigration: Promise<MigrationReport> | undefined;
@@ -427,7 +432,7 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 		const aliasKey = JSON.stringify([rawPersona, scope.projectRoot, includeAmbiguousPersonaAlias]);
 		let aliasPromise = aliasMigrations.get(aliasKey);
 		if (!aliasPromise) {
-			aliasPromise = migrateCurrentScopeAliases(agentDir, rawPersona, scope.projectRoot, { includeAmbiguousPersonaAlias });
+			aliasPromise = migrateCurrentScopeAliases(agentDir, rawPersona, scope.projectRoot, { includeAmbiguousPersonaAlias, expectedProjectSlug: scope.slug });
 			aliasMigrations.set(aliasKey, aliasPromise);
 		}
 		return mergeReports(rootReport, await aliasPromise);
@@ -600,7 +605,7 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 	const displayedWakeDeadlines = new Map<string, number>();
 	let ownerPath: string | undefined;
 	let wakeGeneration = 0;
-	const readWakeState = opts.wakeStateReader ?? ((mind: MindService): Promise<WakeState> => mind.backlogList({ all: true }));
+	const readWakeState = opts.wakeStateReader ?? ((mind: MindService): Promise<WakeState> => mind.pendingWakeItems());
 	const clearTimers = (preservePending = false): void => {
 		for (const t of timers.values()) clearTimeout(t);
 		timers.clear();
@@ -643,20 +648,21 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 		for (const name of active) if (name === "memory" || name === "backlog") suspendedMindTools.add(name);
 		pi.setActiveTools(active.filter((name) => name !== "memory" && name !== "backlog"));
 	};
-	const wakeCurrent = (generation: number, path: string): boolean => available() && sessionActive && wakeGeneration === generation && ownerPath === path;
 	const armWakes = async (ctx: ExtensionContext, deliverPastDue = true, newlyQueuedId?: string): Promise<void> => {
 		if (!available(ctx)) return;
 		const generation = ++wakeGeneration;
-		if (newlyQueuedId) pendingWakeIds.add(newlyQueuedId);
-		clearTimers(true);
 		const scope = resolveMindScope(ctx);
 		if (scope.homeWorkspace) {
-			pendingWakeIds.clear();
-			displayedWakeDeadlines.clear();
+			clearTimers();
 			releaseWakeOwner();
 			return;
 		}
 		const nextOwnerPath = `${scope.paths.backlog}.wakeowner`;
+		// A tool result can observe a retargeted alias before the next turn reconciles scope.
+		const switched = ownerPath !== undefined && ownerPath !== nextOwnerPath;
+		clearTimers(!switched);
+		if (switched) releaseWakeOwner();
+		if (newlyQueuedId) pendingWakeIds.add(newlyQueuedId);
 		ownerPath = nextOwnerPath;
 		if (!claimWakeOwner(nextOwnerPath, ownerToken)) {
 			const warning = wakeOwnerWarning(nextOwnerPath, ownerToken);
@@ -664,66 +670,78 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 			if (wakeGeneration === generation && ownerPath === nextOwnerPath) ownerPath = undefined; // another live session owns the wakes; we still inject, just don't fire
 			return;
 		}
-		const mind = getMind(ctx);
-		let all: Awaited<ReturnType<MindService["backlogList"]>>;
+		// Alarms belong to the project. Branch navigation revokes session note operations,
+		// but must not invalidate an alarm's acknowledgement while the same owner is active.
+		const sameOwner = captureMemoryOwner(ctx, scope);
+		const mind = new MindService(scope, { onWarn: (message) => surfaceWarning(ctx, message), isCurrent: sameOwner });
+		const wakeCurrent = (): boolean => {
+			if (!sessionActive || generation !== wakeGeneration || ownerPath !== nextOwnerPath) return false;
+			if (sameOwner()) return true;
+			// A project alias can change while the read or a timer is pending.
+			clearTimers();
+			releaseWakeOwner();
+			return false;
+		};
+		let all: WakeState;
 		try {
 			all = await readWakeState(mind);
 		} catch (err) {
-			if (wakeCurrent(generation, nextOwnerPath)) {
+			if (wakeCurrent()) {
 				surfaceWarning(ctx, `could not load backlog wake state: ${err instanceof Error ? err.message : String(err)}`);
 			}
 			if (wakeGeneration === generation && ownerPath === nextOwnerPath) releaseWakeOwner();
 			return;
 		}
 		const now = Date.now();
-		if (!wakeCurrent(generation, nextOwnerPath)) {
+		if (!wakeCurrent()) {
 			if (wakeGeneration === generation && ownerPath === nextOwnerPath) releaseWakeOwner();
 			return;
 		}
-		// Deliver items that came due while offline as ONE combined reminder, instead of dropping them.
-		// Display-only: the mind is already injected on the next user turn; a follow-up would start the
-		// agent unprompted (it used to treat "Use backlog take" as an order to resume work).
+		// Expired rows are no longer in backlog list. Show every due deadline before sweeping.
 		const activeWakeDeadlines = new Map<string, number>();
 		for (const item of all) if (item.dueAtEpochMs !== undefined) activeWakeDeadlines.set(item.id, item.dueAtEpochMs);
 		for (const id of pendingWakeIds) if (!activeWakeDeadlines.has(id)) pendingWakeIds.delete(id);
 		for (const [id, deadline] of displayedWakeDeadlines) if (activeWakeDeadlines.get(id) !== deadline) displayedWakeDeadlines.delete(id);
-		const due = all.filter((item) => item.dueAtEpochMs !== undefined && item.dueAtEpochMs <= now && displayedWakeDeadlines.get(item.id) !== item.dueAtEpochMs && (deliverPastDue || pendingWakeIds.has(item.id)));
+		const includeMissed = deliverPastDue || switched;
+		const due = all.filter((item): item is WakeState[number] & { dueAtEpochMs: number } =>
+			item.dueAtEpochMs !== undefined && item.dueAtEpochMs <= now && displayedWakeDeadlines.get(item.id) !== item.dueAtEpochMs
+			&& (includeMissed || pendingWakeIds.has(item.id)));
 		if (due.length > 0) {
-			try {
-				const shown = due.slice(0, MAX_WAKE_REMINDERS);
-				const list = shown.map((e) => `• ${compactMemoryText(e.text, MAX_WAKE_TEXT_CHARS)} (id ${e.id})`).join("\n");
-				const omitted = due.length - shown.length;
-				const more = omitted > 0 ? `\n… +${omitted} more due item(s); use \`backlog list\` to review them.` : "";
-				if (!wakeCurrent(generation, nextOwnerPath)) return;
-				for (const item of due) {
+			const headline = includeMissed ? `${due.length} backlog item(s) came due while you were away` : `backlog due — ${due.length} item(s)`;
+			const shown: { id: string; dueAtEpochMs: number }[] = [];
+			for (let start = 0; start < due.length; start += MAX_WAKE_REMINDERS) {
+				if (!wakeCurrent()) return;
+				const page = due.slice(start, start + MAX_WAKE_REMINDERS);
+				const title = start === 0 ? headline : `Backlog reminders ${start + 1}–${start + page.length} of ${due.length}`;
+				const list = page.map(({ text, id }) => {
+					const cap = Math.min(MAX_WAKE_TEXT_CHARS, MAX_WAKE_TEXT_AND_ID_CHARS - id.length);
+					return `• ${compactMemoryText(text, cap)} (id ${id})`;
+				}).join("\n");
+				const remaining = due.length - start - page.length;
+				const more = remaining > 0 ? `\n… +${remaining} more in the following cards.` : "";
+				if (!deliverWake(ctx, `${title}\n${list}${more}`, start === 0)) break;
+				for (const item of page) {
 					pendingWakeIds.delete(item.id);
-					if (item.dueAtEpochMs !== undefined) displayedWakeDeadlines.set(item.id, item.dueAtEpochMs);
+					displayedWakeDeadlines.set(item.id, item.dueAtEpochMs);
+					shown.push({ id: item.id, dueAtEpochMs: item.dueAtEpochMs });
 				}
-				const headline = deliverPastDue ? `${due.length} backlog item(s) came due while you were away:` : `backlog due — ${due.length} item(s):`;
-				deliverWake(
-					ctx,
-					`${headline}\n${list}${more}\nReview when ready — stale leads auto-remove after ~48h; keep durable facts in long-term memory.`,
-				);
-				await mind.acknowledgeDue(due.map((item) => ({ id: item.id, dueAtEpochMs: item.dueAtEpochMs! })));
-			} catch {
-				/* raced shutdown */
 			}
+			if (shown.length) await mind.acknowledgeDue(shown);
 		}
 		// Schedule the future ones.
+		if (!wakeCurrent()) return;
 		const scheduleWake = (item: (typeof all)[number], remainingMs: number): void => {
-			if (!wakeCurrent(generation, nextOwnerPath)) return;
 			pendingWakeIds.add(item.id);
 			const delay = Math.min(Math.max(1, remainingMs), wakeTimerMaxDelayMs);
 			const t = setTimeout(() => {
-				if (!wakeCurrent(generation, nextOwnerPath)) return;
+				if (!wakeCurrent()) return;
 				timers.delete(item.id);
 				// Re-check at every chunk. This avoids Node's ~24.8-day timer overflow and also notices
 				// a completed/dropped item before re-arming the next chunk.
 				void (async () => {
 					try {
-						if (!wakeCurrent(generation, nextOwnerPath)) return;
-						const live = (await mind.backlogList({ all: true })).find((entry) => entry.id === item.id);
-						if (!wakeCurrent(generation, nextOwnerPath)) return;
+						const live = (await mind.pendingWakeItems()).find((entry) => entry.id === item.id);
+						if (!wakeCurrent()) return;
 						if (!live || (live.state !== "open" && live.state !== "taken") || live.dueAtEpochMs === undefined) {
 							pendingWakeIds.delete(item.id);
 							return;
@@ -737,16 +755,13 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 							scheduleWake(live, left);
 							return;
 						}
-						if (!wakeCurrent(generation, nextOwnerPath)) return;
+						if (!wakeCurrent()) return;
+						if (!deliverWake(ctx, `backlog due — ${compactMemoryText(live.text, MAX_WAKE_TEXT_CHARS)} (id ${live.id}). Review when ready.`)) return;
 						pendingWakeIds.delete(item.id);
 						displayedWakeDeadlines.set(live.id, live.dueAtEpochMs);
-						deliverWake(
-							ctx,
-							`backlog due — ${compactMemoryText(live.text, MAX_WAKE_TEXT_CHARS)} (id ${live.id}). Review when ready.`,
-						);
 						await mind.acknowledgeDue([{ id: live.id, dueAtEpochMs: live.dueAtEpochMs }]);
 					} catch (err) {
-						if (wakeCurrent(generation, nextOwnerPath)) surfaceWarning(ctx, `could not re-check due backlog item ${item.id}: ${err instanceof Error ? err.message : String(err)}`);
+						if (wakeCurrent()) surfaceWarning(ctx, `could not re-check due backlog item ${item.id}: ${err instanceof Error ? err.message : String(err)}`);
 					}
 				})();
 			}, delay);
@@ -1001,9 +1016,9 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 	// user text and may be auto-captured; async child/exocom reports remain foreign.
 	pi.on("message_start", async (event, ctx) => {
 		const message = event.message;
-		if (message.role === "assistant" && pendingWarmRequest) {
-			// A native assistant start confirms the SDK has installed the new real request in its
-			// warmer. A failed/aborted preparation cannot displace the prior request in this guard.
+		if (message.role === "assistant" && message.stopReason !== "error" && message.stopReason !== "aborted" && pendingWarmRequest) {
+			// Pi also emits an assistant start for synthetic failures before provider dispatch.
+			// Keep guarding both possible requests until a non-failure start confirms replacement.
 			confirmedWarmRequest = pendingWarmRequest;
 			pendingWarmRequest = undefined;
 		}

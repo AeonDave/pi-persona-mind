@@ -43,6 +43,19 @@ test("session recall uses canonical lexical/path ranking and preserves native re
 	assert.deepEqual(f.notes.recall(f.ctx, { query: "", max: 8 }).hits.map((note) => note.id), [newer.entry.id, older.entry.id]);
 });
 
+test("branch order and source search agree between session recall and the prompt even if the clock goes back", (t) => {
+	t.mock.timers.enable({ apis: ["Date"], now: 5_000 });
+	const f = fixture();
+	const first = f.notes.remember(f.ctx, { kind: "note", text: "Prior decision.", source: "release-journal" });
+	t.mock.timers.setTime(1_000);
+	const next = f.notes.remember(f.ctx, { kind: "note", text: "Revised decision." });
+	assert.ok(first.ok && next.ok);
+	for (const [query, expected] of [["decision", next.entry.id], ["journal", first.entry.id]] as const) {
+		assert.equal(f.notes.recall(f.ctx, { query, max: 1 }).hits[0]?.id, expected);
+		assert.equal(f.notes.injection(f.ctx, { query }).match(/session:[a-f0-9-]+/)?.[0], expected);
+	}
+});
+
 test("a session objective retains its local lifetime and kind", () => {
 	const f = fixture();
 	const saved = f.notes.remember(f.ctx, { kind: "objective", text: "For this branch, verify the host contract." });

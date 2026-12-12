@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync, utimesSync, writeFileSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -18,7 +18,7 @@ import { MindService } from "../src/core/service.ts";
 import { HandoffStore } from "../src/core/handoff-store.ts";
 import { SESSION_NOTE_ENTRY_TYPE } from "../src/core/session-memory.ts";
 
-type WakeStateForTest = Awaited<ReturnType<MindService["backlogList"]>>;
+type WakeStateForTest = Awaited<ReturnType<MindService["pendingWakeItems"]>>;
 
 test("handoff ownership survives ordinary appends but is revoked by branch navigation", async () => {
 	const cwd = join(dir, "handoff-owner", "project");
@@ -206,25 +206,14 @@ after(async () => {
 	await rm(dir, { recursive: true, force: true });
 });
 
-test("the Pi host floor comparison requires Pi 1.9.1 or later", () => {
+test("the Pi host floor comparison requires Pi 1.10.0 or later", () => {
 	assert.equal(isSupportedPiVersion("0.99.9"), false);
-	assert.equal(isSupportedPiVersion("1.4.9"), false);
-	assert.equal(isSupportedPiVersion("1.5.1"), false);
-	assert.equal(isSupportedPiVersion("1.5.2"), false);
-	assert.equal(isSupportedPiVersion("1.5.3-alpha.1"), false);
-	assert.equal(isSupportedPiVersion("1.6.0-rc.1"), false);
-	assert.equal(isSupportedPiVersion("1.6.0"), false);
-	assert.equal(isSupportedPiVersion("1.6.1"), false);
-	assert.equal(isSupportedPiVersion("1.7.0"), false);
-	assert.equal(isSupportedPiVersion("1.7.99"), false);
-	assert.equal(isSupportedPiVersion("1.8.0"), false);
-	assert.equal(isSupportedPiVersion("1.8.99"), false);
-	assert.equal(isSupportedPiVersion("1.9.0-rc.1"), false);
-	assert.equal(isSupportedPiVersion("1.9.0"), false);
-	assert.equal(isSupportedPiVersion("1.9.1-alpha.1"), false);
-	assert.equal(isSupportedPiVersion("1.9.1"), true);
-	assert.equal(isSupportedPiVersion("1.9.1+host.1"), true);
-	assert.equal(isSupportedPiVersion("1.9.2-alpha.1"), true);
+	assert.equal(isSupportedPiVersion("1.9.1"), false);
+	assert.equal(isSupportedPiVersion("1.9.99"), false);
+	assert.equal(isSupportedPiVersion("1.10.0-rc.1"), false);
+	assert.equal(isSupportedPiVersion("1.10.0"), true);
+	assert.equal(isSupportedPiVersion("1.10.0+host.1"), true);
+	assert.equal(isSupportedPiVersion("1.10.1-alpha.1"), true);
 	assert.equal(isSupportedPiVersion("2.0.0"), true);
 	assert.equal(isSupportedPiVersion("unknown"), false);
 	assert.equal(isSupportedPiVersion("01.0.0"), false);
@@ -241,6 +230,9 @@ test("session memory tools follow activation, shutdown, native branch, and new-s
 	assert.ok(memory);
 	const saved = await memory.execute("save", { action: "remember", term: "session", kind: "note", text: "current branch checkpoint" }, undefined, undefined, ctx);
 	assert.equal(saved.details.ok, true);
+	assert.equal(saved.details.storage, "memory");
+	assert.match(String(saved.details.summary), /in-memory session note/i);
+	assert.match(saved.content[0]!.text, /lost on restart/i);
 	assert.match(String(saved.details.id), /^session:/);
 	await m.beforeStart("continue", ctx);
 	assert.match(await m.reference(ctx) ?? "", /current branch checkpoint/);
@@ -684,6 +676,7 @@ test("a refused ambiguous forget hands the model an id it can actually delete wi
 		"utf8",
 	);
 	createExtension(m.pi, { agentDir });
+	await m.handlers.get("session_start")?.({}, ctx);
 
 	const refused = await m.tools.get("memory")?.execute("f", { action: "forget", id: legacy }, undefined, undefined, ctx);
 	assert.equal(refused?.details.ok, false);
@@ -715,6 +708,7 @@ test("promote says so when the lineage handle it carried over retired nothing", 
 	await writeFile(ltmPath, envelope([{ ...commaTagged, id: legacy }, { ...splitTagged, id: legacy }]), "utf8");
 	await writeFile(stmPath, envelope([graduating]), "utf8");
 	createExtension(m.pi, { agentDir });
+	await m.handlers.get("session_start")?.({}, ctx);
 
 	const promoted = await m.tools.get("memory")?.execute("p", { action: "promote", id: graduating.id, scope: "persona" }, undefined, undefined, ctx);
 	assert.equal(promoted?.details.ok, true, "the graduation itself succeeds");
@@ -1442,9 +1436,11 @@ test("a backlog item due while offline is delivered on session_start", async () 
 	const agentDir = join(dir, "wakes", "agent");
 	createExtension(m.pi, { agentDir });
 	const ctx = ctxFor(join(dir, "wakes", "proj"));
+	await m.handlers.get("session_start")?.({}, ctx);
 	const backlog = m.tools.get("backlog");
 	assert.ok(backlog);
 	await backlog.execute("t1", { action: "add", text: "re-check the share", dueInSeconds: 0.01 }, undefined, undefined, ctx);
+	await m.handlers.get("session_shutdown")?.({}, ctx);
 	await new Promise((resolve) => setTimeout(resolve, 40));
 	const start = m.handlers.get("session_start");
 	assert.ok(start);
@@ -1462,27 +1458,104 @@ test("a backlog item due while offline is delivered on session_start", async () 
 	assert.equal(wakeTexts(m).length, 0, "acknowledged due items do not re-nag on the next session_start");
 });
 
-test("missed wake delivery is compact and capped even when many large items are due", async () => {
+test("expired alarms receive one notice and bounded transcript pages before sweeping every deadline", async (t) => {
 	const m = mockPi();
 	const agentDir = join(dir, "wake-budget", "agent");
 	const cwd = join(dir, "wake-budget", "project");
-	const entries = Array.from({ length: 25 }, (_, index) => {
-		const entry = makeBacklog({ text: `due-${index} ${"x".repeat(8_000)}` }, Date.now() - 60_000);
-		entry.dueAtEpochMs = Date.now() - 1_000;
-		return entry;
+	const ctx = ctxFor(cwd);
+	const entries = Array.from({ length: 45 }, (_, index) => {
+		const item = makeBacklog({ text: `due-${index} ${"x".repeat(8_000)}`, dueInSeconds: 59, ttlHours: 0.001 }, Date.now() - 60_000);
+		return { ...item, id: item.id.padEnd(128, "x") };
 	});
 	const path = join(agentDir, "persona-mind", "backlog", `${projectSlug(cwd)}.json`);
 	await mkdir(dirname(path), { recursive: true });
 	await writeFile(path, JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), sequence: 1, entries }), "utf8");
-	createExtension(m.pi, { agentDir });
-	await m.handlers.get("session_start")?.({}, ctxFor(cwd));
+	createExtension(m.pi, { agentDir, migrationAwaitMs: 5_000 });
+	t.after(async () => { await m.handlers.get("session_shutdown")?.({}, ctx); });
+	await m.handlers.get("session_start")?.({}, ctx);
+	const pages = wakeTexts(m);
+	assert.equal(ctx.notifications.filter((text) => /came due while you were away|Backlog reminders/.test(text)).length, 1);
+	assert.equal(pages.length, 3);
+	assert.match(pages[0]!, /\+25 more/i);
+	assert.deepEqual(pages.map((page) => page.match(/^• /gm)?.length), [20, 20, 5]);
+	assert.ok(pages.every((page) => page.length < 6_000 && !page.includes("backlog list")));
+	const displayed = Array.from(pages.join("\n").matchAll(/\(id ([^)]+)\)/g), (match) => match[1]);
+	assert.deepEqual(displayed.sort(), entries.map((entry) => entry.id).sort());
+	assert.deepEqual(JSON.parse(await readFile(path, "utf8")).entries, []);
+	await m.handlers.get("session_shutdown")?.({}, ctx);
+	await m.handlers.get("session_start")?.({}, ctx);
+	assert.deepEqual(wakeTexts(m), pages, "none of the acknowledged alarms replays");
+	assert.equal(m.messages.length, 0, "the paged reminder is still display-only");
+});
 
-	const reminder = wakeTexts(m).find((message) => /came due while you were away/.test(message)) ?? "";
-	assert.ok(reminder.length > 0, "one reminder is delivered");
-	assert.ok(reminder.length < 6_000, `wake reminder was ${reminder.length} characters`);
-	assert.match(reminder, /\+5 more/i);
-	assert.equal(m.messages.length, 0, "the capped reminder is still display-only");
-	m.handlers.get("session_shutdown")?.({}, ctxFor(cwd));
+test("a refused transcript page leaves only its unseen deadlines pending for the next session", async (t) => {
+	const m = mockPi();
+	const agentDir = join(dir, "wake-append-failure", "agent");
+	const cwd = join(dir, "wake-append-failure", "project");
+	const ctx = ctxFor(cwd);
+	const path = mindPaths(agentDir, "_default", projectSlug(cwd)).backlog;
+	const entries = Array.from({ length: 21 }, (_, index) =>
+		makeBacklog({ text: `reminder number ${index}`, dueInSeconds: 1 }, Date.now() - 2_000));
+	await mkdir(dirname(path), { recursive: true });
+	await writeFile(path, JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), sequence: 1, entries }));
+	const host = m.pi as { appendEntry(type: string, data: WakeEntry["data"]): void };
+	const append = host.appendEntry;
+	let pages = 0;
+	host.appendEntry = (type, data) => {
+		if (type === "pi-persona-mind-wake" && ++pages === 2) throw new Error("host rejected the page");
+		append(type, data);
+	};
+	createExtension(m.pi, { agentDir, migrationAwaitMs: 5_000 });
+	t.after(async () => { await m.handlers.get("session_shutdown")?.({}, ctx); });
+	await m.handlers.get("session_start")?.({}, ctx);
+	const stored = JSON.parse(await readFile(path, "utf8")) as { entries: WakeStateForTest };
+	const pending = stored.entries.filter((item) => item.dueAtEpochMs !== undefined);
+	assert.equal(pending.length, 1);
+	assert.equal(wakeTexts(m).length, 1);
+	assert.ok(!wakeTexts(m)[0]!.includes(pending[0]!.id));
+	assert.ok(ctx.notifications.some((text) => /could not display/.test(text)));
+	await m.handlers.get("session_shutdown")?.({}, ctx);
+	await m.handlers.get("session_start")?.({}, ctx);
+	assert.equal(wakeTexts(m).length, 2);
+	assert.ok(wakeTexts(m)[1]!.includes(pending[0]!.id));
+	assert.equal(wakeTexts(m)[1]!.match(/^• /gm)?.length, 1);
+	assert.equal(m.messages.length, 0);
+});
+
+test("a backlog re-arm after an alias changes releases the old wake lease and delivers the new project's missed alarm", async (t) => {
+	const root = join(dir, "wake-alias-change");
+	const agentDir = join(root, "agent");
+	const cwd = join(root, "alias");
+	const first = join(root, "one");
+	const second = join(root, "two");
+	const type = process.platform === "win32" ? "junction" : "dir";
+	const ctx = ctxFor(cwd);
+	const m = mockPi();
+	for (const repo of [first, second]) await mkdir(join(repo, ".git"), { recursive: true });
+	await symlink(first, cwd, type);
+	const firstPath = mindPaths(agentDir, "_default", projectSlug(first)).backlog;
+	const secondPath = mindPaths(agentDir, "_default", projectSlug(second)).backlog;
+	await mkdir(dirname(firstPath), { recursive: true });
+	const alarm = makeBacklog({ text: "same alarm in both projects", dueInSeconds: 1 }, Date.now() - 5_000);
+	const snapshot = JSON.stringify({ version: 1, updatedAt: alarm.createdAt, sequence: 1, entries: [alarm] });
+	for (const path of [firstPath, secondPath]) await writeFile(path, snapshot);
+	createExtension(m.pi, { agentDir, migrationAwaitMs: 5_000 });
+	t.after(async () => { await m.handlers.get("session_shutdown")?.({}, ctx); });
+	await m.handlers.get("session_start")?.({}, ctx);
+	assert.equal(wakeTexts(m).length, 1);
+	assert.ok(existsSync(`${firstPath}.wakeowner`));
+	await unlink(cwd);
+	await symlink(second, cwd, type);
+	const input = { action: "add", text: "unrelated maintenance in new checkout" };
+	const added = await m.tools.get("backlog")!.execute("add", input, undefined, undefined, ctx);
+	assert.equal(added.details.ok, true);
+	await m.handlers.get("tool_result")?.({ toolName: "backlog", input, ...added }, ctx);
+	assert.equal(existsSync(`${firstPath}.wakeowner`), false);
+	assert.ok(existsSync(`${secondPath}.wakeowner`));
+	assert.equal(wakeTexts(m).length, 2, "an identical deadline in the other project belongs to that project");
+	await m.handlers.get("tool_result")?.({ toolName: "backlog", input, ...added }, ctx);
+	assert.equal(wakeTexts(m).length, 2);
+	assert.equal(m.messages.length, 0);
 });
 
 test("only the elected owner session delivers a missed wake (no double-fire)", async () => {
@@ -1491,7 +1564,9 @@ test("only the elected owner session delivers a missed wake (no double-fire)", a
 	const a = mockPi();
 	createExtension(a.pi, { agentDir });
 	const ctxA = ctxFor(cwd);
+	await a.handlers.get("session_start")?.({}, ctxA);
 	await a.tools.get("backlog")?.execute("t1", { action: "add", text: "shared lead", dueInSeconds: 0.01 }, undefined, undefined, ctxA);
+	await a.handlers.get("session_shutdown")?.({}, ctxA);
 	await new Promise((resolve) => setTimeout(resolve, 40));
 	const b = mockPi();
 	createExtension(b.pi, { agentDir });
@@ -1543,6 +1618,26 @@ test("shutdown during an async wake-state read cannot create a ghost wake", asyn
 	await startup;
 	assert.equal(m.messages.length, 0, "shutdown invalidates the in-flight read before it can send or schedule");
 	assert.equal(m.entries.length, 0, "shutdown also withholds the display-only wake card");
+});
+
+test("a project switch during a wake read releases the lease without displaying the previous project's reminder", async () => {
+	const m = mockPi();
+	const agentDir = join(dir, "wake-project-change", "agent");
+	const cwd = join(dir, "wake-project-change", "first");
+	const ctx = ctxFor(cwd);
+	const wakeOwner = join(agentDir, "persona-mind", "backlog", `${projectSlug(cwd)}.json.wakeowner`);
+	const due = makeBacklog({ text: "private project reminder", dueInSeconds: 1 }, Date.now() - 2_000);
+	await mkdir(dirname(wakeOwner), { recursive: true });
+	createExtension(m.pi, { agentDir, wakeStateReader: async () => {
+		Object.assign(ctx, { cwd: join(dir, "wake-project-change", "second") });
+		return [due];
+	} });
+	try {
+		await m.handlers.get("session_start")?.({}, ctx);
+		assert.notEqual(ctx.cwd, cwd, "the older project was read before the switch");
+		assert.ok(!wakeTexts(m).some((message) => message.includes(due.text)));
+		assert.equal(existsSync(wakeOwner), false);
+	} finally { await m.handlers.get("session_shutdown")?.({}, ctx); }
 });
 
 test("a failed wake-state read releases the wake owner for a later session", async () => {
@@ -2006,13 +2101,14 @@ test("an armed wake is canceled when its item is dropped before the deadline", a
 	const agentDir = join(dir, "stalefire", "agent");
 	createExtension(m.pi, { agentDir });
 	const ctx = ctxFor(join(dir, "stalefire", "proj"));
+	await m.handlers.get("session_start")?.({}, ctx);
 	const backlog = m.tools.get("backlog");
 	assert.ok(backlog);
 	try {
 		const add = await backlog.execute("t1", { action: "add", text: "ping CI", dueInSeconds: 10 }, undefined, undefined, ctx);
 		const id = add.details.id;
 		assert.equal(typeof id, "string", "the add returned an id");
-		await m.handlers.get("session_start")?.({}, ctx); // arms the timer while the mocked clock is before its deadline
+		await m.handlers.get("tool_result")?.({ toolName: "backlog", input: { action: "add" }, details: add.details, content: add.content }, ctx);
 		const dropped = await backlog.execute("t2", { action: "drop", id }, undefined, undefined, ctx);
 		await m.handlers.get("tool_result")?.({
 			toolName: "backlog",
@@ -2070,12 +2166,13 @@ test("a previously armed wake that becomes due during a backlog mutation is deli
 	const agentDir = join(dir, "rearm-due", "agent");
 	const ctx = ctxFor(join(dir, "rearm-due", "proj"));
 	createExtension(m.pi, { agentDir });
+	await m.handlers.get("session_start")?.({}, ctx);
 	const backlog = m.tools.get("backlog");
 	assert.ok(backlog);
 	try {
 		const existing = await backlog.execute("t1", { action: "add", text: "old alarm crossing rearm", dueInSeconds: 10 }, undefined, undefined, ctx);
 		assert.equal(existing.details.ok, true);
-		await m.handlers.get("session_start")?.({}, ctx); // arms the existing future alarm
+		await m.handlers.get("tool_result")?.({ toolName: "backlog", input: { action: "add" }, details: existing.details, content: existing.content }, ctx);
 		const mutation = await backlog.execute("t2", { action: "add", text: "unrelated new item" }, undefined, undefined, ctx);
 		assert.equal(mutation.details.ok, true);
 		t.mock.timers.setTime(epoch + 10_001);
@@ -2255,7 +2352,7 @@ test("a migration re-arm does not repeat a wake while its acknowledgement is in 
 	}
 });
 
-test("a future wake fires once at its deadline and later maintenance does not repeat it", async (t) => {
+test("a future wake fires once across branch navigation, maintenance and restart", async (t) => {
 	const epoch = 1_800_000_000_000;
 	t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: epoch });
 	const m = mockPi();
@@ -2265,7 +2362,7 @@ test("a future wake fires once at its deadline and later maintenance does not re
 	const backlog = m.tools.get("backlog");
 	assert.ok(backlog);
 	const originalAcknowledgeDue = MindService.prototype.acknowledgeDue;
-	let acknowledged = false;
+	let acknowledged: number | undefined;
 	try {
 		await m.handlers.get("session_start")?.({}, ctx);
 		const added = await backlog.execute("t1", { action: "add", text: "future wake exactly once", dueInSeconds: 10 }, undefined, undefined, ctx);
@@ -2283,13 +2380,15 @@ test("a future wake fires once at its deadline and later maintenance does not re
 
 		MindService.prototype.acknowledgeDue = async function (this: MindService, shown: Parameters<MindService["acknowledgeDue"]>[0]) {
 			const cleared = await originalAcknowledgeDue.call(this, shown);
-			if (shown.some((item) => item.id === id)) acknowledged = true;
+			if (shown.some((item) => item.id === id)) acknowledged = cleared;
 			return cleared;
 		};
 		t.mock.timers.tick(9_999);
 		assert.equal(matchingWakes().length, 0, "the alarm does not fire before its deadline");
+		await m.handlers.get("session_tree")?.({}, ctx);
 		t.mock.timers.tick(1);
-		await waitForCondition("the timer's persisted acknowledgement", () => acknowledged);
+		await waitForCondition("the timer's persisted acknowledgement", () => acknowledged !== undefined);
+		assert.equal(acknowledged, 1, "branch navigation does not revoke a project alarm");
 		assert.equal(matchingWakes().length, 1, "the timer delivers exactly one collapsed reminder");
 		assert.equal(m.messages.length, 0, "the reminder never starts an agent turn");
 
@@ -2302,6 +2401,9 @@ test("a future wake fires once at its deadline and later maintenance does not re
 			content: maintenance.content,
 		}, ctx);
 		assert.equal(matchingWakes().length, 1, "a later re-arm does not repeat an acknowledged wake");
+		await m.handlers.get("session_shutdown")?.({}, ctx);
+		await m.handlers.get("session_start")?.({}, ctx);
+		assert.equal(matchingWakes().length, 1, "the persisted acknowledgement survives restart");
 	} finally {
 		MindService.prototype.acknowledgeDue = originalAcknowledgeDue;
 		m.handlers.get("session_shutdown")?.({}, ctx);
@@ -2313,6 +2415,7 @@ test("the backlog tool queues and lists an item through the Pi surface", async (
 	const m = mockPi();
 	createExtension(m.pi, { agentDir: join(dir, "bl", "agent") });
 	const ctx = ctxFor(join(dir, "bl", "proj"));
+	await m.handlers.get("session_start")?.({}, ctx);
 	const backlog = m.tools.get("backlog");
 	assert.ok(backlog);
 	const add = await backlog.execute("t1", { action: "add", text: "revisit the SMB share" }, undefined, undefined, ctx);
@@ -2426,6 +2529,7 @@ test("backlog list collapses the human card the same way", async () => {
 	const m = mockPi();
 	createExtension(m.pi, { agentDir: join(dir, "bl-card", "agent") });
 	const ctx = ctxFor(join(dir, "bl-card", "proj"));
+	await m.handlers.get("session_start")?.({}, ctx);
 	const backlog = m.tools.get("backlog");
 	assert.ok(backlog?.renderResult);
 	for (let i = 0; i < 6; i++) {

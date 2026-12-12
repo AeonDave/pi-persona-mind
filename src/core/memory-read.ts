@@ -1,9 +1,10 @@
 /** Explicit full-fact retrieval, separate from clipped, budgeted discovery and injection. */
-import { isExpired, isMemoryId, isSafeMemoryContent, memoryContentKey, memoryIdMatches, type MemoryEntry } from "./memory.ts";
+import { DURABLE_SCOPES, isExpired, isMemoryId, isSafeMemoryContent, memoryContentKey, memoryIdMatches, type MemoryEntry } from "./memory.ts";
 import type { OptimizeFailure, OptimizeTarget } from "./optimize.ts";
 import type { JsonStore } from "./store.ts";
 
-export type MemoryReadScope = "long" | "short" | "both" | "project" | "persona" | "shared";
+export const MEMORY_READ_SCOPES = ["long", "short", "both", ...DURABLE_SCOPES] as const;
+export type MemoryReadScope = (typeof MEMORY_READ_SCOPES)[number];
 export type MemoryReadResult = { ok: true; entries: { entry: MemoryEntry; target: OptimizeTarget }[]; total: number; withheld: number } | OptimizeFailure;
 
 export function memoryTargets(scope: MemoryReadScope): OptimizeTarget[] {

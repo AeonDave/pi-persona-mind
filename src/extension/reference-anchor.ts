@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { BeforeAgentStartEvent, ContextWithSystemEvent } from "@earendil-works/pi-coding-agent";
 
 type Message = ContextWithSystemEvent["messages"][number];
@@ -5,44 +6,42 @@ type Message = ContextWithSystemEvent["messages"][number];
 /** Pi emits the starting trigger before queued nextTurn messages. Its context hook receives clones. */
 export class ReferenceAnchor {
 	private readonly role: "user" | "custom";
-	private readonly customType: string | undefined;
+	private readonly custom: Extract<Message, { role: "custom" }> | undefined;
 	private timestamp: number | undefined;
 	private occurrences = 0;
-	private index = -1;
 	private compacted = false;
 
 	constructor(trigger: BeforeAgentStartEvent) {
 		this.role = trigger.messageType;
-		this.customType = trigger.messageType === "custom" ? trigger.message.customType : undefined;
+		this.custom = trigger.messageType === "custom" ? trigger.message : undefined;
 	}
 
 	observe(message: Message): void {
-		if (this.compacted || message.role !== this.role || (message.role === "custom" && message.customType !== this.customType)) return;
-		if (message.role === "user") {
-			this.timestamp ??= message.timestamp;
-			if (message.timestamp !== this.timestamp) return;
-		}
-		this.occurrences++;
+		if (this.compacted || message.role !== this.role) return;
+		if (message.role === "user") this.timestamp ??= message.timestamp;
+		if (this.matches(message)) this.occurrences++;
 	}
 
 	afterCompaction(): void { this.compacted = true; }
 
 	position(messages: readonly Message[]): number {
 		if (this.compacted) return messages.findIndex((message) => message.role === "compactionSummary");
-		// Pi stamps custom messages again when persisting them. Their run-local ordinal and
-		// custom type survive projection; user messages also retain the original timestamp.
-		const matches = (message: Message | undefined) => message?.role === this.role
-			&& (message.role === "custom" ? message.customType === this.customType : message.timestamp === this.timestamp);
-		if (matches(messages[this.index])) return this.index;
 		// Count collisions from this run (including identical queued customs) from the tail. An
-		// identical prior submission, even in the same millisecond, cannot select older history.
+		// identical prior submission cannot select older history. Recompute the position because
+		// earlier context handlers may remove messages and shift a different match into the old slot.
 		let remaining = this.occurrences;
 		for (let i = messages.length - 1; remaining > 0 && i >= 0; i--) {
-			if (matches(messages[i]) && --remaining === 0) {
-				this.index = i;
-				return i;
-			}
+			if (this.matches(messages[i]) && --remaining === 0) return i;
 		}
 		return -1;
+	}
+
+	private matches(message: Message | undefined): boolean {
+		if (message?.role !== this.role) return false;
+		if (message.role === "user") return message.timestamp === this.timestamp;
+		// Pi stamps custom messages again when persisting. Match type and content so filtering a
+		// different annotation of the same type does not change the trigger's occurrence count.
+		return this.custom !== undefined && message.customType === this.custom.customType
+			&& isDeepStrictEqual(message.content, this.custom.content);
 	}
 }

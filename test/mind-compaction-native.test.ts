@@ -333,3 +333,48 @@ test("identical custom triggers and queued annotations keep their order, and bra
     assert.doesNotMatch(JSON.stringify(onBranch), /pearl sentinel/);
   } finally { await h?.dispose(); await rm(root, { recursive: true, force: true }); }
 });
+
+test("removing history and a queued annotation during a tool loop preserves the custom trigger anchor", async () => {
+  const root = await mkdtemp(join(tmpdir(), "mind-filtered-anchor-"));
+  const requests: Message[][] = [];
+  const fixture: ExtensionFactory = (pi) => {
+    pi.on("context", ({ messages }) => {
+      const completed = messages.filter((message) => message.role === "toolResult").length;
+      if (completed === 0) return;
+      return { messages: messages.filter((message) => message.role !== "custom"
+        || (message.content !== "Old history" && (completed === 1 || message.content !== "Queued annotation"))) };
+    });
+    pi.registerTool({
+      name: "inspect_fixture", label: "Inspect fixture", description: "Inspect the fixture.", parameters: Type.Object({}),
+      execute: async () => ({ content: [{ type: "text", text: "Checked." }], details: {} }),
+    });
+  };
+  let h: Awaited<ReturnType<typeof runtimeHarness>> | undefined;
+  try {
+    h = await runtimeHarness(root, createExtension, [fixture]);
+    await h.bind();
+    const mind = new MindService(resolveScope(h.agentDir, h.cwd, { persona: null }));
+    assert.ok((await mind.remember({ term: "long", scope: "persona", kind: "note", text: "Moving-anchor-sentinel" })).ok);
+    h.session.setActiveToolsByName(["inspect_fixture", "memory"]);
+    await h.session.sendCustomMessage({ customType: "fixture-trigger", content: "Older notification", display: false });
+    await h.session.sendCustomMessage({ customType: "fixture-trigger", content: "Old history", display: false });
+    await h.session.sendCustomMessage({ customType: "fixture-trigger", content: "Queued annotation", display: false }, { deliverAs: "nextTurn" });
+    h.faux.setResponses([
+      (ctx) => { requests.push(structuredClone(ctx.messages)); return fauxAssistantMessage(fauxToolCall("inspect_fixture", {}), { stopReason: "toolUse" }); },
+      (ctx) => { requests.push(structuredClone(ctx.messages)); return fauxAssistantMessage(fauxToolCall("inspect_fixture", {}), { stopReason: "toolUse" }); },
+      (ctx) => { requests.push(structuredClone(ctx.messages)); return fauxAssistantMessage("Done."); },
+    ]);
+    await h.session.sendCustomMessage({ customType: "fixture-trigger", content: "Inspect the fixture", display: false }, { triggerTurn: true });
+    assert.equal(requests.length, 3);
+    assert.match(JSON.stringify(requests[0]), /Old history/);
+    assert.doesNotMatch(JSON.stringify(requests[1]), /Old history/);
+    assert.match(JSON.stringify(requests[1]), /Queued annotation/);
+    assert.doesNotMatch(JSON.stringify(requests[2]), /Queued annotation/);
+    for (const request of requests) {
+      const index = request.findIndex(isReference);
+      assert.equal(request.filter(isReference).length, 1);
+      assert.match(JSON.stringify(request[index]), /Moving-anchor-sentinel/);
+      assert.match(JSON.stringify(request[index + 1]), /Inspect the fixture/);
+    }
+  } finally { await h?.dispose(); await rm(root, { recursive: true, force: true }); }
+});

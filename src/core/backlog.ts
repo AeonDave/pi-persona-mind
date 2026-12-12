@@ -8,7 +8,7 @@
  * who created it, used only for the view filter.
  */
 
-import { contentId } from "./ids.ts";
+import { contentId, normalizeTags } from "./ids.ts";
 
 export const BACKLOG_STATES = ["open", "taken", "done", "dropped"] as const;
 /** Same default life as short-term memory — working intent goes stale just as working notes do. */
@@ -64,14 +64,10 @@ function iso(now: number): string {
 	return new Date(now).toISOString();
 }
 
-function normTags(tags: readonly string[]): string[] {
-	return [...new Set(tags.map((t) => t.trim().toLowerCase()).filter(Boolean))].sort();
-}
-
 /** Build a fresh open backlog entry. */
 export function makeBacklog(input: BacklogInput, now: number): BacklogEntry {
 	const text = input.text.trim();
-	const tags = normTags(input.tags ?? []);
+	const tags = normalizeTags(input.tags ?? []);
 	const entry: BacklogEntry = {
 		id: contentId("backlog", text, tags),
 		text,
@@ -100,9 +96,18 @@ export function isExpired(entry: BacklogEntry, now: number): boolean {
 	return Number.isFinite(expiryMs) && now >= expiryMs;
 }
 
-/** Drop expired backlog items (any state) so stale leads do not linger on disk. */
+/** Keep expired items out of every active view, including those awaiting a final reminder. */
 export function pruneExpired(entries: readonly BacklogEntry[], now: number): BacklogEntry[] {
 	return entries.filter((e) => !isExpired(e, now));
+}
+
+export function hasPendingWake(entry: BacklogEntry): entry is BacklogEntry & { dueAtEpochMs: number } {
+	return entry.dueAtEpochMs !== undefined && (entry.state === "open" || entry.state === "taken");
+}
+
+/** Another session may own delivery. Only an explicit renewal can replace its expired alarm. */
+export function retainedBacklog(entries: readonly BacklogEntry[], now: number, renewedId?: string): BacklogEntry[] {
+	return entries.filter((e) => !isExpired(e, now) || (e.id !== renewedId && hasPendingWake(e)));
 }
 
 export interface TransitionResult {

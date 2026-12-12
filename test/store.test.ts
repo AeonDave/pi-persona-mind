@@ -55,6 +55,32 @@ test("atomicWriteFile writes bytes that read back, and replaces atomically", asy
 	assert.ok(leftovers, "sanity");
 });
 
+test("strict CAS rejects malformed UTF-8 bytes that decode to the inspected replacement character", async () => {
+	const path = join(dir, "utf8-cas.json");
+	const store = itemStore(path);
+	await store.update(() => [{ id: "valid-�", n: 1 }]);
+	const snapshot = await store.inspectStrict();
+	const original = readFileSync(path);
+	const offset = original.indexOf(Buffer.from("�"));
+	assert.ok(offset >= 0);
+	const corrupt = Buffer.concat([original.subarray(0, offset), Buffer.from([0xff]), original.subarray(offset + 3)]);
+	await writeFile(path, corrupt);
+	await assert.rejects(() => store.compareAndUpdate(snapshot.fingerprint, () => []), /utf-8|changed/i);
+	assert.deepEqual(readFileSync(path), corrupt);
+	assert.equal(existsSync(`${path}.bak`), false);
+});
+
+test("ordinary updates refuse an exhausted store sequence before replacing live bytes", async () => {
+	const path = join(dir, "sequence-exhausted.json");
+	const store = itemStore(path);
+	const envelope = await store.update(() => [{ id: "original", n: 1 }]);
+	const original = JSON.stringify({ ...envelope, sequence: Number.MAX_SAFE_INTEGER });
+	await writeFile(path, original);
+	await assert.rejects(() => store.update(() => [{ id: "new", n: 2 }]), /sequence exhausted/);
+	assert.equal(readFileSync(path, "utf8"), original);
+	assert.equal(existsSync(`${path}.bak`), false);
+});
+
 test("atomicWriteFile retries a Windows sharing violation until a reader releases the live file", { skip: process.platform !== "win32" }, async () => {
 	const p = join(dir, "reader-held.json");
 	await atomicWriteFile(p, "old");

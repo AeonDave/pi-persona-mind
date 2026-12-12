@@ -5,7 +5,8 @@ import {
 	validateMemory, type MemoryEntry, type MemoryKind,
 } from "./memory.ts";
 
-export type OptimizeTarget = "project" | "project-long" | "persona" | "shared";
+export const OPTIMIZE_TARGETS = ["project", "project-long", "persona", "shared"] as const;
+export type OptimizeTarget = (typeof OPTIMIZE_TARGETS)[number];
 export interface OptimizeOperation { sourceIds: string[]; kind: MemoryKind; text: string; tags?: string[]; source?: string }
 export interface OptimizeFailure { ok: false; reason: string }
 export interface OptimizeCandidate { leftId: string; rightId: string; similarity: number; exact: boolean }
@@ -31,7 +32,7 @@ export const MAX_OPTIMIZE_PLANS = 4;
 export const OPTIMIZE_PLAN_TTL_MS = 10 * 60_000;
 
 export function isOptimizeTarget(value: unknown): value is OptimizeTarget {
-	return value === "project" || value === "project-long" || value === "persona" || value === "shared";
+	return OPTIMIZE_TARGETS.some((target) => target === value);
 }
 
 function terms(text: string): Set<string> {

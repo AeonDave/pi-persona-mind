@@ -73,6 +73,8 @@ export interface LegacyMigrationOptions {
 
 /** Options for the bounded migration of aliases created by the v0.5.2 scope rules. */
 export interface ScopeAliasMigrationOptions {
+	/** The accepted destination before waiting for a possible background root import. */
+	expectedProjectSlug?: string;
 	/** Override the old root; defaults to `<agentDir>/pi-persona-mind`. */
 	legacyRoot?: string;
 	/** Override the current root; defaults to `<agentDir>/persona-mind`. */
@@ -602,6 +604,10 @@ export async function migrateCurrentScopeAliases(
 	const platform = options.personaPlatform ?? options.project?.platform;
 	const persona = rawPersona === null ? DEFAULT_PERSONA : sanitizePersona(rawPersona, platform);
 	const project = projectSlug(projectRoot, options.project);
+	if (options.expectedProjectSlug !== undefined && project !== options.expectedProjectSlug) {
+		warning(report, "scope alias: project path changed while waiting for import. Sources kept for a later reload.");
+		return report;
+	}
 	const oldPersona = oldPersonaSegment(rawPersona ?? DEFAULT_PERSONA, platform);
 	const oldProject = oldProjectSlug(projectRoot, options.project?.platform);
 	const maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;

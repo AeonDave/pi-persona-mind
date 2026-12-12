@@ -70,6 +70,82 @@ test("unscoped long-term remember is refused before any persistent store write",
 	}
 });
 
+test("a plain short-term save that expires before acquiring its lock leaves working memory untouched", async () => {
+	const scope = scopeFor("remember-queued-expired", "elite");
+	let now = H;
+	const mind = new MindService(scope, { now: () => now });
+	const pending = mind.remember({ term: "short", kind: "note", text: "Brief working observation", ttlHours: 1 });
+	now += H;
+	const result = await pending;
+	assert.ok(!result.ok);
+	assert.match(result.reason, /expired/i);
+	assert.equal(existsSync(scope.paths.stm), false);
+});
+
+test("durable saves refuse an explicit lifetime before writing", async () => {
+	const scope = scopeFor("long-with-ttl", "elite");
+	// @ts-expect-error JavaScript callers can bypass the lifetime contract.
+	const result = await new MindService(scope).remember({ term: "long", scope: "project", kind: "note",
+		text: "Temporary migration exception", ttlHours: 24 });
+	assert.ok(!result.ok);
+	assert.match(result.reason, /ttlHours.*short/i);
+	assert.equal(existsSync(scope.paths.projectLtm), false);
+});
+
+test("save refuses a tag whose normalized form exceeds the persisted limit", async () => {
+	const scope = scopeFor("oversize-normalized-tag", "elite");
+	const result = await new MindService(scope).remember({ term: "long", scope: "project", kind: "note",
+		text: "Tagged repository observation", tags: ["İ".repeat(256)] });
+	assert.ok(!result.ok);
+	assert.match(result.reason, /tag/i);
+	assert.equal(existsSync(scope.paths.projectLtm), false);
+});
+
+test("revoked promotion after the durable write keeps the working copy and reports possible persistence", async (t) => {
+	const scope = scopeFor("promote-revoked-after-durable-write", "elite");
+	let current = true;
+	const mind = new MindService(scope, { isCurrent: () => current });
+	const saved = await mind.remember({ term: "short", kind: "note", text: "Working observation" });
+	assert.ok(saved.ok);
+	const before = await readFile(scope.paths.stm);
+	const update = JsonStore.prototype.update;
+	t.mock.method(JsonStore.prototype, "update", async function (this: JsonStore<unknown>, mutate: (rows: unknown[]) => unknown[]) {
+		const result = await update.call(this, mutate);
+		if (this.filePath === scope.paths.shared) current = false;
+		return result;
+	});
+	const result = await mind.promote(saved.entry.id, "shared");
+	assert.ok(!result.ok);
+	assert.match(result.reason ?? "", /owner.*(written|committed)/i);
+	assert.ok(existsSync(scope.paths.shared));
+	assert.deepEqual(await readFile(scope.paths.stm), before);
+});
+
+for (const interruption of ["expiry", "owner change"] as const) {
+	test(`promotion rechecks ${interruption} before writing the durable store`, async (t) => {
+		const scope = scopeFor(`promote-queued-${interruption}`, "elite");
+		let now = H;
+		let current = true;
+		const mind = new MindService(scope, { now: () => now, isCurrent: () => current });
+		const saved = await mind.remember({ term: "short", kind: "note", text: "Working observation", ttlHours: 1 });
+		assert.ok(saved.ok);
+		const before = await readFile(scope.paths.stm);
+		const update = JsonStore.prototype.update;
+		t.mock.method(JsonStore.prototype, "update", function (this: JsonStore<unknown>, mutate: (rows: unknown[]) => unknown[]) {
+			if (this.filePath === scope.paths.shared) {
+				if (interruption === "expiry") now += H;
+				else current = false;
+			}
+			return update.call(this, mutate);
+		});
+		const result = await mind.promote(saved.entry.id, "shared");
+		assert.ok(!result.ok);
+		assert.match(result.reason ?? "", interruption === "expiry" ? /expired/i : /owner/i);
+		assert.equal(existsSync(scope.paths.shared), false);
+		assert.deepEqual(await readFile(scope.paths.stm), before);
+	});
+}
+
 test("missing runtime term is refused before any persistent store write", async () => {
 	const scope = scopeFor("missing-term", "elite");
 	const result = await new MindService(scope).remember({ kind: "note", text: "must not be assigned a default lifetime" } as never);
@@ -232,11 +308,28 @@ test("expired backlog items are removed from injection and from the store", asyn
 	assert.equal(persisted.entries.length, 0, "expired backlog auto-removes instead of lingering as a due wake");
 });
 
+test("cleanup and unrelated writes in another session cannot consume an unseen alarm", async () => {
+	const now = 12 * H;
+	const writer = svc("unseen-deadline", "dev", now);
+	const saved = await writer.backlogAdd({ text: "Check staging", dueInSeconds: 30, ttlHours: 1 });
+	assert.ok(saved.ok);
+	const other = svc("unseen-deadline", "audit", now + H);
+	await other.backlogAdd({ text: "Review change" });
+	await other.sweepExpired();
+	const owner = svc("unseen-deadline", "dev", now + H);
+	assert.deepEqual(await owner.backlogList(), []);
+	assert.doesNotMatch(await owner.buildInjection(), /Check staging/);
+	assert.deepEqual((await owner.pendingWakeItems()).map((entry) => entry.id), [saved.entry.id]);
+});
+
 test("an expired-due lead is still wakeable once, then sweepExpired deletes it from disk", async () => {
 	const t0 = 2_600_000;
 	await svc("last-wake", "elite", t0).backlogAdd({ text: "stale HTB lead", dueInSeconds: 60, ttlHours: 1 });
 	const due = await svc("last-wake", "elite", t0 + 2 * H).dueBacklog();
 	assert.equal(due.length, 1, "the last wake can still fire before deletion");
+	const owner = svc("last-wake", "elite", t0 + 2 * H);
+	assert.equal((await owner.sweepExpired()).backlogRemoved, 0, "a read is not a delivery");
+	assert.equal(await owner.acknowledgeDue([{ id: due[0]!.id, dueAtEpochMs: due[0]!.dueAtEpochMs! }]), 1);
 	const swept = await svc("last-wake", "elite", t0 + 2 * H).sweepExpired();
 	assert.equal(swept.backlogRemoved, 1);
 	assert.equal((await svc("last-wake", "elite", t0 + 2 * H).dueBacklog()).length, 0);
@@ -575,6 +668,41 @@ test("promote tells the caller when the supersedes it carried over retired nothi
 	assert.equal((await mind.recall("release checklist", "long", 10)).total, 2, "and indeed nothing was retired");
 });
 
+test("promotion cannot retire a lineage id when another tier hides a colliding row", async () => {
+	const scope = scopeFor("promote-unread-lineage", "elite");
+	const mind = new MindService(scope, { now: () => H });
+	const text = "Build flag policy";
+	const alias = legacyContentId("note", text, ["a,b"]);
+	const source = await mind.remember({ term: "short", kind: "note", text: "Updated build flag policy", supersedes: alias });
+	const old = await mind.remember({ term: "long", scope: "persona", kind: "note", text, tags: ["a,b"] });
+	assert.ok(source.ok && old.ok);
+	const collision = makeMemory({ term: "long", kind: "note", text, tags: ["a", "b"] }, H);
+	await writeFile(scope.paths.shared, storeEnvelope([{ ...collision, id: alias, source: 42 }]));
+	const original = await readFile(scope.paths.ltm);
+	const working = await readFile(scope.paths.stm);
+	const result = await mind.promote(source.entry.id, "persona");
+	assert.ok(!result.ok);
+	assert.match(result.reason ?? "", /not read completely/);
+	assert.deepEqual(await readFile(scope.paths.ltm), original);
+	assert.deepEqual(await readFile(scope.paths.stm), working);
+});
+
+test("promotion refuses a source handle with a hidden conflicting working row", async () => {
+	const scope = scopeFor("promote-unread-source", "elite");
+	const mind = new MindService(scope, { now: () => H });
+	const source = await mind.remember({ term: "short", kind: "note", text: "Build policy", tags: ["a,b"] });
+	assert.ok(source.ok);
+	const alias = legacyContentId("note", "Build policy", ["a,b"]);
+	const collision = makeMemory({ term: "short", kind: "note", text: "Build policy", tags: ["a", "b"], persona: "elite" }, H);
+	const original = storeEnvelope([source.entry, { ...collision, id: alias, source: 42 }]);
+	await writeFile(scope.paths.stm, original);
+	const result = await mind.promote(alias);
+	assert.ok(!result.ok);
+	assert.match(result.reason ?? "", /not read completely/);
+	assert.equal(existsSync(scope.paths.projectLtm), false);
+	assert.equal(await readFile(scope.paths.stm, "utf8"), original);
+});
+
 test("shared long-term memory is visible to every persona; private memory is not", async () => {
 	const now = 1_000_000;
 	await svc("shared", "elite", now).remember({ term: "long", kind: "convention", text: "user is on Windows", scope: "shared" });
@@ -875,6 +1003,76 @@ test("acknowledgeDue clears the wake without closing the lead", async () => {
 	assert.equal((await svc("ack-due", "elite", t0 + 120_000).backlogList())[0]?.state, "open");
 });
 
+test("expired backlog rows disappear from discovery and transitions before sweeping", async () => {
+	const scope = scopeFor("backlog-expired-discovery", "dev");
+	let now = H;
+	const mind = new MindService(scope, { now: () => now });
+	const open = await mind.backlogAdd({ text: "Old open lead", ttlHours: 1 });
+	const taken = await mind.backlogAdd({ text: "Old taken lead", ttlHours: 1 });
+	assert.ok(open.ok && taken.ok);
+	assert.ok((await mind.backlogSet(taken.entry.id, "taken")).ok);
+	now += H;
+	assert.deepEqual(await mind.backlogListPage({ all: true }), { items: [], total: 0, withheld: 0 });
+	assert.doesNotMatch(await mind.buildInjection({ cleanup: false }), /Old (?:open|taken) lead/);
+	assert.equal((await mind.summary()).backlogOpen, 0);
+	assert.equal((await mind.backlogSet(open.entry.id, "done")).ok, false);
+	assert.equal((await mind.backlogSet(taken.entry.id, "taken")).ok, false);
+});
+
+test("re-adding expired taken work starts a fresh intent without its stale reminder", async () => {
+	let now = H;
+	const mind = new MindService(scopeFor("fresh-backlog-after-expiry", "dev"), { now: () => now });
+	const old = await mind.backlogAdd({ text: "Review staging", ttlHours: 1, dueInSeconds: 30 });
+	assert.ok(old.ok && (await mind.backlogSet(old.entry.id, "taken")).ok);
+	now += H;
+	const fresh = await mind.backlogAdd({ text: "Review staging" });
+	assert.ok(fresh.ok);
+	assert.equal(fresh.entry.createdAt, new Date(now).toISOString());
+	assert.equal(fresh.entry.state, "open");
+	assert.equal(fresh.entry.dueAtEpochMs, undefined);
+});
+
+test("renewing an open lead without replacing its pending reminder keeps it alive through that reminder", async () => {
+	let now = H;
+	const mind = new MindService(scopeFor("backlog-renew-expiry", "dev"), { now: () => now });
+	const saved = await mind.backlogAdd({ text: "Review release", dueInSeconds: 7200 });
+	assert.ok(saved.ok);
+	const renewed = await mind.backlogAdd({ text: "Review release", ttlHours: 1 });
+	assert.ok(renewed.ok);
+	now += H;
+	assert.equal((await mind.sweepExpired()).backlogRemoved, 0);
+	assert.equal(renewed.entry.expiresAt, new Date(saved.entry.dueAtEpochMs!).toISOString());
+	now += H;
+	assert.equal((await mind.dueBacklog()).length, 1);
+});
+
+test("a backlog add that expires while awaiting the store lock never creates the file", async () => {
+	let now = H;
+	const scope = scopeFor("backlog-queued-expiry", "dev");
+	const mind = new MindService(scope, { now: () => now });
+	const pending = mind.backlogAdd({ text: "Short lead", ttlHours: 1 });
+	now += H;
+	assert.equal((await pending).ok, false);
+	assert.equal(existsSync(scope.paths.backlog), false);
+});
+
+for (const action of ["add", "set", "acknowledge"] as const) {
+	test(`revocation while backlog ${action} waits for the store lock leaves persisted bytes intact`, async () => {
+		const scope = scopeFor(`backlog-revoked-${action}`, "dev");
+		let current = true;
+		const mind = new MindService(scope, { now: () => H, isCurrent: () => current });
+		const item = await mind.backlogAdd({ text: "Inspect release notes", dueInSeconds: 2 });
+		assert.ok(item.ok);
+		const original = await readFile(scope.paths.backlog);
+		const pending = action === "add" ? mind.backlogAdd({ text: "Different lead" }) : action === "set" ? mind.backlogSet(item.entry.id, "taken") :
+			mind.acknowledgeDue([{ id: item.entry.id, dueAtEpochMs: item.entry.dueAtEpochMs! }]);
+		current = false;
+		const result = await pending;
+		assert.equal(typeof result === "number" ? result : result.ok, action === "acknowledge" ? 0 : false);
+		assert.deepEqual(await readFile(scope.paths.backlog), original);
+	});
+}
+
 test("a delayed wake acknowledgement preserves a deadline renewed by another session", async () => {
 	const t0 = 9_100_000;
 	const first = svc("ack-renewed", "elite", t0);
@@ -933,6 +1131,20 @@ test("buildInjection lean mode = north-star + identity only (a delegated worker 
 	assert.match(lean, /verbose recon/, "lean keeps durable identity");
 	assert.doesNotMatch(lean, /prod db is read-only/, "lean drops the supervisor's working context");
 	assert.doesNotMatch(lean, /revisit the SMB share/, "lean drops the supervisor's backlog");
+});
+
+test("a queued workspace reset cannot wipe another active owner's context", async () => {
+	const scope = scopeFor("reset-revoked", "dev");
+	let current = true;
+	const mind = new MindService(scope, { isCurrent: () => current });
+	assert.ok((await mind.remember({ term: "short", kind: "note", text: "Working note." })).ok);
+	assert.ok((await mind.backlogAdd({ text: "Pending change." })).ok);
+	const pending = mind.resetWorkspace();
+	current = false;
+	assert.equal((await pending).ok, false);
+	const snapshot = await new MindService(scope).summary();
+	assert.equal(snapshot.stm, 1);
+	assert.equal(snapshot.backlogOpen, 1);
 });
 
 test("resetWorkspace clears this project's STM and backlog and leaves long-term identity alone", async () => {

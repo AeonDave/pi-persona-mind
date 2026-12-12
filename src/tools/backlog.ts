@@ -9,21 +9,21 @@
 
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { Value } from "typebox/value";
 import type { MindToolRegistrar } from "../extension/persona-dependency.ts";
 
 import { renderExpandableResult, toolResultText } from "../ui/presentation.ts";
 
 import type { BacklogAddInput, BacklogListOptions, MindService } from "../core/service.ts";
-import { clampBacklogMax, MAX_BACKLOG_ID_CHARS, MAX_BACKLOG_NOTE_CHARS, MAX_BACKLOG_TAGS, MAX_BACKLOG_TAG_CHARS, MAX_BACKLOG_TEXT_CHARS } from "../core/backlog.ts";
+import { BACKLOG_STATES, clampBacklogMax, MAX_BACKLOG_ID_CHARS, MAX_BACKLOG_NOTE_CHARS, MAX_BACKLOG_TAGS, MAX_BACKLOG_TAG_CHARS, MAX_BACKLOG_TEXT_CHARS } from "../core/backlog.ts";
 import { compactMemoryText } from "../core/memory.ts";
 
 export type GetMind = (ctx: ExtensionContext) => MindService;
 
 const BacklogParams = Type.Object({
-	action: Type.Union(
-		[Type.Literal("add"), Type.Literal("list"), Type.Literal("take"), Type.Literal("done"), Type.Literal("drop")],
-		{ description: "add = queue a lead · list = show items · take = claim (in progress) · done / drop = close" },
-	),
+	action: Type.Enum(["add", "list", "take", "done", "drop"], { type: "string",
+		description: "add = queue a lead · list = show items · take = claim (in progress) · done / drop = close",
+	}),
 	text: Type.Optional(Type.String({ maxLength: MAX_BACKLOG_TEXT_CHARS, description: "add: the lead/task to defer. Required for add." })),
 	tags: Type.Optional(Type.Array(Type.String({ maxLength: MAX_BACKLOG_TAG_CHARS }), { maxItems: MAX_BACKLOG_TAGS, description: "add: optional tags" })),
 	dueInSeconds: Type.Optional(Type.Number({ exclusiveMinimum: 0, description: "add: wake me about this item after N seconds (a durable alarm re-armed across restarts). Extends the 48h auto-delete so the wake can still fire." })),
@@ -31,13 +31,13 @@ const BacklogParams = Type.Object({
 	id: Type.Optional(Type.String({ maxLength: MAX_BACKLOG_ID_CHARS, description: "take/done/drop: the item id (see list)" })),
 	note: Type.Optional(Type.String({ maxLength: MAX_BACKLOG_NOTE_CHARS, description: "done/drop: why (optional)" })),
 	state: Type.Optional(
-		Type.Union([Type.Literal("open"), Type.Literal("taken"), Type.Literal("done"), Type.Literal("dropped")], {
+		Type.Enum(BACKLOG_STATES, { type: "string",
 			description: "list: filter to this state; omitted means unfinished open/taken work",
 		}),
 	),
 	all: Type.Optional(Type.Boolean({ description: "list: include every persona's items (default: only this persona's)" })),
 	max: Type.Optional(Type.Number({ description: "list: maximum results, clamped to 1..50 (default 20)" })),
-});
+}, { additionalProperties: false });
 
 interface ToolResult {
 	content: { type: "text"; text: string }[];
@@ -83,6 +83,10 @@ export function registerBacklogTool(pi: MindToolRegistrar, getMind: GetMind): vo
 		].join(" "),
 		parameters: BacklogParams,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			// Direct SDK callers can bypass Pi's argument validation.
+			if (!Value.Check(BacklogParams, params)) {
+				return say("Invalid backlog parameters. Check the action and field types against the tool schema.", { ok: false, reason: "invalid_parameters" });
+			}
 			const mind = getMind(ctx);
 
 			if (params.action === "add") {
@@ -97,7 +101,7 @@ export function registerBacklogTool(pi: MindToolRegistrar, getMind: GetMind): vo
 
 			if (params.action === "list") {
 				const opts: BacklogListOptions = {};
-				if (params.all) opts.all = true;
+				if (params.all === true) opts.all = true;
 				if (params.state) opts.state = params.state;
 				const max = clampBacklogMax(params.max);
 				const page = await mind.backlogListPage({ ...opts, max });
@@ -114,7 +118,7 @@ export function registerBacklogTool(pi: MindToolRegistrar, getMind: GetMind): vo
 
 			// take / done / drop
 			if (!params.id) return say(`backlog ${params.action} needs { id } (see list).`, { ok: false, reason: "missing id" });
-			const state = params.action === "take" ? "taken" : params.action === "done" ? "done" : "dropped";
+			const state = ({ take: "taken", done: "done", drop: "dropped" } as const)[params.action];
 			const r = await mind.backlogSet(params.id, state, params.note);
 			return r.ok
 				? say(`${params.id} → ${state}.`, { id: params.id, state, ok: true })

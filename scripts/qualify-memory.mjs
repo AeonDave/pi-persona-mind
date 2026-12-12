@@ -30,6 +30,11 @@ export async function qualifyMemory(session) {
 	assert.match(JSON.stringify(staged.content), /Nothing has been applied/);
 	const before = await call({ action: "read", scope: "short", id: source.details.id });
 	assert.equal(before.details.entries[0].entry.text, sourceText);
+	const discovery = await call({ action: "recall", scope: "project", query: "amber" });
+	assert.deepEqual(discovery.details.ids, [source.details.id]);
+	assert.deepEqual(discovery.details.targets, [["project"]]);
+	assert.match(discovery.content[0].text, /project\/short/);
+	assert.ok(discovery.content[0].text.includes(before.details.entries[0].entry.expiresAt));
 	const applied = await call({ action: "optimize", mode: "apply", planId: staged.details.planId });
 	assert.equal(typeof applied.details.receiptId, "string");
 	const afterId = staged.details.changes[0].after.id;

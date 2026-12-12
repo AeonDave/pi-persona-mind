@@ -9,13 +9,29 @@
  * and ranks entries; rendering lives in inject.ts, persistence in store.ts.
  */
 
-import { compatibleContentIds, contentId } from "./ids.ts";
+import { compatibleContentIds, contentId, normalizeTags, normalizeText } from "./ids.ts";
 import { rankMemoryEntries } from "./retrieval.ts";
 import { scanContent } from "./scanner.ts";
 
 export const MEMORY_KINDS = ["objective", "invariant", "preference", "convention", "gotcha", "rationale", "note"] as const;
 export type MemoryKind = (typeof MEMORY_KINDS)[number];
 export type MemoryTerm = "long" | "short";
+
+export const DURABLE_SCOPES = ["project", "persona", "shared"] as const;
+export type DurableScope = (typeof DURABLE_SCOPES)[number];
+export function isDurableScope(value: unknown): value is DurableScope {
+	return DURABLE_SCOPES.some((scope) => scope === value);
+}
+
+/** The working project store and the durable project store have different physical targets. */
+export type MemoryDestination =
+	| { term: "long"; scope: DurableScope; ttlHours?: never }
+	| { term: "short"; scope?: "project"; ttlHours?: number };
+
+export function memoryWriteTarget(destination: MemoryDestination): DurableScope | "project-long" {
+	if (destination.term === "short") return "project";
+	return destination.scope === "project" ? "project-long" : destination.scope;
+}
 
 /** Default life of a short-term memory before it is deleted from the store. */
 export const DEFAULT_TTL_HOURS = 48;
@@ -44,6 +60,11 @@ export function clampRecallMax(max: number | undefined): number {
 	return Math.max(1, Math.min(MAX_RECALL_MAX, Math.floor(max)));
 }
 
+/** Keep the ellipsis inside the UTF-16 budget without cutting a code point in two. */
+export function memoryExcerpt(text: string, max: number): string {
+	return text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1)).replace(/[\uD800-\uDBFF]$/, "")}…`;
+}
+
 /** Flatten and fence text before putting a persisted entry in a tool result. */
 export function compactMemoryText(text: string, cap = 240): string {
 	const safeCap = Number.isFinite(cap) && cap >= 2 ? Math.floor(cap) : 240;
@@ -51,7 +72,7 @@ export function compactMemoryText(text: string, cap = 240): string {
 		.replace(/<\/?persona-mind\b[^>]*>/gi, "[persona-mind]")
 		.replace(/\s+/g, " ")
 		.trim();
-	return flat.length > safeCap ? `${flat.slice(0, safeCap - 1)}…` : flat;
+	return memoryExcerpt(flat, safeCap);
 }
 
 export interface MemoryEntry {
@@ -93,14 +114,6 @@ export interface MemoryInput {
 	derivedFrom?: string[];
 }
 
-function normalizeText(text: string): string {
-	return text.trim().replace(/\s+/g, " ").toLowerCase();
-}
-
-function normalizeTags(tags: readonly string[]): string[] {
-	return [...new Set(tags.map((t) => t.trim().toLowerCase()).filter(Boolean))].sort();
-}
-
 /** Semantic equality deliberately ignores historical ID encoding and presentation noise. */
 export function memoryContentKey(entry: Pick<MemoryEntry, "kind" | "text" | "tags">): string {
 	return JSON.stringify([entry.kind, normalizeText(entry.text), normalizeTags(entry.tags)]);
@@ -119,14 +132,10 @@ function iso(now: number): string {
 	return new Date(now).toISOString();
 }
 
-function normTags(tags: readonly string[]): string[] {
-	return [...new Set(tags.map((t) => t.trim().toLowerCase()).filter(Boolean))].sort();
-}
-
 /** Build a memory entry. Long term ⇒ durable; short term ⇒ carries an expiry. */
 export function makeMemory(input: MemoryInput, now: number): MemoryEntry {
 	const text = input.text.trim();
-	const tags = normTags(input.tags ?? []);
+	const tags = normalizeTags(input.tags ?? []);
 	const entry: MemoryEntry = {
 		id: contentId(input.kind, text, tags),
 		kind: input.kind,
@@ -208,7 +217,7 @@ export function upsertMemory(entries: readonly MemoryEntry[], entry: MemoryEntry
 	const key = memoryContentKey(entry);
 	const existing = entries.find((e) => memoryContentKey(e) === key);
 	const merged: MemoryEntry = existing
-		? { ...entry, id: existing.id, recordedAt: existing.recordedAt, lastSeenAt: entry.recordedAt }
+		? { ...entry, id: existing.id, recordedAt: existing.recordedAt }
 		: entry;
 	// A repeated observation renews the fact, not its origin. Keep omitted provenance without
 	// inheriting lifetime/owner fields, and do not replay its historical supersedes retirement.
@@ -243,12 +252,8 @@ export function recall(entries: readonly MemoryEntry[], query: string, _now: num
 /**
  * A COARSE, prompt-cache-stable age label: "today", "2d", "3w", "5mo", "1y".
  *
- * The injected `<persona-mind>` block is folded into the system prompt every turn. A minute/hour
- * granular age ("29m" → "30m" a minute later) would mutate that block every minute and bust provider
- * prompt-caching of the whole system prefix — for zero real signal, since a durable memory is not a
- * log line and never needed sub-day precision. So the entire sub-day range collapses to ONE stable
- * bucket ("today") and the rest steps at day granularity or coarser: the label now flips at most
- * once per day, keeping the block byte-identical across a working session's turns.
+ * The supervisor gets a request-local reference and workers get a lean system section.
+ * Coarse labels avoid unnecessary changes to both. Working memory shows an absolute deadline.
  */
 export function ageLabel(recordedAt: string, now: number): string {
 	const days = Math.floor(Math.max(0, now - Date.parse(recordedAt)) / 86_400_000);

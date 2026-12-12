@@ -2,7 +2,7 @@
 
 import type { BacklogEntry } from "./backlog.ts";
 import { DEFAULT_MEMORY_CONTEXT_TOKENS, estimateTokens, fitContextItems, type ContextBudgetCandidate } from "./context-budget.ts";
-import { ageLabel, compactMemoryText, type MemoryEntry, MAX_MEMORY_TEXT_CHARS, nearExpiry } from "./memory.ts";
+import { ageLabel, compactMemoryText, type MemoryEntry, MAX_MEMORY_TEXT_CHARS, memoryContentKey, memoryExcerpt, nearExpiry } from "./memory.ts";
 import { rankMemoryEntries, rankRetrievalEntries } from "./retrieval.ts";
 import { scanContent } from "./scanner.ts";
 
@@ -42,6 +42,8 @@ export interface RenderMindInput {
 	persona: string;
 	/** Persona/shared long-term facts already merged by the caller. */
 	ltm: readonly MemoryEntry[];
+	/** Subset of the merged identity entries also present in the profile-wide shared store. */
+	shared?: ReadonlySet<MemoryEntry>;
 	/** Short-term entries already pruned of expired rows. */
 	stm: readonly MemoryEntry[];
 	/** Open backlog items. */
@@ -72,9 +74,10 @@ interface InjectionItem {
 function safeText(text: string): string {
 	const scan = scanContent(text);
 	if (!scan.ok) return `[withheld — flagged: ${scan.reason ?? "unsafe content"}]`;
-	const excerpt = compactMemoryText(text, MAX_ENTRY_EXCERPT_CHARS);
-	const complete = compactMemoryText(text, MAX_MEMORY_TEXT_CHARS + 1);
-	return excerpt.length < complete.length ? `${excerpt}… [excerpt; use memory recall/read]` : excerpt;
+	const flat = compactMemoryText(text, MAX_MEMORY_TEXT_CHARS + 1);
+	return flat.length > MAX_ENTRY_EXCERPT_CHARS
+		? `${memoryExcerpt(flat, MAX_ENTRY_EXCERPT_CHARS)} [excerpt; use memory recall/read]`
+		: flat;
 }
 
 function attr(value: string): string {
@@ -84,6 +87,19 @@ function attr(value: string): string {
 function timestamp(value: string): number {
 	const parsed = Date.parse(value);
 	return Number.isFinite(parsed) ? parsed : Number.NEGATIVE_INFINITY;
+}
+
+function memoryLine(entry: MemoryEntry, section: Section, shared: boolean, now: number): string {
+	const text = safeText(entry.text);
+	const prefix = shared ? "- [shared] " : "- ";
+	if (section === "objective") return prefix + text;
+	if (section === "stm") {
+		const expiry = timestamp(entry.expiresAt ?? "");
+		const when = Number.isFinite(expiry) ? `expires ${new Date(expiry).toISOString()}` : ageLabel(entry.recordedAt, now);
+		const warning = nearExpiry(entry, now, NEAR_EXPIRY_MS) ? "⚠️ verify — " : "";
+		return `- ${warning}${text} (${when})`;
+	}
+	return `${prefix}[${entry.kind}] ${text} (${ageLabel(entry.recordedAt, now)})`;
 }
 
 function cleanLimit(value: number | undefined, fallback: number): number {
@@ -97,11 +113,24 @@ function backlogUrgency(entry: BacklogEntry, now: number): number {
 	return state * 3 + due;
 }
 
-function chooseTier<T>(ordered: readonly T[], limit: number, pinned: ReadonlySet<T>): T[] {
-	const priority = ordered.filter((entry) => pinned.has(entry)).slice(0, limit);
-	const optional = ordered.filter((entry) => !pinned.has(entry)).slice(0, Math.max(0, limit - priority.length));
-	const included = new Set([...priority, ...optional]);
-	return ordered.filter((entry) => included.has(entry));
+/** Only selected facts occupy a slot. A higher tier with zero capacity cannot hide a local copy. */
+function chooseTier(ordered: readonly MemoryEntry[], limit: number, seen: Set<string>, pinned?: ReadonlySet<MemoryEntry>): MemoryEntry[] {
+	const selected = new Set<MemoryEntry>();
+	const admit = (entry: MemoryEntry): void => {
+		const key = memoryContentKey(entry);
+		if (seen.has(key)) return;
+		seen.add(key);
+		selected.add(entry);
+	};
+	if (pinned?.size) for (const entry of ordered) {
+		if (selected.size >= limit) break;
+		if (pinned.has(entry)) admit(entry);
+	}
+	for (const entry of ordered) {
+		if (selected.size >= limit) break;
+		if (!pinned?.has(entry)) admit(entry);
+	}
+	return ordered.filter((entry) => selected.has(entry));
 }
 
 function selectedItems(items: readonly InjectionItem[], section: Section): InjectionItem[] {
@@ -133,30 +162,33 @@ export function renderMind(input: RenderMindInput): string {
 	const backlog = input.lean ? [] : [...input.backlog];
 
 	const objective = ltm.filter((entry) => entry.kind === "objective").sort((a, b) => timestamp(b.lastSeenAt) - timestamp(a.lastSeenAt) || (a.id < b.id ? -1 : 1))[0];
-	const allDurable = [...ltm, ...projectLtm];
-	const invariants = rankMemoryEntries(allDurable.filter((entry) => entry.kind === "invariant"), query)
-		.slice(0, MAX_PINNED_INVARIANTS).map((ranked) => ranked.entry);
-	const pinnedLtm = new Set<MemoryEntry>([...(objective ? [objective] : []), ...invariants.filter((entry) => ltm.includes(entry))]);
-	const pinnedProject = new Set<MemoryEntry>(invariants.filter((entry) => projectLtm.includes(entry)));
-
-	const rankedLtm = rankMemoryEntries(ltm, query).map((ranked) => ranked.entry);
-	const rankedProject = rankMemoryEntries(projectLtm, query).map((ranked) => ranked.entry);
-	const rankedStm = rankMemoryEntries(stm, query).map((ranked) => ranked.entry);
+	// Reuse each score for selection within its tier and for the shared token budget.
+	const durable = rankMemoryEntries([...ltm, ...projectLtm], query);
+	const identity = new Set(ltm);
+	const invariants = durable.filter(({ entry }) => entry.kind === "invariant")
+		.slice(0, MAX_PINNED_INVARIANTS).map(({ entry }) => entry);
+	const pinnedLtm = new Set<MemoryEntry>([...(objective ? [objective] : []), ...invariants.filter((entry) => identity.has(entry))]);
+	const pinnedProject = new Set(invariants.filter((entry) => !identity.has(entry)));
+	const rankedLtm = durable.filter(({ entry }) => identity.has(entry)).map(({ entry }) => entry);
+	const rankedProject = durable.filter(({ entry }) => !identity.has(entry)).map(({ entry }) => entry);
+	const working = rankMemoryEntries(stm, query);
+	const rankedStm = working.map(({ entry }) => entry);
 	const backlogOrder = new Map(backlog.map((entry, index) => [entry, index]));
+	const backlogRanks = query.trim() ? rankRetrievalEntries(backlog, query) : [];
 	const rankedBacklog = query.trim()
-		? rankRetrievalEntries(backlog, query).slice().sort((a, b) => {
+		? backlogRanks.sort((a, b) => {
 			const urgency = backlogUrgency(a.entry, input.now) - backlogUrgency(b.entry, input.now);
 			return urgency || b.score - a.score || (backlogOrder.get(a.entry) ?? 0) - (backlogOrder.get(b.entry) ?? 0);
 		}).map((ranked) => ranked.entry)
 		: backlog;
-	const selectedLtm = chooseTier(rankedLtm, cleanLimit(budget.ltm, DEFAULT_BUDGET.ltm), pinnedLtm);
-	const selectedProject = chooseTier(rankedProject, cleanLimit(budget.projectLtm, DEFAULT_PROJECT_BUDGET), pinnedProject);
-	const selectedStm = chooseTier(rankedStm, cleanLimit(budget.stm, DEFAULT_BUDGET.stm), new Set());
+	const seen = new Set<string>();
+	const selectedLtm = chooseTier(rankedLtm, cleanLimit(budget.ltm, DEFAULT_BUDGET.ltm), seen, pinnedLtm);
+	const selectedProject = chooseTier(rankedProject, cleanLimit(budget.projectLtm, DEFAULT_PROJECT_BUDGET), seen, pinnedProject);
+	const selectedStm = chooseTier(rankedStm, cleanLimit(budget.stm, DEFAULT_BUDGET.stm), seen);
 	const selectedBacklog = rankedBacklog.slice(0, cleanLimit(budget.backlog, DEFAULT_BUDGET.backlog));
 
-	const memoryRanks = rankRetrievalEntries([...ltm, ...projectLtm, ...stm], query);
-	const backlogRanks = rankRetrievalEntries(backlog, query);
-	const scoreByEntry = new Map<object, number>([...memoryRanks, ...backlogRanks].map((ranked) => [ranked.entry, ranked.score]));
+	const scoreByEntry = new Map<MemoryEntry | BacklogEntry, number>();
+	for (const { entry, score } of [...durable, ...working, ...backlogRanks]) scoreByEntry.set(entry, score);
 	const pool: InjectionItem[] = [];
 	const hiddenBeforeTokenFit: Record<Section, number> = { objective: 0, ltm: 0, projectLtm: 0, stm: 0, backlog: 0 };
 	let order = 0;
@@ -169,14 +201,11 @@ export function renderMind(input: RenderMindInput): string {
 		} else hiddenBeforeTokenFit[section] = entries.length - selected.length;
 		for (const entry of selected) {
 			const rowSection: Section = section === "ltm" && entry.kind === "objective" ? "objective" : section;
+			const shared = section === "ltm" && input.shared?.has(entry) === true;
 			pool.push({
 				key: `${section}:${order}:${entry.id}`,
 				section: rowSection,
-				line: section === "ltm" && entry.kind === "objective"
-					? `- ${safeText(entry.text)}`
-					: section === "stm"
-						? `- ${nearExpiry(entry, input.now, NEAR_EXPIRY_MS) ? "⚠️ verify — " : ""}${safeText(entry.text)} (${ageLabel(entry.recordedAt, input.now)})`
-						: `- [${entry.kind}] ${safeText(entry.text)} (${ageLabel(entry.recordedAt, input.now)})`,
+				line: memoryLine(entry, rowSection, shared, input.now),
 				order: order++,
 				score: scoreByEntry.get(entry) ?? 0,
 				pinned: pins.has(entry),
@@ -218,7 +247,7 @@ export function renderMind(input: RenderMindInput): string {
 		if (objectiveRows.length) sections.push(`## Objective (${input.persona})\n${objectiveRows.map((row) => row.line).join("\n")}`);
 		if (ltmRows.length) sections.push(`## Long-term (${input.persona})\n${ltmRows.map((row) => row.line).join("\n")}`);
 		if (projectRows.length) sections.push(`## Durable project context\n${projectRows.map((row) => row.line).join("\n")}`);
-		if (stmRows.length) sections.push(`## Working context (project · ~48h)\n${stmRows.map((row) => row.line).join("\n")}`);
+		if (stmRows.length) sections.push(`## Working context (project)\n${stmRows.map((row) => row.line).join("\n")}`);
 		if (backlogRows.length) sections.push(`## Backlog (open)\n${backlogRows.map((row) => row.line).join("\n")}`);
 
 		const hiddenLabels = labelHidden(hidden);

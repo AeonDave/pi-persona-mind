@@ -18,6 +18,7 @@
  * The pattern is adapted from OpenLore's `atomic-store.ts` (clay-good/openlore, MIT).
  */
 
+import { isUtf8 } from "node:buffer";
 import { constants as fsConstants } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import { copyFile, link, lstat, mkdir, open, rename, rmdir, unlink } from "node:fs/promises";
@@ -84,7 +85,7 @@ export interface AtomicWriteOptions {
 	maxBackupBytes?: number;
 }
 
-export type BoundedReadFailureKind = "bytes" | "entries" | "path";
+export type BoundedReadFailureKind = "bytes" | "entries" | "path" | "encoding";
 
 export class BoundedReadFailure extends Error {
 	readonly kind: BoundedReadFailureKind;
@@ -224,7 +225,9 @@ export async function readTextFileBounded(path: string, maxBytes: number): Promi
 		if (current.isSymbolicLink() || !current.isFile() || !sameFile(opened, current) || current.size !== observedSize) {
 			throw new BoundedReadFailure("path", "store path changed while it was being read");
 		}
-		return bytes.subarray(0, offset).toString("utf8");
+		const content = bytes.subarray(0, offset);
+		if (!isUtf8(content)) throw new BoundedReadFailure("encoding", "store contains invalid UTF-8 bytes");
+		return content.toString("utf8");
 	} finally {
 		await fh.close();
 	}
@@ -608,6 +611,7 @@ export async function casUpdate<T extends { sequence: number }>(opts: {
 		try {
 			return await withFileLock(lockPath, async (token) => {
 				const current = await opts.load(token);
+				if (!Number.isSafeInteger(current.sequence + 1)) throw new Error("memory store sequence exhausted");
 				const merged = opts.mutate(current);
 				const next: T = { ...merged, sequence: current.sequence + 1 };
 				// Re-verify ownership before committing: recovery or a post-crash dual-steal could have

@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { isAbsolute, relative } from "node:path";
 import { canonicalProjectIdentity, type Scope } from "./scope.ts";
+import { memoryExcerpt } from "./memory.ts";
 import { BoundedReadFailure, JsonStore, StoreCapacityError, StoreConflictError, StoreVersionError } from "./store.ts";
 import { MAX_HANDOFF_ENTRIES, MAX_HANDOFF_GOAL_PREVIEW_CHARS, MAX_HANDOFF_RECORD_BYTES, MAX_HANDOFF_STORE_BYTES, validContext, validHandoffContent, validateHandoff, validResolution, type HandoffContext, type HandoffEntry, type HandoffInput } from "./handoff.ts";
 
@@ -33,7 +34,7 @@ export class HandoffStore {
 				const owned = snapshot.store.entries.filter((e) => e.persona === context.persona && canonicalProjectIdentity(e.projectRoot) === canonicalProjectIdentity(context.projectRoot));
 				if (input.operation === "list") return { ok: true, operation: "list", total: owned.length, entries: owned.map(({ id, revision, goal, status, createdAt, updatedAt }) => {
 					const goalTruncated = goal.length > MAX_HANDOFF_GOAL_PREVIEW_CHARS;
-					const preview = goalTruncated ? `${goal.slice(0, MAX_HANDOFF_GOAL_PREVIEW_CHARS - 1).replace(/[\uD800-\uDBFF]$/, "")}…` : goal;
+					const preview = memoryExcerpt(goal, MAX_HANDOFF_GOAL_PREVIEW_CHARS);
 					return { id, revision, goal: preview, goalTruncated, status, createdAt, updatedAt };
 				}) };
 				if (input.operation === "read") {
@@ -87,6 +88,7 @@ export class HandoffStore {
 		} catch (error) {
 			const file = `handoff file ${this.store.filePath}`;
 			if (error instanceof BoundedReadFailure) {
+				if (error.kind === "encoding") return { ok: false, reason: `${file} contains invalid UTF-8 bytes; repair the file encoding and retry` };
 				return { ok: false, reason: error.kind === "path"
 					? `${file} has an unsafe or changing path; repair it as a regular file and retry`
 					: `${file} exceeds safe read limits or changed size while being read; repair it within the ${MAX_HANDOFF_STORE_BYTES}-byte limit and retry` };

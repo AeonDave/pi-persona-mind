@@ -2,11 +2,16 @@
 
 import type { MemoryEntry, MemoryKind } from "./memory.ts";
 
-const QUERY_MAX_CHARS = 512;
+// Explicit recall queries already fit in one window. A full turn can put its question after context.
+const QUERY_WINDOW_CHARS = 512;
 const STOP_WORDS = new Set([
 	"a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "how", "in", "into", "is", "it", "of", "on", "or", "the", "this", "to", "use", "what", "when", "where", "which", "with",
 ]);
-const NEGATION_AND_EXCEPTION = new Set(["except", "never", "no", "not", "only", "unless", "without"]);
+const ITALIAN_FUNCTION_WORDS = new Set([
+	"al", "alla", "alle", "allo", "agli", "ai", "che", "con", "da", "dal", "dalla", "dalle", "dei", "del", "della", "delle", "dello", "degli",
+	"di", "e", "è", "gli", "il", "la", "le", "lo", "nel", "nella", "nelle", "nello", "per", "su", "sul", "sulla", "un", "una", "uno",
+]);
+const NEGATION_AND_EXCEPTION = new Set(["except", "never", "no", "not", "only", "unless", "without", "eccetto", "mai", "non", "senza", "solo", "soltanto", "tranne"]);
 const KIND_PRIORITY: Record<MemoryKind, number> = { objective: -1, invariant: 0, preference: 1, convention: 2, rationale: 3, gotcha: 4, note: 5 };
 
 export interface RetrievalSource {
@@ -64,12 +69,27 @@ function components(word: string): string[] {
 
 interface QueryTerm { original: string; components: readonly string[] }
 
+function boundedQuery(query: string): string {
+	if (query.length <= 2 * QUERY_WINDOW_CHARS) return query;
+	// Drop partial tokens at the cuts so part of a version, path or identifier cannot become a hit.
+	const head = query.slice(0, QUERY_WINDOW_CHARS);
+	const tail = query.slice(-QUERY_WINDOW_CHARS);
+	const completeHead = /\s/u.test(query[QUERY_WINDOW_CHARS]!) ? head : head.replace(/\S+$/u, "");
+	const completeTail = /\s/u.test(query[query.length - QUERY_WINDOW_CHARS - 1]!) ? tail : tail.replace(/^\S+/u, "");
+	return `${completeHead} ${completeTail}`;
+}
+
 function queryTerms(query: string): QueryTerm[] {
 	const seen = new Set<string>();
 	const result: QueryTerm[] = [];
-	for (const word of words(query.slice(0, QUERY_MAX_CHARS))) {
+	const tokens = words(query);
+	// Require more than one distinct prose cue: lowercase "ai" or "di" is also a technical keyword.
+	const italianCues = new Set(tokens.filter((word) => word !== word.toUpperCase() && ITALIAN_FUNCTION_WORDS.has(word.toLowerCase())).map((word) => word.toLowerCase()));
+	for (const word of tokens) {
 		const term = word.toLowerCase();
 		if (STOP_WORDS.has(term) && !NEGATION_AND_EXCEPTION.has(term)) continue;
+		// In prose, articles and prepositions swamp technical terms. A lone term or acronym (e.g. DI) remains searchable.
+		if (italianCues.size >= 2 && italianCues.has(term) && word !== word.toUpperCase()) continue;
 		if (seen.has(term)) continue;
 		seen.add(term);
 		result.push({ original: term, components: components(word) });
@@ -77,15 +97,21 @@ function queryTerms(query: string): QueryTerm[] {
 	return result;
 }
 
-function queryPaths(query: string): string[] {
-	const matches = query.slice(0, QUERY_MAX_CHARS).match(/[A-Za-z0-9_.-]+(?:[\\/][A-Za-z0-9_.-]+)+/g) ?? [];
-	return [...new Set(matches.map((path) => path.replace(/\\/g, "/").toLowerCase()))];
+function repositoryPaths(value: string): string[] {
+	const segments = value.normalize("NFC").match(/[\p{L}\p{M}\p{N}+_@./\\-]+/gu) ?? [];
+	const paths: string[] = [];
+	for (const segment of segments) {
+		if (!/[\\/]/.test(segment)) continue;
+		const path = segment.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "").replace(/\.+$/, "");
+		if (path.includes("/")) paths.push(path.replace(/^\.\//, "").toLowerCase());
+	}
+	return paths;
 }
 
 function entryPathMatches(entry: RetrievalSource, paths: readonly string[]): string[] {
 	if (paths.length === 0) return [];
-	const content = `${entry.text} ${(entry.tags ?? []).join(" ")}`.replace(/\\/g, "/").toLowerCase();
-	return paths.filter((path) => content.includes(path));
+	const stored = repositoryPaths(`${entry.text} ${(entry.tags ?? []).join(" ")}`);
+	return paths.filter((path) => stored.some((candidate) => candidate === path || candidate.endsWith(`/${path}`)));
 }
 
 function vocabulary(value: string): { exact: ReadonlySet<string>; normalized: ReadonlySet<string> } {
@@ -137,8 +163,9 @@ export function rankRetrievalEntries<T extends RetrievalSource>(
 	query: string,
 	tieBreak?: (a: T, b: T) => number,
 ): RetrievalRank<T>[] {
-	const terms = queryTerms(query);
-	const paths = queryPaths(query);
+	const bounded = boundedQuery(query);
+	const terms = queryTerms(bounded);
+	const paths = [...new Set(repositoryPaths(bounded))];
 	return entries.map((entry) => rankItem(entry, terms, paths)).sort((a, b) => {
 		if (a.score !== b.score) return b.score - a.score;
 		const tie = tieBreak?.(a.entry, b.entry) ?? 0;
