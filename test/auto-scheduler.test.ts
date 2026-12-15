@@ -49,15 +49,15 @@ function fixture(options: {
 	const entriesByTarget: Record<AutoOptimizeTarget, MemoryEntry[]> = {
 		project: [
 			makeMemory({ term: "short", kind: "convention", text: "Project style uses concise sentences.", tags: ["style"], source: "project session one", persona: "dev" }, now),
-			makeMemory({ term: "short", kind: "convention", text: "Project style uses concise sentences and explicit examples.", tags: ["writing"], source: "project session two", persona: "dev" }, now + 1),
+			makeMemory({ term: "short", kind: "convention", text: "Project style uses concise sentences. Project style uses explicit examples.", tags: ["writing"], source: "project session two", persona: "dev" }, now + 1),
 		],
 		"project-long": [
 			makeMemory({ term: "long", kind: "convention", text: "Project release history stays durable.", tags: ["release"], source: "project repository one", persona: "dev" }, now),
-			makeMemory({ term: "long", kind: "convention", text: "Durable project release notes retain verified context.", tags: ["release"], source: "project repository two", persona: "dev" }, now + 1),
+			makeMemory({ term: "long", kind: "convention", text: "Project release history stays durable. Release notes retain verified context.", tags: ["release"], source: "project repository two", persona: "dev" }, now + 1),
 		],
 		persona: [
 			makeMemory({ term: "long", kind: "convention", text: "Persona prefers concise sentences.", tags: ["style"], source: "persona profile one", persona: "dev" }, now),
-			makeMemory({ term: "long", kind: "convention", text: "Persona prefers concise sentences and explicit examples.", tags: ["writing"], source: "persona profile two", persona: "dev" }, now + 1),
+			makeMemory({ term: "long", kind: "convention", text: "Persona prefers concise sentences. Persona prefers explicit examples.", tags: ["writing"], source: "persona profile two", persona: "dev" }, now + 1),
 		],
 	};
 	for (const target of Object.keys(options.entriesByTarget ?? {}) as AutoOptimizeTarget[]) entriesByTarget[target] = options.entriesByTarget![target]!;
@@ -132,6 +132,14 @@ function fixture(options: {
 		fire: async () => { timers.shift()?.work(); for (let i = 0; i < 12; i++) await Promise.resolve(); },
 		finish: (output: string | MindWorkerResult) => finish?.(typeof output === "string" ? { ok: true, output, status: "done" } : output), pending: () => timers.length,
 	};
+}
+
+/** Rows in a restated chain: an even row states one fact, the odd row after it restates that fact and the next
+ * row's. A merge the host can verify keeps the later record, so an odd row forms one with whichever neighbour
+ * was written before it: every window of three neighbouring rows holds such a pair. */
+function pairedText(index: number, fact: (pair: number) => string): string {
+	const pair = Math.floor(index / 2);
+	return index % 2 ? `${fact(pair)} ${fact(pair + 1)}` : fact(pair);
 }
 
 test("knowledge review reserves single-flight across UI interrupts without consuming an attempt", async () => {
@@ -338,7 +346,7 @@ test("uncertain automatic preview or apply failure cannot restore a token-free r
 	for (const failure of ["previewThrows", "applyThrows"] as const) {
 		const f = fixture({ [failure]: true });
 		f.scheduler.memoryAdded("persona"); f.scheduler.settled(); await f.fire();
-		f.finish(JSON.stringify({ operations: [{ sourceIds: f.entries.map((entry) => entry.id), kind: "convention", text: "A validated replacement proposal." }] }));
+		f.finish(JSON.stringify({ operations: [{ sourceIds: f.entries.map((entry) => entry.id), kind: "convention", text: f.entries[1]!.text }] }));
 		await f.scheduler.join();
 		const terminal = f.reports.at(-1)?.body ?? "";
 		assert.match(terminal, /inspect current memory before retrying/);
@@ -392,7 +400,7 @@ test("an interrupted attempt whose records become ineligible is dropped without 
 	await f.fire(); await f.scheduler.join();
 	assert.equal(f.launches(), 1); assert.deepEqual(f.attempts.map((a) => a.state), ["started"]);
 	f.scheduler.settled(); assert.equal(f.pending(), 0, "a restored retry that cannot verify its window stays owed but never re-pends itself");
-	f.entries.push(makeMemory({ term: "long", kind: "convention", text: "Persona prefers explicit examples in release notes.", persona: "dev" }, 2_000_000));
+	f.entries.push(makeMemory({ term: "long", kind: "convention", text: "Persona prefers concise sentences. Persona prefers explicit examples in release notes.", persona: "dev" }, 2_000_000));
 	f.scheduler.memoryAdded("persona"); f.scheduler.settled();
 	assert.deepEqual(f.delays(), [2_000], "the owed retry admits the next dirty trigger without the token floor");
 	await f.fire(); assert.equal(f.launches(), 2);
@@ -402,10 +410,10 @@ test("an interrupted attempt whose records become ineligible is dropped without 
 });
 
 test("explicit single large record still allows a one-source replacement", async () => {
-	const row = makeMemory({ term: "long", kind: "note", text: "x".repeat(1200) }, 1_000_000);
+	const row = makeMemory({ term: "long", kind: "note", text: "Archive verified receipts. ".repeat(60) }, 1_000_000);
 	const f = fixture({ entriesByTarget: { persona: [row] } });
 	assert.equal(f.scheduler.startExplicit("persona"), true); await until(() => f.launches() === 1, "explicit worker");
-	f.finish(JSON.stringify({ operations: [{ sourceIds: [row.id], kind: "note", text: "explicitly reviewed" }] }));
+	f.finish(JSON.stringify({ operations: [{ sourceIds: [row.id], kind: "note", text: "Archive verified receipts." }] }));
 	await f.scheduler.join(); assert.equal(f.applied(), 1);
 });
 
@@ -560,7 +568,7 @@ test("worker admission refusal, proposal refusal, worker failure, stale apply, a
 	stale.scheduler.startExplicit();
 	await until(() => stale.launches() === 1, "worker before stale apply");
 	const projectRows = stale.entriesByTarget.project;
-	stale.finish(JSON.stringify({ operations: [{ sourceIds: projectRows.map((entry) => entry.id), kind: "convention", text: "Validated project replacement." }] }));
+	stale.finish(JSON.stringify({ operations: [{ sourceIds: projectRows.map((entry) => entry.id), kind: "convention", text: "Project style uses concise sentences. Project style uses explicit examples." }] }));
 	await stale.scheduler.join();
 	assert.deepEqual(stale.inspected, ["project"]);
 	assert.match(stale.reports.at(-1)?.body ?? "", /memory changed since preview/);
@@ -569,7 +577,7 @@ test("worker admission refusal, proposal refusal, worker failure, stale apply, a
 	uncertain.scheduler.startExplicit();
 	await until(() => uncertain.launches() === 1, "worker before uncertain receipt");
 	const uncertainRows = uncertain.entriesByTarget.project;
-	uncertain.finish(JSON.stringify({ operations: [{ sourceIds: uncertainRows.map((entry) => entry.id), kind: "convention", text: "Validated project replacement." }] }));
+	uncertain.finish(JSON.stringify({ operations: [{ sourceIds: uncertainRows.map((entry) => entry.id), kind: "convention", text: "Project style uses concise sentences. Project style uses explicit examples." }] }));
 	await uncertain.scheduler.join();
 	assert.deepEqual(uncertain.inspected, ["project"], "an uncertain receipt stops the rest of the batch");
 });
@@ -583,7 +591,7 @@ test("explicit review bypasses automatic off, token and cooldown gates but requi
 	assert.equal(f.scheduler.startExplicit("project"), false, "the instance never overlaps workers");
 	for (let index = 0; index < 8; index++) await Promise.resolve();
 	assert.equal(f.launches(), 1);
-	f.finish(JSON.stringify({ operations: [{ sourceIds: f.entries.map((entry) => entry.id), kind: "convention", text: "Persona keeps concise explicit memory." }] }));
+	f.finish(JSON.stringify({ operations: [{ sourceIds: f.entries.map((entry) => entry.id), kind: "convention", text: f.entries[1]!.text }] }));
 	await f.scheduler.join();
 	assert.equal(f.applied(), 1, "valid worker output follows the existing preview/apply pipeline even while auto is off");
 	assert.ok(f.attempts.length === 2 && f.attempts.every((attempt) => attempt.explicit === true), "manual work records its baseline without automatic retry receipts");
@@ -619,7 +627,7 @@ test("explicit unexpected preview/apply failures append cautious owner-current t
 		const f = fixture({ [failure]: true });
 		assert.equal(f.scheduler.startExplicit("persona"), true);
 		for (let index = 0; index < 8; index++) await Promise.resolve();
-		f.finish(JSON.stringify({ operations: [{ sourceIds: f.entries.map((entry) => entry.id), kind: "convention", text: "A validated replacement proposal." }] }));
+		f.finish(JSON.stringify({ operations: [{ sourceIds: f.entries.map((entry) => entry.id), kind: "convention", text: f.entries[1]!.text }] }));
 		await f.scheduler.join();
 		const terminal = f.reports.at(-1)?.body ?? "";
 		assert.match(terminal, /failed unexpectedly/);
@@ -662,7 +670,7 @@ test("plan cleanup failure preserves completed batch receipts and releases the s
 	f.owner.optimizer = () => ({ ...optimizer, invalidate: () => { throw new Error("private cleanup details"); } });
 	assert.equal(f.scheduler.startExplicit(), true);
 	await until(() => f.launches() === 1, "first batch worker before apply");
-	f.finish(JSON.stringify({ operations: [{ sourceIds: f.entriesByTarget.project.map((entry) => entry.id), kind: "convention", text: "Validated project replacement." }] }));
+	f.finish(JSON.stringify({ operations: [{ sourceIds: f.entriesByTarget.project.map((entry) => entry.id), kind: "convention", text: "Project style uses concise sentences. Project style uses explicit examples." }] }));
 	await until(() => f.launches() === 2, "second batch worker after apply");
 	f.finish('{"operations":[]}');
 	await f.scheduler.join();
@@ -707,10 +715,46 @@ test("twenty rapid memory writes coalesce into one first review; a settled diges
 	assert.equal(f.launches(), 1); assert.equal(f.applied(), 0);
 });
 
+test("first admission can consolidate an old duplicate beyond the newest page without an extra worker", async () => {
+	const old = ["Retain the glacier release receipts.", "Retain the glacier release receipts. Keep the glacier logs."]
+		.map((text, i) => makeMemory({ term: "long", kind: "convention", text, persona: "dev" }, 1_000 + i));
+	const fresh = Array.from({ length: 135 }, (_, i) =>
+		makeMemory({ term: "long", kind: "note", text: `Winter log entry number ${i}.`, persona: "dev" }, 500_000 + i));
+	const foreign = makeMemory({ term: "long", kind: "note", text: "Foreign log entry.", persona: "other" }, 10);
+	const f = fixture({ entriesByTarget: { persona: [foreign, ...old, ...fresh] } });
+	f.scheduler.memoryAdded("persona");
+	f.scheduler.settled();
+	assert.deepEqual(f.delays(), [2_000]);
+	await f.fire();
+	assert.equal(f.launches(), 1);
+	const { entries } = JSON.parse(f.tasks[0]!.split("\n").at(-1)!) as { entries: MemoryEntry[] };
+	assert.equal(entries[0]?.id, fresh.at(-1)?.id);
+	assert.ok(entries.length <= 12 && JSON.stringify(entries).length <= 24_000);
+	assert.ok(!entries.some(e => e.id === foreign.id));
+	assert.ok(old.every(source => entries.some(e => e.id === source.id)), "the oldest related pair must reach the first worker");
+	f.finish(JSON.stringify({ operations: [{ sourceIds: old.map(entry => entry.id), kind: "convention", text: old[1]!.text }] }));
+	await f.scheduler.join();
+	assert.equal(f.applied(), 1);
+	assert.equal(f.pending(), 0);
+});
+
+test("an explicit review keeps its own window and never receives the sampled older pair", async () => {
+	const old = ["Retain the glacier release receipts.", "Retain the glacier release receipts. Keep the glacier logs."]
+		.map((text, i) => makeMemory({ term: "long", kind: "convention", text, persona: "dev" }, 1_000 + i));
+	const fresh = Array.from({ length: 135 }, (_, i) =>
+		makeMemory({ term: "long", kind: "note", text: `Winter log entry number ${i}.`, persona: "dev" }, 500_000 + i));
+	const f = fixture({ allowedTargets: ["persona"], entriesByTarget: { persona: [...old, ...fresh] } });
+	assert.equal(f.scheduler.startExplicit("persona"), true);
+	await until(() => f.launches() === 1, "explicit worker");
+	const { entries } = JSON.parse(f.tasks[0]!.split("\n").at(-1)!) as { entries: MemoryEntry[] };
+	assert.ok(!entries.some((entry) => old.some((source) => source.id === entry.id)));
+	f.finish('{"operations":[]}'); await f.scheduler.join();
+});
+
 test("automatic review admits an older compatible pair when the newest prevents both from fitting", async () => {
 	const newest = makeMemory({ term: "long", kind: "gotcha", text: "n".repeat(8_000), persona: "dev" }, 1_000_002);
-	const first = makeMemory({ term: "long", kind: "note", text: "a".repeat(8_000), persona: "dev" }, 1_000_001);
-	const second = makeMemory({ term: "long", kind: "note", text: "b".repeat(8_000), persona: "dev" }, 1_000_000);
+	const first = makeMemory({ term: "long", kind: "note", text: `Keep receipts. ${"a".repeat(7_985)}`, persona: "dev" }, 1_000_001);
+	const second = makeMemory({ term: "long", kind: "note", text: "a".repeat(7_985), persona: "dev" }, 1_000_000);
 	const f = fixture({ allowedTargets: ["persona"], entriesByTarget: { persona: [newest, first, second] } });
 	f.scheduler.memoryAdded("persona"); f.scheduler.settled(); await f.fire();
 	assert.equal(f.launches(), 1);
@@ -743,16 +787,25 @@ test("successive explicit no-op reviews rotate windows, while cancellation does 
 
 test("owned records reach the first bounded page despite a newer foreign prefix, and activation resets coverage", async () => {
 	const foreign = Array.from({ length: 100 }, (_, index) => makeMemory({ term: "long", kind: "note", text: `Foreign owner fact ${index}`, persona: "other" }, 2_000_000 - index));
-	const owned = Array.from({ length: 150 }, (_, index) => makeMemory({ term: "long", kind: "note", text: `Current owner fact ${index}`, persona: "dev" }, 1_000_000 - index));
+	const owned = Array.from({ length: 150 }, (_, index) => makeMemory({ term: "long", kind: "note", text: pairedText(index, (pair) => `Current owner fact ${pair}.`), persona: "dev" }, 1_000_000 - index));
 	const entries = [...foreign, ...owned];
 	const f = fixture({ allowedTargets: ["persona"], entriesByTarget: { persona: entries } });
+	let passedOver = 0;
 	for (let pass = 0; pass < 11; pass++) {
+		const launched = f.launches();
 		f.advance(); f.scheduler.tokensUsed(AUTO_INPUT_TOKEN_THRESHOLD); f.scheduler.memoryAdded("persona"); f.scheduler.settled(); await f.fire();
-		const payload = JSON.parse(f.tasks[pass]!.split("\n").at(-1)!) as { entries: MemoryEntry[] };
+		if (f.launches() === launched) {
+			// A page's last window can hold leftover records with no later record restating them: no model call.
+			assert.match(f.scheduler.status(), /no record restates another/);
+			passedOver++;
+			continue;
+		}
+		const payload = JSON.parse(f.tasks.at(-1)!.split("\n").at(-1)!) as { entries: MemoryEntry[] };
 		assert.equal(payload.entries[0]?.id, owned[0]!.id);
 		assert.ok(payload.entries.every((record) => record.persona === "dev"));
 		f.finish('{"operations":[]}'); await f.scheduler.join();
 	}
+	assert.ok(passedOver <= 2, "only leftover windows are passed over");
 	assert.ok(f.inspectCalls.some((call) => call.offset === 100));
 	f.scheduler.activate(f.owner); f.scheduler.memoryAdded("persona"); f.scheduler.tokensUsed(AUTO_INPUT_TOKEN_THRESHOLD); f.advance(); f.scheduler.settled(); await f.fire();
 	assert.equal(f.inspectCalls.at(-1)?.offset, 0, "a replacement activation starts coverage at the first page");
@@ -760,17 +813,25 @@ test("owned records reach the first bounded page despite a newer foreign prefix,
 });
 
 test("admitted passes rotate beyond 12 rows and 100-row pages while new entries keep arriving", async () => {
-	const original = Array.from({ length: 235 }, (_, index) => makeMemory({ term: "long", kind: "note", text: `Repository fact ${index} records a distinct verified deployment detail.`, source: `source-${index}` }, 1_000_000 - index));
+	const original = Array.from({ length: 235 }, (_, index) => makeMemory({ term: "long", kind: "note", text: pairedText(index, (pair) => `Repository fact ${pair} records a distinct verified deployment detail.`), source: `source-${index}` }, 1_000_000 - index));
 	const oldestId = original.at(-1)!.id;
 	const f = fixture({ allowedTargets: ["persona"], entriesByTarget: { persona: original } });
 	const visited = new Set<string>();
 	const admitted = 31;
+	let passedOver = 0;
 	for (let pass = 0; pass < admitted; pass++) {
-		const newest = makeMemory({ term: "long", kind: "note", text: `New fact storm ${pass} preserves this latest session detail.`, source: `storm-${pass}` }, 2_000_000 + pass);
+		const launched = f.launches();
+		const newest = makeMemory({ term: "long", kind: "note", text: pairedText(pass, (pair) => `New fact storm ${pair} preserves this latest session detail.`), source: `storm-${pass}` }, 2_000_000 + pass);
 		f.entriesByTarget.persona.push(newest);
 		if (pass > 0) { f.advance(); f.scheduler.tokensUsed(AUTO_INPUT_TOKEN_THRESHOLD); }
 		f.scheduler.memoryAdded("persona"); f.scheduler.settled(); await f.fire();
-		assert.ok(f.launches() >= pass + 1, "each bounded record set changes as the newest fact arrives");
+		if (f.launches() === launched) {
+			// A page's last window can hold one leftover record beside the newest: nothing to verify, no model call.
+			assert.match(f.scheduler.status(), /no record restates another/);
+			passedOver++;
+			continue;
+		}
+		assert.equal(f.launches(), launched + 1, "each bounded record set changes as the newest fact arrives");
 		const task = f.tasks.at(-1)!;
 		const payload = JSON.parse(task.split("\n").at(-1)!) as { entries: MemoryEntry[] };
 		assert.ok(payload.entries.some((entry) => entry.id === newest.id), "newest eligible fact is admitted on every pass");
@@ -778,29 +839,39 @@ test("admitted passes rotate beyond 12 rows and 100-row pages while new entries 
 		assert.ok(payload.entries.length <= 12);
 		f.finish('{"operations":[]}'); await f.scheduler.join();
 	}
+	assert.ok(passedOver <= 3, "only leftover windows are passed over");
 	assert.ok(f.inspectCalls.some((call) => call.offset >= 200), "rotation scans pages beyond the first 100 records despite new-entry triggers");
 	assert.ok(visited.has(oldestId), "the oldest eligible fact eventually reaches a worker");
 	assert.equal(f.events.includes("cancel"), false, "completed receipts remain settled and are not cancelled by cursor advancement");
 });
 
 test("large batches of fresh writes cannot outrun the rotation over older eligible records", async () => {
-	const original = Array.from({ length: 235 }, (_, index) => makeMemory({ term: "long", kind: "note", text: `Original deployment convention ${index}.` }, 1_000_000 - index));
+	const original = Array.from({ length: 235 }, (_, index) => makeMemory({ term: "long", kind: "note", text: pairedText(index, (pair) => `Original deployment convention ${pair}.`) }, 1_000_000 - index));
 	const f = fixture({ allowedTargets: ["persona"], entriesByTarget: { persona: [...original] } });
 	const visited = new Set<string>();
+	let passedOver = 0;
 	for (let pass = 0; pass < 31; pass++) {
+		const launched = f.launches();
 		for (let write = 0; write < 20; write++) {
 			const index = pass * 20 + write;
-			f.entries.push(makeMemory({ term: "long", kind: "note", text: `New rollout convention ${index}.` }, 2_000_000 + index));
+			f.entries.push(makeMemory({ term: "long", kind: "note", text: pairedText(index, (pair) => `New rollout convention ${pair}.`) }, 2_000_000 + index));
 			f.scheduler.memoryAdded("persona");
 		}
 		f.advance(); f.scheduler.tokensUsed(AUTO_INPUT_TOKEN_THRESHOLD); f.scheduler.settled(); await f.fire();
-		assert.equal(f.launches(), pass + 1, "each new burst gets one eligible bounded review");
+		if (f.launches() === launched) {
+			// A page's last window can hold leftover records with no later record restating them: no model call.
+			assert.match(f.scheduler.status(), /no record restates another/);
+			passedOver++;
+			continue;
+		}
+		assert.equal(f.launches(), launched + 1, "each new burst gets one eligible bounded review");
 		const payload = JSON.parse(f.tasks.at(-1)!.split("\n").at(-1)!) as { entries: MemoryEntry[] };
 		assert.equal(payload.entries[0]?.id, f.entries.at(-1)?.id, "the current newest eligible record remains pinned");
 		for (const entry of payload.entries) visited.add(entry.id);
 		f.finish('{"operations":[]}'); await f.scheduler.join();
 	}
-	assert.equal(original.filter(({ id }) => visited.has(id)).length, original.length);
+	assert.ok(passedOver <= 3, "only leftover windows are passed over");
+	assert.ok(original.filter(({ id }) => visited.has(id)).length >= original.length - 2 * passedOver, "every other original record reaches a worker: a passed-over window holds at most two");
 	assert.equal(f.inspectCalls.length, 31, "the pinned newest record and page share one inspection per pass");
 });
 test("later reviews require one million main input tokens plus dirty memory; usage alone never dirties a tier", async () => {
@@ -850,13 +921,111 @@ test("another input revokes a deferred settlement before the cancelled worker re
 	assert.deepEqual(f.delays(), [AUTO_COOLDOWN_MS]);
 	f.scheduler.stop();
 });
+test("old mistakes cannot become an unqualified new fact from a syntactically valid worker proposal", async () => {
+	for (const [left, right, proposal] of [
+		["Never enable exports except on staging.", "Never enable exports except on staging servers.", "Enable exports."],
+		["Il deploy non è consentito tranne su staging.", "Il deploy non è consentito tranne su staging interno.", "Il deploy è consentito."],
+		["Workers require Node 22.19.", "Workers require Node 22.19 or later.", "Workers require Node 16."],
+		["Workers require Node 18.", "Workers require Node 22.", "Workers require Node 22."],
+		["Read src/cache.ts first.", "Read src/cache.ts before review.", "Read src/other.ts first."],
+		["Notify the team on success.", "Notify the team on a successful run.", "Notify the team only on failure."],
+		["Never enable exports except on staging.", "Never enable exports except on staging. Keep records.", "Never enable exports except in production."],
+		["Log weekly reports.", "Write weekly reports.", "Build the playground."],
+	] as const) {
+		// Similar wording alone no longer buys a model call: nothing the host could verify can come of it.
+		if (!right.startsWith(left)) {
+			const similar = fixture({ entriesByTarget: { persona: [left, right].map((text, i) => makeMemory({ term: "long", kind: "note", text }, 500 + i)) } });
+			similar.scheduler.memoryAdded("persona"); similar.scheduler.settled(); await similar.fire(); await similar.scheduler.join();
+			assert.equal(similar.launches(), 0, left);
+			assert.equal(similar.applied(), 0); assert.deepEqual(similar.reports, []);
+			similar.scheduler.settled(); assert.equal(similar.pending(), 0, "an unchanged window is not inspected again");
+		}
+
+		// When one record restates the other the worker runs, and its rewording is discarded quietly.
+		const entries = [left, `${left} ${right}`].map((text, i) => makeMemory({ term: "long", kind: "note", text }, 500 + i));
+		const f = fixture({ entriesByTarget: { persona: entries } });
+		f.scheduler.memoryAdded("persona");
+		f.scheduler.settled();
+		await f.fire();
+		assert.equal(f.launches(), 1);
+		f.finish(JSON.stringify({ operations: [{ sourceIds: entries.map(entry => entry.id), kind: "note", text: proposal }] }));
+		await f.scheduler.join();
+		assert.equal(f.applied(), 0, proposal);
+		assert.ok(!f.events.includes("preview"));
+		assert.deepEqual(f.reports, [], "a discarded automatic proposal needs no attention");
+		assert.match(f.scheduler.status(), /memory unchanged/);
+		assert.equal(f.attempts.at(-1)?.state, "settled");
+		assert.equal(f.pending(), 0);
+	}
+});
+
+test("one reworded operation does not block a verified one, and an explicit run shows it as a suggestion", async () => {
+	const texts = ["Keep receipts.", "Keep receipts. Tag builds.", "Rotate keys monthly. The gateway used Redis.", "Rotate keys monthly. The gateway uses Valkey now."];
+	const proposalFor = (entries: MemoryEntry[]) => JSON.stringify({ operations: [
+		{ sourceIds: [entries[0]!.id, entries[1]!.id], kind: "note", text: "Keep receipts. Tag builds." },
+		{ sourceIds: [entries[2]!.id, entries[3]!.id], kind: "note", text: "Rotate keys monthly. The gateway uses Valkey now." },
+	] });
+	const rows = () => texts.map((text, i) => makeMemory({ term: "long", kind: "note", text }, 500 + i));
+
+	const auto = fixture({ entriesByTarget: { persona: rows() } });
+	auto.scheduler.memoryAdded("persona"); auto.scheduler.settled(); await auto.fire();
+	auto.finish(proposalFor(auto.entries)); await auto.scheduler.join();
+	assert.equal(auto.applied(), 1, "the verified duplicate removal still applies");
+	const applied = auto.reports.map((report) => report.body).join("\n");
+	assert.match(applied, /Keep receipts\. Tag builds\./);
+	assert.doesNotMatch(applied, /Valkey now\.\"? \(|Suggested, not applied/, "the automatic path does not advertise what it discarded");
+
+	const explicit = fixture({ allowedTargets: ["persona"], entriesByTarget: { persona: rows() } });
+	assert.equal(explicit.scheduler.startExplicit("persona"), true);
+	await until(() => explicit.launches() === 1, "explicit worker");
+	explicit.finish(proposalFor(explicit.entries)); await explicit.scheduler.join();
+	assert.equal(explicit.applied(), 1);
+	const result = explicit.reports.at(-1)?.body ?? "";
+	assert.match(result, /Suggested, not applied \(1 of 2\)/);
+	assert.ok(result.includes(`${explicit.entries[2]!.id} + ${explicit.entries[3]!.id}`), "the suggestion names its records");
+	assert.match(result, /The gateway uses Valkey now\./);
+	assert.match(result, /memory optimize[\s\S]*\/mind review persona/);
+
+	const only = fixture({ allowedTargets: ["persona"], entriesByTarget: { persona: rows().slice(2) } });
+	assert.equal(only.scheduler.startExplicit("persona"), true);
+	await until(() => only.launches() === 1, "explicit worker");
+	only.finish(JSON.stringify({ operations: [{ sourceIds: only.entries.map((entry) => entry.id), kind: "note", text: "Rotate keys monthly. The gateway uses Valkey now." }] }));
+	await only.scheduler.join();
+	assert.equal(only.applied(), 0); assert.ok(!only.events.includes("preview"));
+	assert.match(only.reports.at(-1)?.body ?? "", /memory unchanged[\s\S]*Suggested, not applied \(1 of 1\)/);
+});
+
+test("an explicit optimizer worker cannot invent a version either; refer corrections to evidence review", async () => {
+	const entries = ["The oldest supported release is 2.4.", "Release 2.4 is the maintained baseline."]
+		.map((text, i) => makeMemory({ term: "long", kind: "note", text }, 500 + i));
+	const f = fixture({ entriesByTarget: { persona: entries } });
+	assert.equal(f.scheduler.startExplicit("persona"), true);
+	await until(() => f.launches() === 1, "explicit worker");
+	f.finish(JSON.stringify({ operations: [{ sourceIds: entries.map(entry => entry.id), kind: "note", text: "Upgrade to release 5.0." }] }));
+	await f.scheduler.join();
+	assert.equal(f.applied(), 0);
+	assert.match(f.reports.at(-1)?.body ?? "", /\/mind review persona/);
+});
+
+test("old compatible facts still consolidate when the worker preserves their limits", async () => {
+	const entries = ["Never publish reports before 18:30 UTC.", "Never publish reports before 18:30 UTC. Keep receipts."]
+		.map((text, i) => makeMemory({ term: "long", kind: "note", text }, 500 + i));
+	const f = fixture({ entriesByTarget: { persona: entries } });
+	f.scheduler.memoryAdded("persona");
+	f.scheduler.settled();
+	await f.fire();
+	f.finish(JSON.stringify({ operations: [{ sourceIds: entries.map(entry => entry.id), kind: "note", text: entries[1]!.text }] }));
+	await f.scheduler.join();
+	assert.equal(f.applied(), 1);
+});
+
 test("automatic proposal report contains full before/after evidence and precedes apply", async () => {
-	const f = fixture({ applyWarning: "durable receipt remains prepared because history finalization failed" }); const output = JSON.stringify({ operations: [{ sourceIds: f.entries.map((e) => e.id), kind: "convention", text: "Persona prefers concise sentences and explicit examples." }] });
+	const f = fixture({ applyWarning: "durable receipt remains prepared because history finalization failed" }); const output = JSON.stringify({ operations: [{ sourceIds: f.entries.map((e) => e.id), kind: "convention", text: "Persona prefers concise sentences. Persona prefers explicit examples." }] });
 	f.scheduler.memoryAdded("persona"); f.scheduler.settled(); await f.fire(); f.finish(output); await f.scheduler.join();
 	assert.equal(f.applied(), 1); assert.ok(f.events.indexOf("report:Mind automatic proposal") < f.events.indexOf("apply"));
 	const proposal = f.reports.find((report) => report.title === "Mind automatic proposal")?.body ?? "";
 	assert.match(proposal, /Persona prefers concise sentences\./); assert.match(proposal, /persona profile one/); assert.match(proposal, /derivedFrom/);
-	assert.match(proposal, /Persona prefers concise sentences and explicit examples\./); assert.match(proposal, /Automatic apply pending/);
+	assert.match(proposal, /Persona prefers concise sentences\. Persona prefers explicit examples\./); assert.match(proposal, /Automatic apply pending/);
 	assert.doesNotMatch(proposal, /Review then call apply/i);
 	const result = f.reports.find((report) => report.title === "Mind automatic result")?.body ?? "";
 	assert.match(result, /Undo: \/mind optimize undo auto-receipt persona/);
@@ -873,7 +1042,7 @@ test("automatic audit append failure prevents apply and reports attention", asyn
 		original(title, body, context);
 	};
 	f.scheduler.memoryAdded("persona"); f.scheduler.settled(); await f.fire();
-	f.finish(JSON.stringify({ operations: [{ sourceIds: f.entries.map((e) => e.id), kind: "convention", text: "Persona prefers concise sentences and explicit examples." }] }));
+	f.finish(JSON.stringify({ operations: [{ sourceIds: f.entries.map((e) => e.id), kind: "convention", text: "Persona prefers concise sentences. Persona prefers explicit examples." }] }));
 	await f.scheduler.join();
 	assert.equal(f.applied(), 0);
 	assert.deepEqual(contexts.map((c) => (c as { phase: string }).phase), ["proposal", "result"]);
@@ -886,7 +1055,7 @@ test("automatic warning is runtime-attention metadata, while no-op is silent and
 	const original = warning.owner.report;
 	warning.owner.report = (title, body, context) => { if (context) contexts.push(context); original(title, body, context); };
 	warning.scheduler.memoryAdded("persona"); warning.scheduler.settled(); await warning.fire();
-	warning.finish(JSON.stringify({ operations: [{ sourceIds: warning.entries.map((e) => e.id), kind: "convention", text: "Persona prefers concise sentences and explicit examples." }] }));
+	warning.finish(JSON.stringify({ operations: [{ sourceIds: warning.entries.map((e) => e.id), kind: "convention", text: "Persona prefers concise sentences. Persona prefers explicit examples." }] }));
 	await warning.scheduler.join();
 	assert.deepEqual(contexts.map(({ phase, attention }) => ({ phase, attention })), [{ phase: "proposal", attention: false }, { phase: "result", attention: true }]);
 	const noOp = fixture(); noOp.scheduler.memoryAdded("persona"); noOp.scheduler.settled(); await noOp.fire();
@@ -935,7 +1104,7 @@ test("an interrupted tier cannot spend its token-floor exception on an earlier d
 test("interruption after model completion but during preview remains retryable", async () => {
 	const gate = deferred<void>(); const f = fixture({ previewGate: gate.promise });
 	f.scheduler.memoryAdded("persona"); f.scheduler.settled(); await f.fire();
-	f.finish(JSON.stringify({ operations: [{ sourceIds: f.entries.map((entry) => entry.id), kind: "convention", text: "Persona prefers concise sentences and explicit examples." }] }));
+	f.finish(JSON.stringify({ operations: [{ sourceIds: f.entries.map((entry) => entry.id), kind: "convention", text: "Persona prefers concise sentences. Persona prefers explicit examples." }] }));
 	for (let i = 0; i < 12; i++) await Promise.resolve();
 	assert.ok(f.events.includes("preview"));
 	f.scheduler.interrupt(); gate.resolve(); await f.scheduler.join();
@@ -1143,7 +1312,7 @@ test("shutdown join keeps waiting for a local apply past the worker bound", asyn
 	let release!: () => void;
 	const f = fixture({ applyGate: new Promise((resolve) => { release = resolve; }) });
 	f.scheduler.memoryAdded("persona"); f.scheduler.settled(); await f.fire();
-	f.finish(JSON.stringify({ operations: [{ sourceIds: f.entries.map((entry) => entry.id), kind: "convention", text: "A validated replacement proposal." }] }));
+	f.finish(JSON.stringify({ operations: [{ sourceIds: f.entries.map((entry) => entry.id), kind: "convention", text: f.entries[1]!.text }] }));
 	await until(() => f.applied() === 1, "apply admitted");
 	f.scheduler.stop();
 	let joined = false;
@@ -1157,7 +1326,7 @@ test("shutdown join keeps waiting for a local apply past the worker bound", asyn
 test("a parked window is bypassed by rotation without being recorded as reviewed, and stays suppressed until it changes", async () => {
 	const stopped: MindWorkerResult = { status: "stopped", ok: false, output: "", error: "Mind worker cancelled" };
 	const base = 1_000_000;
-	const persona = Array.from({ length: 24 }, (_, index) => makeMemory({ term: "long", kind: "convention", text: `Persona convention number ${index} keeps release notes precise.`, persona: "dev" }, base + index));
+	const persona = Array.from({ length: 24 }, (_, index) => makeMemory({ term: "long", kind: "convention", text: pairedText(index, (pair) => `Persona convention number ${pair} keeps release notes precise.`), persona: "dev" }, base + index));
 	const f = fixture({ allowedTargets: ["persona"], entriesByTarget: { persona } });
 	f.scheduler.memoryAdded("persona"); f.scheduler.settled(); await f.fire();
 	f.finish(stopped); await f.scheduler.join();
@@ -1166,8 +1335,10 @@ test("a parked window is bypassed by rotation without being recorded as reviewed
 	assert.equal(f.launches(), 2);
 	const parkedDigest = f.attempts[0]!.digest;
 	const firstWindow = f.tasks[0]!;
-	const outside = persona.find((entry) => !firstWindow.includes(entry.id))!;
-	outside.text = "Persona convention changed outside the parked window keeps release notes precise.";
+	// An odd row with one more sentence still restates its even neighbours, so its window stays worth a review.
+	const odd = (entry: MemoryEntry): boolean => persona.indexOf(entry) % 2 === 1;
+	const outside = persona.find((entry) => odd(entry) && !firstWindow.includes(entry.id))!;
+	outside.text = `${outside.text} It changed outside the parked window.`;
 	const trigger = async (): Promise<void> => {
 		const before = f.launches();
 		f.scheduler.memoryAdded("persona"); f.scheduler.tokensUsed(AUTO_INPUT_TOKEN_THRESHOLD); f.advance(); f.scheduler.settled(); await f.fire();
@@ -1181,8 +1352,8 @@ test("a parked window is bypassed by rotation without being recorded as reviewed
 	for (let round = 0; round < 3; round++) await trigger();
 	assert.equal(f.tasks.filter((task) => task === firstWindow).length, 2, "the parked window stays suppressed while unchanged");
 	// Cursors are not persisted: a restart rotates from the first window, which receipts still park.
-	const secondWindowEntry = persona.find((entry) => f.tasks[2]!.includes(entry.id) && !firstWindow.includes(entry.id))!;
-	secondWindowEntry.text = "Persona convention changed in the second window keeps release notes precise.";
+	const secondWindowEntry = persona.find((entry) => odd(entry) && entry !== outside && f.tasks[2]!.includes(entry.id) && !firstWindow.includes(entry.id))!;
+	secondWindowEntry.text = `${secondWindowEntry.text} It changed in the second window.`;
 	f.scheduler.activate(f.owner);
 	const launchesBeforeRestartTrigger = f.launches();
 	await trigger();
@@ -1190,8 +1361,8 @@ test("a parked window is bypassed by rotation without being recorded as reviewed
 	await trigger();
 	assert.equal(f.launches(), launchesBeforeRestartTrigger + 1, "after restart rotation moves past the parked window");
 	assert.ok(f.tasks.at(-1)!.includes(secondWindowEntry.text));
-	const parkedEntry = persona.find((entry) => firstWindow.includes(entry.id) && entry.id !== persona[23]!.id)!;
-	parkedEntry.text = "Persona convention changed inside the parked window keeps release notes precise.";
+	const parkedEntry = persona.find((entry) => odd(entry) && firstWindow.includes(entry.id) && entry.id !== persona[23]!.id)!;
+	parkedEntry.text = `${parkedEntry.text} It changed inside the parked window.`;
 	f.scheduler.activate(f.owner);
 	await trigger();
 	assert.ok(f.tasks.at(-1)!.includes(parkedEntry.text), "a changed parked window is eligible again");
@@ -1199,7 +1370,7 @@ test("a parked window is bypassed by rotation without being recorded as reviewed
 
 test("a retry owed to a later window survives a restart that bypasses a parked first window, without being recorded as reviewed", async () => {
 	const stopped: MindWorkerResult = { status: "stopped", ok: false, output: "", error: "Mind worker cancelled" };
-	const persona = Array.from({ length: 24 }, (_, index) => makeMemory({ term: "long", kind: "convention", text: `Persona convention number ${index} keeps release notes precise.`, persona: "dev" }, 1_000_000 + index));
+	const persona = Array.from({ length: 24 }, (_, index) => makeMemory({ term: "long", kind: "convention", text: pairedText(index, (pair) => `Persona convention number ${pair} keeps release notes precise.`), persona: "dev" }, 1_000_000 + index));
 	const f = fixture({ allowedTargets: ["persona"], entriesByTarget: { persona } });
 	const gatedTrigger = async (): Promise<void> => {
 		f.scheduler.memoryAdded("persona"); f.scheduler.tokensUsed(AUTO_INPUT_TOKEN_THRESHOLD); f.advance(); f.scheduler.settled(); await f.fire();
@@ -1232,7 +1403,7 @@ test("a retry owed to a later window survives a restart that bypasses a parked f
 
 test("a retry owed to a later window survives a restart that meets an already reviewed first window, without being recorded as reviewed", async () => {
 	const stopped: MindWorkerResult = { status: "stopped", ok: false, output: "", error: "Mind worker cancelled" };
-	const persona = Array.from({ length: 24 }, (_, index) => makeMemory({ term: "long", kind: "convention", text: `Persona convention number ${index} keeps release notes precise.`, persona: "dev" }, 1_000_000 + index));
+	const persona = Array.from({ length: 24 }, (_, index) => makeMemory({ term: "long", kind: "convention", text: pairedText(index, (pair) => `Persona convention number ${pair} keeps release notes precise.`), persona: "dev" }, 1_000_000 + index));
 	const f = fixture({ allowedTargets: ["persona"], entriesByTarget: { persona } });
 	f.scheduler.memoryAdded("persona"); f.scheduler.settled(); await f.fire();
 	f.finish('{"operations":[]}'); await f.scheduler.join();

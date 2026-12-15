@@ -1,5 +1,5 @@
 /** Event-driven maintenance: one visible Persona worker, bounded evidence, existing CAS writes. */
-import { buildAutoPrompt, parseAutoProposal, selectAutoInputPage, type AutoInputPage, type AutoInputSkipReason, type AutoOptimizeTarget, type AutoReviewCursor, type AutoReviewSnapshot } from "../core/auto-optimize.ts";
+import { buildAutoPrompt, consolidationRisks, parseAutoProposal, restatedPairs, selectAutoInputPage, type AutoInputPage, type AutoInputSkipReason, type AutoOptimizeTarget, type AutoReviewCursor, type AutoReviewSnapshot } from "../core/auto-optimize.ts";
 import type { MemoryOptimizer } from "../core/optimize-service.ts";
 import type { MindWorkerAdmission, MindWorkerResult } from "./mind-worker.ts";
 import type { OptimizeFailure, OptimizeInspection, OptimizePlan } from "../core/optimize.ts";
@@ -319,14 +319,14 @@ export class AutoOptimizeScheduler {
 					if (explicit) return;
 					continue;
 				}
-				const { inspection, newest, nextBefore } = snapshot;
+				const { inspection, newest, nextBefore, olderPair } = snapshot;
 				if (inspection.target !== target) {
 					this.last = "store inspection returned a different tier; no worker started";
 					if (explicit) report(target, "Mind optimization result", `Bounded review stopped before worker admission: ${this.last}.`, "inspection returned the wrong target; no worker started", true);
 					if (explicit) return;
 					continue;
 				}
-				const page = selectAutoInputPage(inspection, owner.persona, cursor.withinPage, { ...(newest ? { newest } : {}), ...(cursor.order ? { order: cursor.order } : {}) });
+				const page = selectAutoInputPage(inspection, owner.persona, cursor.withinPage, { ...(newest ? { newest } : {}), ...(cursor.order ? { order: cursor.order } : {}), ...(!explicit && olderPair ? { olderPair } : {}) });
 				nextCursor = page.pageComplete
 					? { offset: inspection.nextOffset ?? 0, withinPage: 0, ...(nextBefore ? { before: nextBefore } : {}) }
 					: { offset: cursor.offset, withinPage: page.nextRotation, order: page.order, ...(nextBefore ? { nextBefore } : {}) };
@@ -353,12 +353,13 @@ export class AutoOptimizeScheduler {
 					this.last = "this bounded record set was already reviewed";
 					continue;
 				}
-				if (!explicit && !input.entries.some((entry, index) => input.entries.some((other, otherIndex) => otherIndex !== index && other.kind === entry.kind && other.persona === entry.persona))) {
+				// A paid review needs something the wording check can accept: two records repeating a sentence.
+				if (!explicit && !restatedPairs(input.entries).length) {
 					this.skipRetryWindow(target, cursor);
 					this.seen.add(input.digest);
 					while (this.seen.size > 64) this.seen.delete(this.seen.values().next().value!);
 					this.cursors.set(target, nextCursor);
-					this.last = "no eligible same-kind pair in this bounded page";
+					this.last = "no record restates another same-kind record in this bounded page";
 					continue;
 				}
 				if (!current()) return;
@@ -445,15 +446,29 @@ export class AutoOptimizeScheduler {
 					settle(); this.last = "proposal ineligible for automatic consolidation; memory unchanged";
 					return;
 				}
+				// Only dropping a record another one restates in full is applied here; any other operation leaves its records
+				// unchanged. An explicit run shows those as suggestions, an automatic one stays quiet.
+				const risks = consolidationRisks(input, parsed.operations);
+				const operations = parsed.operations.filter((_, index) => !risks.some((risk) => risk.index === index));
+				const withheld = risks.length && explicit
+					? `\nSuggested, not applied (${risks.length} of ${parsed.operations.length}); these records are unchanged:\n${risks.map((risk) => `- ${risk.sourceIds.join(" + ")} → ${JSON.stringify(parsed.operations[risk.index]!.text)} (${risk.reason})`).join("\n")}\nThis review applies only the removal of a sentence its sources repeat word for word. To accept a suggestion, ask the assistant to consolidate those records: memory optimize stages the exact replacement before applying. To correct or retire a fact, select it in F10 or run /mind review ${target}.`
+					: "";
+				if (!operations.length) {
+					// Like a reviewed no-op: nothing to act on.
+					settle(); this.last = "no proposed operation only dropped a restated record; memory unchanged";
+					if (explicit) report(target, "Mind optimization result", `Bounded coverage: one selected record window; ${this.last}.${withheld}\n${provenance}`, "suggestions only; memory unchanged");
+					if (!explicit) return;
+					continue;
+				}
 				if (!current()) return;
-				const plan = await optimizer.preview({ target: input.target, fingerprint: input.fingerprint, operations: parsed.operations });
+				const plan = await optimizer.preview({ target: input.target, fingerprint: input.fingerprint, operations });
 				if (!current()) return;
 				if (!plan.ok) {
 					settle(); this.last = "store or proposal changed; nothing applied";
 					report(target, explicit ? "Mind optimization result" : "Mind automatic optimization", `Bounded coverage: one selected record window; ${this.last}: ${plan.reason}\n${provenance}`, "proposal refused or stale; nothing applied", explicit, true);
 					return;
 				}
-				if (!report(target, explicit ? "Mind optimization proposal" : "Mind automatic proposal", `${provenance}\n${formatAutoPlan(plan)}\n${explicit ? "Validated apply pending" : "Automatic apply pending"}; it proceeds only while this owner and snapshot remain current.`, "proposal staged; validated apply pending")) return;
+				if (!report(target, explicit ? "Mind optimization proposal" : "Mind automatic proposal", `${provenance}\n${formatAutoPlan(plan)}${withheld}\n${explicit ? "Validated apply pending" : "Automatic apply pending"}; it proceeds only while this owner and snapshot remain current.`, "proposal staged; validated apply pending")) return;
 				if (!current()) return;
 				const applied = await optimizer.apply(plan.planId);
 				if (!current()) return;
@@ -467,7 +482,7 @@ export class AutoOptimizeScheduler {
 				const resultSummary = applied.ok
 					? `${applied.changed} replacement${applied.changed === 1 ? "" : "s"} applied${applied.warning ? "; receipt finalization warning" : !applied.receiptId && !explicit ? "; receipt warning" : ""}`
 					: `not applied: ${applied.reason}`;
-				if (!report(target, explicit ? "Mind optimization result" : "Mind automatic result", `Bounded coverage: one selected record window; ${this.last}\n${provenance}${receipt}${warning}`, resultSummary, explicit && (!applied.ok || Boolean(applied.warning)), needsAttention)) return;
+				if (!report(target, explicit ? "Mind optimization result" : "Mind automatic result", `Bounded coverage: one selected record window; ${this.last}${withheld}\n${provenance}${receipt}${warning}`, resultSummary, explicit && (!applied.ok || Boolean(applied.warning)), needsAttention)) return;
 				if (!applied.ok || applied.warning || !explicit) return;
 			}
 		} catch (error) {

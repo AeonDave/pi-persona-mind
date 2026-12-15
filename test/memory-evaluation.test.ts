@@ -51,7 +51,10 @@ test("normalization comparison freezes the previous ranker and measures precisio
 	assert.deepEqual([heldout.baseline.strictFalsePositiveResultsAt3, heldout.improved.strictFalsePositiveResultsAt3], [5, 5]);
 	assert.deepEqual([development.baseline.strictFalsePositiveResultsAt3, development.improved.strictFalsePositiveResultsAt3], [1, 1]);
 	assert.deepEqual([heldout.baseline.negativeQueriesWithResults, heldout.improved.negativeQueriesWithResults], [1, 0]);
-	assert.deepEqual([heldout.baseline.injectedNonRelevantFacts, heldout.improved.injectedNonRelevantFacts], [11, 9]);
+	// The pre-admission ranker injected 17 / 9 unrelated rows respectively. Each case runs alone, so
+	// a request that matches nothing has no earlier request to carry and lists every tier, as before.
+	assert.deepEqual([development.baseline.injectedNonRelevantFacts, development.improved.injectedNonRelevantFacts], [22, 17]);
+	assert.deepEqual([heldout.baseline.injectedNonRelevantFacts, heldout.improved.injectedNonRelevantFacts], [11, 6]);
 });
 
 test("acceptable labels change only label-aware false positives, never strict counts", () => {
@@ -67,7 +70,10 @@ test("paired sentinels report live retrieval and injection outcomes and detect a
 	const report = evaluateMemoryFixture();
 	assert.ok(report.sentinels);
 	assert.equal(report.sentinels.allPassed, true);
-	assert.deepEqual(report.sentinels, report.sentinelBaseline, "chronology, negation, exception and provenance outcomes stay identical to the previous implementation");
+	// The word-ending bridge can lift a contrast fact (note/notes); it must still rank below the expected one, as checked per case below.
+	const outcomes = (sentinels: NonNullable<typeof report.sentinels>) => ({ ...sentinels, cases: sentinels.cases.map(({ contrastRank: _contrastRank, ...outcome }) => outcome) });
+	assert.ok(report.sentinelBaseline);
+	assert.deepEqual(outcomes(report.sentinels), outcomes(report.sentinelBaseline), "chronology, negation, exception and provenance outcomes stay identical to the previous implementation");
 	for (const id of ["owner-current-again", "owner-old-history", "retry-exception", "retry-old-history", "session-branch", "branch-exception", "capture-origin"]) {
 		const outcome = report.sentinels.cases.find((item) => item.caseId === id);
 		assert.ok(outcome, `missing sentinel ${id}`);

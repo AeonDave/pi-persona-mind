@@ -100,7 +100,7 @@ export function createFixture() {
       if (tools.length !== 0) throw new Error("Automatic Mind worker received tools");
       const payload = JSON.parse(text.slice(marker + 1));
       if (payload.entries.length !== 2) throw new Error("Offline fixture expected two supplied source records");
-      body = JSON.stringify({ operations: [{ sourceIds: payload.entries.map((entry) => entry.id), kind: "note", text: "The Aurora qualification project's release report must include both the test summary and the exact release version." }] });
+      body = JSON.stringify({ operations: [{ sourceIds: payload.entries.map((entry) => entry.id), kind: "note", text: "The Aurora qualification project's release report must include the test summary and the exact release version. For the Aurora qualification project, every release report also covers both the exact release version and a summary of the tests." }] });
     }
     const message = fauxAssistantMessage(body);
     message.usage = { ...message.usage, input: 200, output: 70, totalTokens: 270 };

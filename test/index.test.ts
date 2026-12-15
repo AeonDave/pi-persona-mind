@@ -13,7 +13,7 @@ import { createExtension, isSupportedPiVersion, ownerIsStale } from "../src/inde
 import { makeBacklog } from "../src/core/backlog.ts";
 import { contentId, legacyContentId } from "../src/core/ids.ts";
 import { makeMemory } from "../src/core/memory.ts";
-import { mindPaths, projectSlug, sanitizePersona } from "../src/core/scope.ts";
+import { mindPaths, projectSlug, resolveScope, sanitizePersona } from "../src/core/scope.ts";
 import { MindService } from "../src/core/service.ts";
 import { HandoffStore } from "../src/core/handoff-store.ts";
 import { SESSION_NOTE_ENTRY_TYPE } from "../src/core/session-memory.ts";
@@ -1788,9 +1788,39 @@ test("a delegated worker leg (PI_PERSONA_CHILD) withholds tools + wakes and inje
 	assert.equal(wakeTexts(leg).length, 0, "a leg fires no backlog wakes");
 });
 
+test("a saved worker does not cross the continuity cutoff between prompt preparation and the first native message", async (t) => {
+	const start = Date.UTC(2026, 10, 24, 12);
+	t.mock.timers.enable({ apis: ["Date"], now: start });
+	const cwd = join(dir, "worker-clock", "project");
+	const agentDir = join(dir, "worker-clock", "agent");
+	const manager = SessionManager.create(cwd, join(agentDir, "sessions"));
+	const worker = mockPi({}, () => manager);
+	const ctx = { ...ctxFor(cwd), sessionManager: manager };
+	const previousLeg = process.env.PI_PERSONA_LEG;
+	process.env.PI_PERSONA_LEG = "1";
+	try { createExtension(worker.pi, { agentDir }); }
+	finally {
+		if (previousLeg === undefined) delete process.env.PI_PERSONA_LEG;
+		else process.env.PI_PERSONA_LEG = previousLeg;
+	}
+	t.after(async () => { await worker.handlers.get("session_shutdown")?.({}, ctx); });
+	const mind = new MindService(resolveScope(agentDir, cwd, { persona: null }), { now: () => start - 86_400_000 + 1 });
+	assert.ok((await mind.remember({ term: "long", scope: "persona", kind: "note", text: "Recent fallback" })).ok);
+	const task = "Check settings";
+	const first = (await worker.beforeStart(task, ctx)).systemPromptOptions.appendSystemPrompt;
+	assert.match(first, /Recent fallback/);
+	t.mock.timers.setTime(start + 5);
+	manager.appendCustomEntry("pi-persona-worker-contract", { version: 1, sha256: "a".repeat(64) });
+	manager.appendMessage({ role: "user", content: [{ type: "text", text: task }], timestamp: Date.now() });
+	t.mock.timers.setTime(start + 90_000);
+	assert.equal((await worker.beforeStart("continue", ctx)).systemPromptOptions.appendSystemPrompt, first);
+});
+
 test("a saved v1 worker keeps its launch query and relative dates for live lean memory", async (t) => {
 	const launchedAt = Date.UTC(2026, 10, 24, 12);
-	t.mock.timers.enable({ apis: ["Date"], now: launchedAt });
+	// Saved two days before the launch: neither fact is the tier's recent write or a standing rule,
+	// so only the query selects it and the block shows which task was used.
+	t.mock.timers.enable({ apis: ["Date"], now: launchedAt - 2 * 86_400_000 });
 	const cwd = join(dir, "worker-continuation", "project");
 	const agentDir = join(dir, "worker-continuation", "agent");
 	const supervisor = mockPi();
@@ -1799,11 +1829,12 @@ test("a saved v1 worker keeps its launch query and relative dates for live lean 
 	await supervisor.handlers.get("session_start")?.({}, supervisorCtx);
 	t.after(async () => { await supervisor.handlers.get("session_shutdown")?.({}, supervisorCtx); });
 	const remember = async (text: string) => {
-		const saved = await supervisor.tools.get("memory")!.execute("save", { action: "remember", term: "long", scope: "persona", kind: "convention", text }, undefined, undefined, supervisorCtx);
+		const saved = await supervisor.tools.get("memory")!.execute("save", { action: "remember", term: "long", scope: "persona", kind: "gotcha", text }, undefined, undefined, supervisorCtx);
 		assert.equal(saved.details.ok, true);
 	};
 	await remember("Palette paintings use a limited gallery selection.");
 	await remember("Astronomy meteor observations retain timestamp metadata.");
+	t.mock.timers.setTime(launchedAt);
 
 	const manager = SessionManager.create(cwd, join(agentDir, "sessions"));
 	const worker = mockPi({}, () => manager);
@@ -1825,30 +1856,98 @@ test("a saved v1 worker keeps its launch query and relative dates for live lean 
 	const launch = "Task: Review palette paintings gallery choices.";
 	const followup = "Task: Review astronomy meteor observations.";
 	const initial = await prepare(launch);
-	assert.match(initial, /Palette paintings[^\n]+\(today\)[\s\S]+Astronomy meteor/);
-	assert.match(await prepare(followup), /Astronomy meteor[\s\S]+Palette paintings/, "ordinary workers still rank by the current task");
+	assert.match(initial, /Palette paintings[^\n]+\(2d\)/);
+	assert.doesNotMatch(initial, /Astronomy meteor/);
+	const ordinary = (block: string, message: string): void => {
+		assert.match(block, /Astronomy meteor/, message);
+		assert.doesNotMatch(block, /Palette paintings/, message);
+	};
+	ordinary(await prepare(followup), "ordinary workers still select by the current task");
 
 	const beforeContract = manager.appendMessage({ role: "user", content: [{ type: "text", text: followup }], timestamp: launchedAt });
 	manager.appendCustomEntry("pi-persona-worker-contract", { version: 1, sha256: "a".repeat(64) });
 	manager.appendMessage({ role: "user", content: [{ type: "text", text: launch }], timestamp: launchedAt });
 	t.mock.timers.setTime(launchedAt + 86_400_000);
 	await supervisor.beforeStart(launch, supervisorCtx);
-	assert.match(await supervisor.reference(supervisorCtx) ?? "", /Palette paintings[^\n]+\(1d\)/, "supervisor memory uses the current clock");
+	assert.match(await supervisor.reference(supervisorCtx) ?? "", /Palette paintings[^\n]+\(3d\)/, "supervisor memory uses the current clock");
 	assert.equal(await prepare(launch), initial, "yesterday's launch dates survive a follow-up with identical task and memory");
 	assert.equal(await prepare(followup), initial, "a v1 continuation ranks against its original task on the current branch");
 	await remember("Always archive the selection criteria for review.");
 	assert.match(await prepare(followup), /Always archive the selection criteria/, "a saved worker reloads current memory instead of replaying an old snapshot");
 
 	manager.appendCustomEntry("pi-persona-worker-contract", { version: 1, sha256: "b".repeat(64) });
-	assert.match(await prepare(followup), /Astronomy meteor[\s\S]+Palette paintings/, "ambiguous contracts leave ordinary worker ranking in effect");
+	ordinary(await prepare(followup), "ambiguous contracts leave ordinary worker selection in effect");
 	manager.branch(beforeContract);
 	manager.appendCustomEntry("pi-persona-worker-contract", { version: 1, sha256: "invalid" });
 	manager.appendMessage({ role: "user", content: [{ type: "text", text: launch }], timestamp: launchedAt });
-	assert.match(await prepare(followup), /Astronomy meteor[\s\S]+Palette paintings/, "a malformed marker cannot claim the task from another branch");
+	ordinary(await prepare(followup), "a malformed marker cannot claim the task from another branch");
 	manager.branch(beforeContract);
 	manager.appendCustomEntry("pi-persona-worker-contract", { version: 1, sha256: "c".repeat(64) });
 	manager.appendMessage({ role: "user", content: [{ type: "text", text: launch }], timestamp: Date.now() + 1 });
-	assert.match(await prepare(followup), /Astronomy meteor[^\n]+\(1d\)[\s\S]+Palette paintings/, "a future timestamp cannot anchor a worker prompt");
+	const unanchored = await prepare(followup);
+	ordinary(unanchored, "a future timestamp cannot anchor a worker prompt");
+	assert.match(unanchored, /Astronomy meteor[^\n]+\(3d\)/, "a future timestamp cannot anchor a worker prompt");
+});
+
+test("a persona change noticed at the next request drops the carried request for that turn", async (t) => {
+	const start = Date.UTC(2026, 10, 24, 12);
+	t.mock.timers.enable({ apis: ["Date"], now: start - 2 * 86_400_000 });
+	const cwd = join(dir, "carried-owner", "project");
+	const agentDir = join(dir, "carried-owner", "agent");
+	const m = mockPi();
+	const ctx = ctxFor(cwd);
+	createExtension(m.pi, { agentDir });
+	await m.handlers.get("session_start")?.({}, ctx);
+	t.after(async () => { await m.handlers.get("session_shutdown")?.({}, ctx); });
+	const reference = async (prompt: string): Promise<string> => await m.prepareReference({ messageType: "user", systemPrompt: "BASE", prompt }, ctx) ?? "";
+	const save = async (text: string): Promise<void> => {
+		const saved = await m.tools.get("memory")!.execute("save", { action: "remember", term: "long", scope: "persona", kind: "gotcha", text }, undefined, undefined, ctx);
+		assert.equal(saved.details.ok, true);
+	};
+	m.setPersona("beta"); await reference("hello");
+	await save("Beta palette paintings are exported as CMYK.");
+	await save("Beta astronomy observations retain timestamp metadata.");
+	m.setPersona(null); await reference("hello");
+	await save("Palette paintings use a limited gallery selection.");
+	t.mock.timers.setTime(start);
+	assert.match(await reference("Review the palette paintings."), /limited gallery selection/);
+	// No owner-changed event: the switch is first seen while this request is prepared.
+	m.setPersona("beta");
+	const first = await reference("ok");
+	assert.match(first, /Beta palette/);
+	assert.match(first, /Beta astronomy/, "the other persona's request selects nothing here");
+	assert.equal(await reference("ok"), first);
+});
+
+test("a terse follow-up keeps the last matching request's memory until the branch changes", async (t) => {
+	const start = Date.UTC(2026, 10, 24, 12);
+	// Two days old: neither fact is today's write or a standing rule, so only a request selects it.
+	t.mock.timers.enable({ apis: ["Date"], now: start - 2 * 86_400_000 });
+	const cwd = join(dir, "carried-request", "project");
+	const agentDir = join(dir, "carried-request", "agent");
+	const m = mockPi();
+	const ctx = ctxFor(cwd);
+	createExtension(m.pi, { agentDir });
+	await m.handlers.get("session_start")?.({}, ctx);
+	t.after(async () => { await m.handlers.get("session_shutdown")?.({}, ctx); });
+	for (const text of ["Palette paintings use a limited gallery selection.", "Astronomy meteor observations retain timestamp metadata."]) {
+		const saved = await m.tools.get("memory")!.execute("save", { action: "remember", term: "long", scope: "persona", kind: "gotcha", text }, undefined, undefined, ctx);
+		assert.equal(saved.details.ok, true);
+	}
+	t.mock.timers.setTime(start);
+	const reference = async (prompt: string): Promise<string> => await m.prepareReference({ messageType: "user", systemPrompt: "BASE", prompt }, ctx) ?? "";
+	const unselected = await reference("ok");
+	assert.match(unselected, /Astronomy[\s\S]+Palette|Palette[\s\S]+Astronomy/, "nothing matched yet and nothing is carried: every tier is listed");
+	const palette = await reference("Review the palette paintings.");
+	assert.match(palette, /Palette paintings/);
+	assert.doesNotMatch(palette, /Astronomy/);
+	for (const terse of ["ok", "procedi", "давай дальше"]) assert.equal(await reference(terse), palette, `${terse} renders the same bytes`);
+	const astronomy = await reference("Now the astronomy meteor observations.");
+	assert.match(astronomy, /Astronomy meteor/);
+	assert.doesNotMatch(astronomy, /Palette/);
+	assert.equal(await reference("ok"), astronomy, "the carried request is the latest one that matched");
+	await m.handlers.get("session_tree")?.({}, ctx);
+	assert.equal(await reference("ok"), unselected, "another branch starts without a carried request");
 });
 
 test("PI_PERSONA_LEG marks a delegated leg — the mind withholds its write tools", () => {

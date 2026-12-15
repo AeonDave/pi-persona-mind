@@ -28,6 +28,27 @@ test("session injection ranks the current task and shares a bounded token estima
 	assert.equal((block.match(/<\/session-notes>/g) ?? []).length, 1);
 });
 
+test("old session objectives cannot crowd out a current task match, and omission counts include filtered notes", () => {
+	const f = fixture();
+	for (let i = 0; i < 5; i++) f.notes.remember(f.ctx, { kind: "objective", text: `Former goal ${i} ${"other ".repeat(24)}` });
+	f.notes.remember(f.ctx, { kind: "note", text: "Saffron rollbacks retain the handle." });
+	f.notes.remember(f.ctx, { kind: "note", text: "Newest checkpoint." });
+	const block = f.notes.injection(f.ctx, { query: "saffron", maxTokens: 300 });
+	assert.match(block, /Saffron/);
+	assert.match(block, /Newest checkpoint/);
+	assert.doesNotMatch(block, /Former goal/);
+	assert.match(block, /5 more notes omitted/);
+	assert.equal(f.notes.recall(f.ctx, { query: "Former goal", max: 8 }).hits.length, 5);
+});
+
+test("a relevant session objective wins an equal score without overriding stronger matches", () => {
+	const f = fixture();
+	f.notes.remember(f.ctx, { kind: "objective", text: "Saffron target " + "x".repeat(680) });
+	f.notes.remember(f.ctx, { kind: "note", text: "Saffron latest evidence " + "y".repeat(670) });
+	assert.match(f.notes.injection(f.ctx, { query: "saffron" }), /Saffron target/);
+	assert.match(f.notes.injection(f.ctx, { query: "saffron evidence" }), /Saffron latest/);
+});
+
 test("session recall uses canonical lexical/path ranking and preserves native recency ties and source lookup", () => {
 	const f = fixture();
 	const older = f.notes.remember(f.ctx, { kind: "note", text: "Use rollback for database changes.", source: "deployment journal" });
@@ -52,7 +73,9 @@ test("branch order and source search agree between session recall and the prompt
 	assert.ok(first.ok && next.ok);
 	for (const [query, expected] of [["decision", next.entry.id], ["journal", first.entry.id]] as const) {
 		assert.equal(f.notes.recall(f.ctx, { query, max: 1 }).hits[0]?.id, expected);
-		assert.equal(f.notes.injection(f.ctx, { query }).match(/session:[a-f0-9-]+/)?.[0], expected);
+		// The prompt lists the selected notes in native branch order whatever the query or the clock,
+		// so an unchanged selection renders the same bytes.
+		assert.deepEqual(f.notes.injection(f.ctx, { query }).match(/session:[a-f0-9-]+/g), [first.entry.id, next.entry.id]);
 	}
 });
 
@@ -190,4 +213,36 @@ test("session injection is bounded and cannot be closed by stored markup", () =>
 	assert.ok(injected.length < 6_500);
 	assert.equal(injected.split("</session-notes>").length, 2, "only the real closing fence is emitted");
 	assert.match(injected, /more notes omitted/);
+});
+
+test("standing session rules stay in context for any request; a past goal stands in only when nothing matches", () => {
+	const f = fixture();
+	const save = (kind: "preference" | "invariant" | "convention" | "objective" | "note" | "gotcha", text: string) => assert.ok(f.notes.remember(f.ctx, { kind, text }).ok);
+	save("objective", "Port the exporter to streaming writes.");
+	save("preference", "Rispondi sempre in italiano.");
+	save("invariant", "Never touch the vendor directory.");
+	save("convention", "Use pnpm, not npm.");
+	save("gotcha", "The saffron fixture needs a UTC clock.");
+	save("note", "Layout sketches live in the drawing folder.");
+	save("note", "Latest checkpoint: parser green.");
+	const live = (query: string, fallbackQuery?: string) => f.notes.injection(f.ctx, { query, ...(fallbackQuery === undefined ? {} : { fallbackQuery }) });
+	for (const query of ["write a haiku about autumn", "now fix the saffron fixture", "ok", "продолжай", ""]) {
+		const block = live(query);
+		for (const rule of ["Rispondi sempre in italiano", "Never touch the vendor directory", "Use pnpm, not npm", "Latest checkpoint"]) assert.ok(block.includes(rule), `${rule} for ${query}`);
+		assert.ok(!block.includes("Layout sketches"), "an ordinary note still needs its subject");
+	}
+	const terse = live("ok");
+	assert.match(terse, /Port the exporter/, "with nothing to match, the branch's latest goal is the task");
+	assert.ok(!terse.includes("saffron fixture"));
+	assert.match(terse, /2 more notes omitted/);
+	const topical = live("now fix the saffron fixture");
+	assert.match(topical, /saffron fixture needs a UTC clock/);
+	assert.ok(!topical.includes("Port the exporter"), "a request with its own subject does not drag the old goal along");
+	assert.equal(live("ok", "now fix the saffron fixture"), topical, "a terse turn keeps the last matching request's notes");
+	assert.equal(live("ok", "write a haiku"), terse, "a carried request that matches nothing changes nothing");
+	let matched = 0;
+	f.notes.injection(f.ctx, { query: "saffron", onTopical: () => { matched++; } });
+	f.notes.injection(f.ctx, { query: "ok", fallbackQuery: "saffron", onTopical: () => { matched++; } });
+	assert.equal(matched, 1, "only a request that matches by itself is carried forward");
+	assert.match(f.notes.injection(f.ctx), /Layout sketches/, "a preview without a query still lists every note");
 });

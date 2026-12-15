@@ -446,7 +446,11 @@ test("remember refuses supersedes outside its destination without changing eithe
 		const before = await readFile(oldPath, "utf8");
 		const result = await mind.remember({ term: "long", scope: "project", kind: "note", text: "Project uses Node 22", supersedes: old.entry.id });
 		assert.equal(result.ok, false, "a replacement must not leave its named old fact active elsewhere");
-		if (!result.ok) assert.match(result.reason, /supersedes.*outside.*destination/i);
+		if (!result.ok) {
+			const holder = source === "short" ? "term=short" : `term=long scope=${source}`;
+			assert.ok(result.reason.includes(`stored under ${holder}, not under term=long scope=project`), result.reason);
+			assert.match(result.reason, /a save never deletes a fact in another tier[\s\S]+save without supersedes/);
+		}
 		assert.equal(await readFile(oldPath, "utf8"), before);
 		assert.equal(existsSync(scope.paths.projectLtm), false, "the refused replacement must not create its destination");
 		assert.deepEqual((await mind.recall("Node", "both", 10)).hits.map((entry) => entry.text), ["Project uses Node 20"]);

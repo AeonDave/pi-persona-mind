@@ -396,8 +396,18 @@ try {
 		mustContain(betaPrompt, "persona-mind", "beta native prompt");
 		mustContain(betaPrompt, "Shared convention: the stable local fixture", "beta native prompt");
 		mustOmit(betaPrompt, "Alpha-private convention", "beta native prompt");
-		mustContain(betaPrompt, "Alpha STM marker", "beta native prompt (project-scoped STM positive control)");
-		mustContain(betaPrompt, "copper lantern", "beta native prompt (native active-branch session note survives persona switch)");
+		mustOmit(betaPrompt, "Alpha STM marker", "unrelated older working memory");
+		mustContain(betaPrompt, "copper lantern", "the newest active branch note survives the persona switch");
+
+		// Visibility is not relevance: ask for the two controls without supplying their values.
+		fauxModel.setResponses([call("beta-relevant", "Checked the workspace and session references.")]);
+		await session.prompt("What is the workspace review status and staging badge?", { source: "interactive" });
+		await session.waitForIdle();
+		assert.equal(observed.at(-1)?.label, "beta-relevant");
+		const relevant = observed.at(-1)?.text ?? "";
+		mustContain(relevant, "Alpha STM marker", "beta native prompt (project-scoped STM positive control)");
+		mustContain(relevant, "copper lantern", "beta native prompt (native active-branch session note survives persona switch)");
+		mustOmit(relevant, "Alpha-private convention", "beta cannot retrieve the previous owner's private memory");
 
 		// Switch back to alpha for the in-process child. The actual child loader reads the same
 		// isolated settings.json, and the dedicated leg marker should make Mind inject only LTM.
@@ -494,6 +504,19 @@ try {
 		const changedMemory = await delegateTurn("changed-memory", { resume: resumedRunId, task: "Confirm the status of the original fixture." });
 		mustContain(changedMemory.supervisorContext, changedObjective, "supervisor prompt after objective update");
 		assert.match(changedMemory.output, /worker session contract changed/i);
+
+		// The refused attempt did not earn a new turn. Restore only our own fixture
+		// memory and prove the prior successful run ID is still usable end to end.
+		const removed = await runTool("memory", { action: "forget", scope: "persona", id: savedObjective.result.details.id });
+		assert.equal(removed.result?.details?.ok, true);
+		const restored = await delegateTurn("memory-restored", { resume: resumedRunId, task: "Verify the original convention again." }, "Original convention restored.");
+		assertWorkerPrompt(restored.workerContext, "memory-restored");
+		mustOmit(restored.supervisorContext, changedObjective, "supervisor reference after removal");
+		const history = JSON.stringify(restored.workerContext.messages);
+		for (const expected of [firstTask, firstReply, resumedTask, resumedReply]) mustContain(history, expected, "recovered worker conversation");
+		for (const absent of [changedObjective, "Check the updated fixture instructions.", "Confirm the status of the original fixture."]) {
+			mustOmit(history, absent, "a rejected first start must not remain in the worker transcript");
+		}
 	}
 
 	assert.equal(existsSync(unusedAliasDir), false, "Persona and Mind must keep writes in the selected Pi profile");
@@ -517,11 +540,13 @@ try {
 			magiScopeUnchanged: true,
 			mindSettingsContributor: true,
 			alphaBetaIsolationAndSharedLtm: true,
+			selectiveWorkingAndBranchContext: true,
 			liveOwnerWithPersistenceOff: true,
 			delegatedLeanMind: true,
 			delegatedSelectedSkillBody: true,
 			delegatedSavedWorkerContinuation: true,
 			changedSkillAndMemoryRefusedBeforeWorkerRequest: true,
+			resumedAfterMemoryRestored: true,
 			workerMindWriteTools: false,
 		} : {}),
 	};

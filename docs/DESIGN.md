@@ -69,6 +69,18 @@ an empty source or empty `derivedFrom` list is treated as omitted, not as a requ
 in another tier is refused before writing; moving a fact and replacing one are separate operations.
 derivedFrom stores bounded IDs. Optimizer before images provide
 bounded recoverability; ordinary supersession/forget are not a temporal database or unlimited undo.
+Save guidance picks the narrowest fitting destination. The same repository across personas means
+project; clarify before widening. Tags are stable aliases or paths absent from the text (changing a
+tag changes the id). A `ttlHours` on a long, persona or shared save suggests `short` with the same
+ttl. Save and promote receipts state who can see the fact and when it expires; in the home directory,
+which is not a repository, they say that a project fact answers recall only and is not added to
+context. Saved facts are written in English, with quoted text, names and paths verbatim, whatever
+language the conversation uses: one storage language keeps tags, recall queries and the standing
+rules consistent across projects. Nothing enforces it, and an automatic capture keeps the user's own
+words. A prompt in another language than the stored facts cannot select among them and gets the
+unselected block (see below). A save that
+names a `supersedes` id stored in another tier is refused with that tier's address: a narrower or
+wider save never deletes a fact other projects or personas still read.
 Every long-term `remember` requires an explicit destination: project LTM, persona LTM, or shared LTM;
 there is no implicit persona destination. Short-term memory remains project-scoped by default. Promotion
 defaults to project LTM and requires an owned live STM source; persona/shared promotion destinations
@@ -116,8 +128,10 @@ bodies in Pi's skills section and verify both inputs when the worker resumes. Pi
 worker's memory excerpts in its native system messages when the worker transcript is saved.
 For a persisted worker with one valid Persona v1 contract on the active branch, lean memory ranking
 uses the first user turn after that contract. Labels such as `today` and `1d` in the worker's lean
-memory refer to that launch turn's timestamp. Mind reads current durable memory for each turn, and
-Persona checks the resulting prompt against the saved contract.
+memory refer to the start of the worker session when that header time is valid, else to that turn's
+timestamp. Preparation and the contract's first message therefore use the same instant. A v1
+resume uses the original task as its query, deliberately, to keep the contract stable. Mind reads
+current durable memory for each turn, and Persona checks the resulting prompt against the saved contract.
 
 After upgrading from 0.9.5, a worker saved with memory in a full-prompt override can report
 `prompt configuration` on resume. Start a fresh delegation with the same brief and skills in that case.
@@ -146,9 +160,16 @@ An identical automatic capture reuses the active note when kind, text and source
 It consumes no additional note or history slot and produces no new notification. After a
 branch-local forget, the user can capture it again. Explicit writes keep their own provenance.
 Injection is reference data, escaped and bounded to a 600-token planning estimate (UTF-8 bytes / 3)
-with excerpts of at most 700 characters. It shares the total memory budget. Current task matching
-precedes recency, with objective priority. Ties use branch order even if the system clock moves
-backwards. Omitted entries and clipping are disclosed. Explicit read returns the whole note.
+with excerpts of at most 700 characters. It shares the total memory budget. With a query, a note
+enters when it matches the topic, when it is the branch's latest note, or when it is a standing rule
+(invariant, preference or convention): an automatic capture exists only here, and a prompt in
+another language never matches it by topic. Standing rules take the budget first. A past objective
+needs a topic match; only when nothing matches at all does the branch's latest objective stand in
+for the task. A request that matches no note reuses the last request that did (see the carried
+request below). On equal score an objective wins the budget, then branch order, even if the system
+clock moves backwards. Selected notes are listed in branch order, so an unchanged selection renders
+the same bytes. The omitted count includes filtered notes. Clipping is disclosed. Explicit read
+returns the whole note.
 An in-memory session is not advertised as restart-durable.
 
 The supervisor gets one request-local, labelled memory reference. Pi converts it to user-role
@@ -157,7 +178,12 @@ starting input. Mind locates that input again after other context handlers filte
 matching custom messages by type and content. A Persona switch invalidates the stored projection while keeping its turn anchor.
 On the next request, Mind builds the reference from the current owner's stores and active-branch
 notes. If Pi compacts inside the run, Mind refreshes the same data and places the result before the
-native summary. This preserves changes made by tools since the run began. Mind adds no reference to
+native summary. This preserves changes made by tools since the run began.
+`ReferencePrefix` may keep the reference at the position it held before the previous user message,
+but only when the reference text is identical (sha256), that message is still at the same index with
+the same timestamp and content (text only; an image disables reuse) and the owner is current. Any
+change places it before the new trigger. Compaction, tree navigation, owner revocation, a scope
+change and a session reset clear it. This is a placement hint, not a cache-hit guarantee. Mind adds no reference to
 the session log or summary prompt. Mind also checks the accepting owner and branch when a tool
 finishes, withholding stale results even if the original persona was selected again.
 The worker retains its separate lean system-prompt contract and selected skills. Explicit
@@ -246,6 +272,42 @@ record content or claiming rollback.
 
 Bare `/mind optimize` (and `/mind optimize all`) launches one bounded real Persona-hosted LLM review for each currently allowed nonshared target, sequentially, at most three workers; home allows only persona. A named `/mind optimize project|project-long|persona` remains one target. Each worker uses the exact session model and existing worker admission, prompt, strict JSON validation, provenance, preview, CAS apply and durable receipt pipeline. Explicit requests bypass automatic dirty/token/cooldown/auto-off gates but honor current owner, idle/busy, single-flight and safety checks. The command returns after scheduler acceptance, before store inspection or worker admission; the default toast lists allowed targets and says one bounded window per tier will run sequentially. Completion is displayed as ordinary target-qualified Mind result cards, without a separate activity row. Each tier inspects only one bounded page/window; no-input results show target-local counts, page coverage and a typed reason (invalid input, empty/exhausted page, no safe/owned facts, a single short fact, or insufficient full-record budget), followed by the explicit statement that no worker started and no memory changed. An empty page is not a claim that the whole target is empty. A completed worker returning no operations is a reviewed no-op, not a skipped tier. Skipped tiers and reviewed no-ops allow the batch to continue; cancellation, owner change, failed/refused/uncertain workers or writes stop later tiers. A terminal explicit batch report names the accepting/current target and, when any remain, prominently lists the exact tiers not yet examined; earlier skipped, reviewed, or applied tiers are not called unreviewed. Stale lifecycle work emits no report. Worker refusal/failure diagnostics include run ID, model/thinking, and a retained result reference when available, but never echo malformed worker output or source records; the reference lets the operator inspect the archived result. Strict parent parsing and source/provenance validation remain unchanged. Persona 1.17.6 can make one bounded retry after syntactically invalid JSON, within the same tracked worker and original deadline. Mind still validates the returned proposal independently; its v1 companion contract does not require this optional retry. Reports are target-qualified in batch mode. Interrupted/stale work cannot apply, emit stale reports or schedule a manual retry. Shared is explicitly refused for LLM review and points to `/mind optimize inspect shared` plus manual review. Read-only inspection is `/mind optimize inspect [target]`; inspect/history defaults are unchanged.
 
+Both worker-driven paths (automatic and explicit) share one wording check, `consolidationRisks`.
+It uses no word list and folds nothing, so it behaves the same in every language and script. The
+host applies an operation by itself in one case only: the replacement is one of the operation's
+records, unchanged; every other record of the operation is restated in it in full, as whole
+adjacent sentences in the same order; and no other record of the operation was stated later than
+it. The other records are then dropped. Nothing is reworded, joined, reordered or moved next to
+other text. Text is compared exactly: case, symbols, question and exclamation marks, identifiers,
+versions, paths and flags all count. Only spacing, line breaks and a sentence's final period are
+presentation. One record alone is rewritten only when it states its whole text two or more times
+and the replacement states it once.
+
+The date condition exists because containing a text is not asserting it. "Not allowed in this
+repo:" followed by a line holds that line in full and reverses it, in any language. When the
+containing record is the later statement, dropping the earlier one is safe either way: if they
+agree nothing is lost, and if they disagree the later word stays. The opposite direction would
+delete the newest statement, so it is withheld, and such a pair starts no automatic review.
+
+Each operation is judged alone: verified ones apply, the others leave their records unchanged. An
+automatic review discards those quietly. An explicit one lists them as suggestions with their source
+IDs and proposed text; the user accepts one by asking the agent to consolidate those records through
+the memory tool's staged `optimize` path, which shows the exact replacement first. A replacement
+that is its latest source, unchanged, keeps that source's `recordedAt`, `lastSeenAt` and expiry:
+only the older records are dropped. Any other replacement keeps its sources' earliest
+`recordedAt` and latest `lastSeenAt`, since maintenance is not a new statement of the fact. The
+prompt asks the worker to review old records too: age alone does not show obsolescence. Correcting
+a single stale fact needs `/mind review` with evidence.
+
+This is a wording check, not a proof of meaning, and it is deliberately narrow. On the
+[review corpus](https://github.com/AeonDave/pi-persona-mind/blob/main/docs/reviews/2026-12-15-adaptive-mind/consolidation.mts)
+it applies 12 of 12 restated records, none of 33 meaning-changing merges and none of 8 merges that
+would drop a later statement. It also withholds all 12 natural rewordings of near-duplicates and
+every merge of records that only share a sentence. Worker-driven consolidation removes restated
+records; it does not paraphrase or join. The kept record takes the union of its sources' tags. The
+accepted shape needs no model to compute, so a host-side pass could replace the worker for it; that
+is not built.
+
 The manual workflow is inspect → stage exact replacements → apply plan ID. An omitted replacement tag
 list inherits the normalized union from selected sources; an explicit empty list clears tags. Lexical
 rules never approve semantic changes. Learned decay rates, recall counters and age-based LTM deletion
@@ -265,7 +327,8 @@ persisted source IDs; ambiguous/overlapping IDs, unsafe content, mixed ownership
 expired sources, malformed stores and provenance overflow refuse the plan.
 
 A replacement keeps earliest recording time, all bounded source origins and lineage. Project replacements
-keep the earliest source expiry; consolidation cannot revive or extend stale working context.
+keep the earliest source expiry; consolidation cannot revive or extend stale working context. The one
+exception is a replacement that is its latest source, unchanged: it keeps that record's own dates.
 Unselected entries are preserved. No capacity-enforcing truncation is allowed.
 
 At most four plans per session/scope owner, ten-minute lifetime. Preview is immutable to callers.
@@ -355,7 +418,12 @@ session model is the only allowed selection: no alternate provider/model or fall
 no arbitrary tools, a 180-second deadline, and at most 12 full source records within 24,000 JSON
 characters, with explicit IDs and provenance. Selection normally reserves the newest eligible
 record. If it would crowd out the next full record or separate a same-kind pair that fits without
-it, that window gives the older records priority. Selection rotates within and across pages.
+it, that window gives the older records priority. In automatic review only, the first window of the
+first page also samples one pair of which one record restates the other among the 12 oldest eligible
+records beyond that page (newest excluded). The store fingerprint picks which pair, so one snapshot always samples
+the same one and a pair left unmerged does not return with every session. It reserves two slots and
+yields if it would displace the newest record, the first normal record or that record's compatible
+companion. Old records are thus covered by rotation over time. Selection rotates within and across pages.
 Each tier keeps the current page's
 ordered IDs in memory (up to 100). The next page follows a recording-time and ID boundary, so new
 writes and changes to last-seen time cannot push older facts continually out of reach. The next
@@ -368,8 +436,10 @@ operations and at most 12 source IDs per operation, never direct storage writes.
 requires at least two compatible supplied source IDs in every operation. A proposal containing a
 single-record rewrite is not staged or applied automatically; the completed attempt is settled without
 an automatic retry loop. Single-record correction remains available through explicit workflows. A
-selected automatic window with no same-kind pair starts no worker and consumes no actual-attempt
-allowance. A merge count alone still does not establish semantic truth; conflicting conclusions must
+selected automatic window in which no record restates an earlier one of the same kind and owner
+starts no worker and consumes no actual-attempt allowance: similar words alone cannot produce an
+operation the wording check accepts, so they do not buy a model call. The window is marked reviewed
+until its records change, and a page lists its restated pairs first so both halves share a window. A merge count alone still does not establish semantic truth; conflicting conclusions must
 not be adjudicated by the background reviewer.
 
 A foreground settle observed while cancelled work finishes still counts toward the next eligible
@@ -469,9 +539,21 @@ notices; accepted notes stay with the original native owner and are never copied
 Asynchronous status reads use that same owner guard: results and failures from a previous owner
 cannot replace the current owner's counts or display a stale storage warning after shutdown.
 
-Ranking is local and lexical. Exact words, tags and paths outrank weaker identifier or accent
-matches. Common Italian function words are discounted in prose, keeping standalone terms and
-uppercase acronyms searchable. Negations and exceptions remain signals. For turns longer than
+Ranking is local and lexical, not semantic. Exact words, tags and paths outrank weaker identifier, accent
+and word-ending matches. The word-ending bridge finds inflected forms of one word (test/tests,
+миграция/миграции) in Latin, Cyrillic, Greek, Armenian and Georgian text, with no per-language word
+list. No length rule tells an inflection from another word (model/mode), so a bridged word never
+selects a fact for automatic context. In an explicit recall it ranks below every exact match and can
+list an unrelated row last. A word written with combining marks (Devanagari, Arabic or Hebrew
+pointing) is one token, and such scripts match whole words only. Chinese, Japanese and Korean match
+by character pairs. Thai, Lao, Khmer and Burmese are written without spaces: their text splits at
+combining marks, so a query matches a clause through shared fragments, imprecisely.
+A word that more than half of a store of eight or more records repeats counts half, in any
+language, so a rarer word of the request ranks its rows first. This orders rows and hides none: the
+shared word is sometimes the subject. English stop words are skipped, and common Italian function
+words are skipped in a prompt that uses two or more of them; standalone terms and uppercase
+acronyms stay searchable. Negations and exceptions remain signals but select nothing alone, in
+the text or in a tag. For turns longer than
 1,024 characters Mind scores the first and last 512, dropping split tokens at the cuts. A clue
 only in the middle or a paraphrase without matching terms may require a targeted recall.
 Working facts carry UTC deadlines in the prepared reference and in recall. Shared identity facts
@@ -481,8 +563,58 @@ of a fact takes a slot. Recall still lists every visible location.
 Normal injection uses entry caps (8 persona/shared LTM, 4 project LTM, 5 STM, 6 backlog), plus a
 combined 2,400-token planning estimate across all memory blocks, including session notes (up to 600),
 wrappers and omission notices. The estimate is UTF-8 bytes / 3, not a provider tokenizer or billing
-guarantee. Whole excerpts are admitted, with bounded objective/invariant priority; they never bypass
-the cap. Full reads are
+guarantee. Whole excerpts are admitted; they never bypass the token estimate. When a request selects
+by subject, the entry caps bound the topic matches and the continuity rows; the standing core and
+the later facts described below have their own allowance and only the token estimate bounds them.
+The 2,400 budget is a ceiling, not a fill target.
+
+A live request selects by subject when it matches a stored one: exact or normalized text, tag or
+path. Negation or exception words never suffice alone, and neither does a single digit unless it is
+the whole query. The block then holds the matches and three kinds of row that do not depend on the query:
+
+- **Standing core.** Per owner group (the persona's own facts, shared facts, durable project facts,
+  working facts): the three newest invariants, two newest preferences and newest convention. They
+  take no slot from the topic matches, and shared rules have their own allowance, so newer persona
+  rules cannot evict them. Invariants take the token budget first. The newest identity objective
+  stands while it was restated within 14 days; an older one needs a topic match.
+- **Continuity.** A working fact within six hours of expiry, and each tier's latest write from today.
+- **Later facts**, described below.
+
+A request that matches nothing is handled in one of two ways:
+
+- **Carried request.** A short reply ("ok", "procedi") or a follow-up in the store's language
+  reuses the last request of this branch that matched. Only a request that matches by itself
+  replaces it. Session notes and stored memory each decide this for their own block. A session
+  start or resume, branch navigation and an owner or scope change clear it; compaction does not.
+- **Unselected block.** With nothing carried, or when the request cannot be read against the
+  store, every tier is listed by kind and recency within its entry cap, as in the preview and as
+  before this selection existed. Rules come first in that order. An objective nobody restated for
+  14 days stays out. A request is unreadable when it has three or more words (ASCII words of one or
+  two letters aside) and none occurs in any stored fact: typically a prompt in another language
+  than the facts. Selecting there would hide every fact that is not a rule, so nothing is selected.
+  All such requests render the same bytes.
+
+The preview without a query and explicit recall are unchanged. A delegated worker runs one task:
+its block holds the matches first, then standing rules, all within the entry cap, and a task that
+matches nothing gets the unselected block like any other request.
+
+A matched fact also brings the later fact that may correct it. For up to four of the best matches,
+the same ranker looks among newer records of every tier for one on the matched fact's own subject
+and admits the best: one per match, two in total, outside the entry cap and with the match's claim
+on the token budget. "The dev server listens on port 8080" then arrives with "local HTTP port moved
+to 9090". One shared word is a subject only while few records use it: the later fact must share two
+of the matched fact's words, a tag, a path, or one word that at most three records of the store
+contain. Rows already shown as standing rules are skipped. The pairing is lexical: a correction that
+shares no word with the fact it corrects is not found, and an unrelated newer fact that shares a
+rare word can be. Saving a correction with `supersedes` replaces the old fact instead. The
+reference note tells the model to prefer the newer entry and the narrower scope (working, then
+project, then persona, then shared). Identical copies across tiers still take one slot; differently
+worded duplicates are not detected.
+
+Selected rows are listed by kind and recency, and backlog items by urgency and stored order, never
+by match score. Two requests that select the same records render the same bytes, which the
+reference placement below needs. A backlog item enters
+when taken, due or on topic. Anything left out remains available through `memory recall`. Full reads are
 explicit; no whole worker report is inserted as a memory merely because it exists. Scanner checks
 run on admission and resurfacing, including new full-read source/tags. Scanning/fencing mitigates
 unsafe content but cannot prove semantic truth or provide a security boundary against same-process code.
@@ -639,6 +771,9 @@ invalid inputs and concurrent apply. Installed-host/package qualification comple
 The [post-release source audit](https://github.com/AeonDave/pi-persona-mind/blob/main/docs/reviews/2026-11-12-post-release-audit.md)
 records the qualified snapshots, large-store checks, concurrent-writer stress tests and real-provider
 smokes, with their evidence and platform limits.
+
+The [adaptive Mind review](https://github.com/AeonDave/pi-persona-mind/tree/main/docs/reviews/2026-12-15-adaptive-mind)
+holds the selection, consolidation and cache measurements for query-driven injection, with replay commands.
 
 Passing these checks proves tested behavior, not perfect memory, semantic compression quality, external
 provider authentication or every operating system. CI provides separate Windows/Linux/macOS evidence.

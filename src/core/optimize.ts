@@ -66,6 +66,11 @@ export function optimizeCandidates(entries: readonly MemoryEntry[]): OptimizeCan
 	return candidates.sort((a, b) => b.similarity - a.similarity || a.leftId.localeCompare(b.leftId) || a.rightId.localeCompare(b.rightId)).slice(0, MAX_OPTIMIZE_CANDIDATES);
 }
 
+/** Text as compared by consolidation: Unicode-composed, with whitespace runs as one space. */
+export function flatText(text: string): string {
+	return text.normalize("NFC").replace(/\s+/gu, " ").trim();
+}
+
 /** Build a reviewed replacement set without mutation. Unselected entries are never upsert targets. */
 export function planConsolidation(entries: readonly MemoryEntry[], operations: readonly OptimizeOperation[], target: OptimizeTarget, persona: string, now: number): { ok: true; changes: OptimizeChange[]; entries: MemoryEntry[] } | OptimizeFailure {
 	if (!Array.isArray(operations) || operations.length < 1 || operations.length > MAX_OPTIMIZE_OPERATIONS) {
@@ -100,10 +105,18 @@ export function planConsolidation(entries: readonly MemoryEntry[], operations: r
 		if (after.tags.length > MAX_MEMORY_TAGS || after.tags.some((tag) => tag.length > MAX_MEMORY_TAG_CHARS)) return { ok: false, reason: "combined replacement tags exceed memory bounds; provide explicit tags or split the operation" };
 		const marker = before[0]!.persona;
 		if (marker !== undefined) after.persona = marker;
-		after.recordedAt = before.reduce((earliest, entry) => Date.parse(entry.recordedAt) < Date.parse(earliest) ? entry.recordedAt : earliest, before[0]!.recordedAt);
+		// A replacement that is the most recently stated source, unchanged, only drops the others:
+		// that record keeps its own dates, as if the older ones had been deleted.
+		const wording = flatText(operation.text);
+		const latest = before.reduce((newest, entry) => Date.parse(entry.lastSeenAt) > Date.parse(newest.lastSeenAt) ? entry : newest);
+		const kept = before.length < 2 ? undefined : before.find((entry) => entry.lastSeenAt === latest.lastSeenAt && flatText(entry.text) === wording);
+		after.recordedAt = kept?.recordedAt ?? before.reduce((earliest, entry) => Date.parse(entry.recordedAt) < Date.parse(earliest) ? entry.recordedAt : earliest, before[0]!.recordedAt);
+		// Maintenance is not a new statement of the fact: keep its sources' latest one, so a merged
+		// old record does not pose as today's write in recency ordering or injection.
+		after.lastSeenAt = before.reduce((latest, entry) => Date.parse(entry.lastSeenAt) > Date.parse(latest) ? entry.lastSeenAt : latest, before[0]!.lastSeenAt);
 		if (target === "project") {
 			if (before.some((entry) => entry.expiresAt === undefined)) return { ok: false, reason: "project source lacks expiry" };
-			after.expiresAt = before.reduce((earliest, entry) => Date.parse(entry.expiresAt!) < Date.parse(earliest) ? entry.expiresAt! : earliest, before[0]!.expiresAt!);
+			after.expiresAt = kept?.expiresAt ?? before.reduce((earliest, entry) => Date.parse(entry.expiresAt!) < Date.parse(earliest) ? entry.expiresAt! : earliest, before[0]!.expiresAt!);
 		}
 		const lineage = [...new Set(before.flatMap((entry) => [entry.id, ...(entry.derivedFrom ?? []), ...(entry.supersedes ? [entry.supersedes] : [])]))].filter((id) => id !== after.id);
 		if (lineage.length > MAX_MEMORY_DERIVED_IDS) return { ok: false, reason: `consolidation provenance exceeds ${MAX_MEMORY_DERIVED_IDS} IDs; split the operation` };

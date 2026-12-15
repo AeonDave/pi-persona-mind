@@ -14,6 +14,42 @@ import { runtimeHarness } from "./setup/pi-runtime.ts";
 const isReference = (message: Message) => message.role === "user" && Array.isArray(message.content)
   && message.content[0]?.type === "text" && message.content[0].text.startsWith("[Mind reference data");
 
+test("unchanged Mind input keeps the prior request prefix, but replacement reanchors without replaying the old fact", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "mind-stable-reference-"));
+  const build = t.mock.method(MindService.prototype, "buildInjection");
+  const requests: Message[][] = [];
+  let h: Awaited<ReturnType<typeof runtimeHarness>> | undefined;
+  try {
+    h = await runtimeHarness(root, createExtension);
+    await h.bind();
+    const mind = new MindService(resolveScope(h.agentDir, h.cwd, { persona: null }));
+    const saved = await mind.remember({ term: "long", scope: "project", kind: "invariant", text: "Glacier origin is indigo." });
+    assert.ok(saved.ok);
+    for (const prompt of ["Glacier summary", "Glacier risks", "Glacier details", "Glacier correction"]) {
+      if (prompt === "Glacier correction") {
+        assert.ok((await mind.remember({ term: "long", scope: "project", kind: "invariant",
+          text: "Glacier origin is ochre.", supersedes: saved.entry.id })).ok);
+      }
+      h.faux.setResponses([(ctx) => {
+        requests.push(structuredClone(ctx.messages));
+        return fauxAssistantMessage("Acknowledged.");
+      }]);
+      await h.session.prompt(prompt);
+    }
+    assert.equal(build.mock.callCount(), 4, "every prompt reranks current stores, even on a prefix hit");
+    for (const request of requests) assert.equal(request.filter(isReference).length, 1);
+    const [first, second, third, changed] = requests;
+    assert.ok(first && second && third && changed);
+    assert.match(JSON.stringify(first.filter(isReference)), /indigo/);
+    assert.ok(JSON.stringify(second.slice(0, first.length)) === JSON.stringify(first), "first SDK request remains a prefix");
+    assert.deepEqual(third.slice(0, second.length), second);
+    assert.doesNotMatch(JSON.stringify(changed), /indigo/);
+    assert.match(JSON.stringify(changed.filter(isReference)), /ochre/);
+    assert.match(JSON.stringify(changed[changed.findIndex(isReference) + 1]), /Glacier correction/);
+    assert.doesNotMatch(JSON.stringify(h.session.sessionManager.getBranch()), /indigo|ochre/);
+  } finally { await h?.dispose(); await rm(root, { recursive: true, force: true }); }
+});
+
 test("reference stays before the accepting trigger across tool calls and moves after prior history on the next prompt", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "mind-request-prefix-"));
   const requests: Message[][] = [];

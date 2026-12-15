@@ -3,7 +3,7 @@ import { test } from "node:test";
 
 import { renderMind } from "../src/core/inject.ts";
 import { makeMemory, recall } from "../src/core/memory.ts";
-import { rankMemoryEntries, rankRetrievalEntries } from "../src/core/retrieval.ts";
+import { lexicalWords, rankMemoryEntries, rankRetrievalEntries } from "../src/core/retrieval.ts";
 
 const NOW = Date.parse("2026-10-25T00:00:00.000Z");
 const HOUR = 3_600_000;
@@ -278,4 +278,112 @@ test("synthetic lexical retrieval fixtures score 4/4 top-one without claiming se
 	const topOneRate = hits / cases.length;
 	assert.equal(hits, 4);
 	assert.equal(topOneRate, 1);
+});
+
+test("a word ending refines the order of a recall and never selects a fact for automatic context", () => {
+	const topic = (query: string, text: string, tags: string[] = []) => rankRetrievalEntries([{ text, tags }], query)[0]!;
+	// Inflected forms in any single alphabetic script are found by recall, below an exact match.
+	for (const [query, text] of [
+		["why does the deployment fail", "Deploy is blocked by DNS."],
+		["миграции", "Миграция выполняется ночью."],
+		["controlla le migrazioni", "La migrazione gira di notte."],
+		["überprüfe alle Migrationen", "Die Migration läuft nachts."],
+		["έλεγξε τις υπηρεσίες", "Η υπηρεσία τρέχει τη νύχτα."],
+	] as const) {
+		const row = topic(query, text);
+		assert.ok(row.score > 0 && row.score < 3, query);
+		assert.equal(row.hasTopic, false, query);
+	}
+	assert.deepEqual([topic("tests", "Nightly run.", ["test"]).score, topic("tests", "Nightly run.", ["test"]).hasTopic], [0.4, false]);
+	// No length rule tells an inflection from another word, so none of these may bring a fact into context.
+	for (const [query, text] of [
+		["which model is best here?", "Prompt mode stays nudge-only."],
+		["fix the import order", "Important: never push to main."],
+		["update the contract", "Keep the contrast ratio above 4.5."],
+		["context window size", "Store content is UTF-8."],
+		["event bus", "Builds run even on Fridays."],
+		["read the docs", "The service is ready after warmup."],
+		["personal access token", "The persona owns its memory."],
+	] as const) assert.equal(topic(query, text).hasTopic, false, query);
+	// A second word that matches exactly is the subject; the ending only adds to the score.
+	const both = topic("запусти миграции базы", "Миграция базы данных выполняется ночью.");
+	assert.deepEqual([both.hasTopic, both.score], [true, 3.5]);
+	// Near-miss stems, versions, digits and mixed scripts are not bridged at all.
+	for (const [query, text] of [
+		["open the portal", "The dev server listens on port 8080."],
+		["the internal queue", "Polling interval is five seconds."],
+		["тест", "Тестирование отключено."],
+		["release 1.10", "Version 1.100 is unsupported."],
+		// An inflection that moves the stress changes the stem's letters.
+		["τις μεταναστεύσεις", "Η μετανάστευση τρέχει τη νύχτα."],
+		["alphaЖук", "alpha"],
+		["node", "noderesolve is broken"],
+	] as const) assert.equal(topic(query, text).score, 0, query);
+	const [exact, inflected] = rankRetrievalEntries([{ text: "Миграции выполняются ночью." }, { text: "Миграция выполняется ночью." }], "миграции");
+	assert.deepEqual([exact!.entry.text, exact!.hasTopic, inflected!.hasTopic], ["Миграции выполняются ночью.", true, false], "the written form outranks its inflection");
+});
+
+test("a word written with combining marks is one token, not consonant fragments that match unrelated facts", () => {
+	assert.deepEqual(lexicalWords("डेटाबेस माइग्रेशन सर्वर"), ["डेटाबेस", "माइग्रेशन", "सर्वर"]);
+	assert.deepEqual(lexicalWords("الملف مُحدَّث"), ["الملف", "مُحدَّث"]);
+	assert.deepEqual(lexicalWords("קוֹבֶץ חדש"), ["קוֹבֶץ", "חדש"]);
+	const rank = (query: string, text: string) => rankRetrievalEntries([{ text }], query)[0]!;
+	assert.deepEqual([rank("डेटाबेस माइग्रेशन", "सर्वर रात में चलता है।").score, rank("डेटाबेस माइग्रेशन", "सर्वर रात में चलता है।").hasTopic], [0, false]);
+	assert.equal(rank("डेटाबेस माइग्रेशन", "डेटाबेस रात में चलता है।").hasTopic, true);
+	assert.equal(rank("مُحدَّث", "الملف مُحدَّث").hasTopic, true);
+	assert.equal(rank("الملف", "السجل قديم").score, 0);
+});
+
+test("a word most of the store repeats ranks below a rarer one and still selects, in any language", () => {
+	const store = (word: string, rest: (i: number) => string) => Array.from({ length: 10 }, (_, i) => ({ text: `${word} ${rest(i)}`, tags: i === 9 ? ["billing"] : [] }));
+	const topical = <T extends { text: string; tags: string[] }>(entries: T[], query: string) => rankRetrievalEntries(entries, query).filter((row) => row.hasTopic).map((row) => row.entry);
+	for (const [word, rare, filler] of [["gateway", "kafka", "node"], ["шлюз", "кафка", "узел"], ["网关服务", "卡夫卡", "节点"]] as const) {
+		const entries = store(word, (i) => i === 3 ? `uses ${rare}` : `${filler} ${i}${i}${i}`);
+		const ranked = rankRetrievalEntries(entries, `${word} ${rare}`);
+		assert.equal(ranked[0]!.entry, entries[3], "the distinctive word ranks its fact first");
+		assert.ok(ranked[0]!.score > ranked[1]!.score);
+		// The shared word is sometimes the subject: it orders, and never hides a row about it.
+		assert.equal(topical(entries, `${word} ${rare}`).length, 10, word);
+		assert.equal(topical(entries, word).length, 10, word);
+		assert.equal(topical(entries, `${word} zzzunmatched`).length, 10, word);
+		assert.ok(rankRetrievalEntries(entries, word).every((row) => row.score > 0), "explicit recall still returns every match");
+	}
+	// A shared word counts half in a store of eight or more, and in full in a smaller one.
+	const half = store("gateway", (i) => `node ${i}${i}${i}`);
+	assert.equal(rankRetrievalEntries(half, "gateway")[0]!.score, 1.5);
+	assert.equal(rankRetrievalEntries(half.slice(0, 7), "gateway")[0]!.score, 3, "a small store has no reliable frequency");
+	assert.deepEqual(rankRetrievalEntries(half, "billing gateway")[0]!.entry.tags, ["billing"], "a tag is deliberate and keeps its weight");
+	// A filler word of the request matches one unrelated row: the rows about the subject stay selected.
+	const deploy = [
+		"Deploy uses fly.io with the staging app.", "Deploy needs the API token from the vault.", "Deploy is blocked on Fridays.", "Deploy logs go to the audit bucket.",
+		"Deploy rollbacks keep two releases.", "Deploy previews expire after a day.", "Deploy hooks run the smoke test.",
+		"Do not commit generated snapshots.", "Windows paths need forward slashes.", "Fixtures use UTC dates.", "Reviews need two approvals.", "Changelog entries are one line.",
+	].map((text) => ({ text, tags: [] as string[] }));
+	for (const query of ["how do I deploy?", "do we deploy today", "deploy"]) assert.deepEqual(topical(deploy, query).filter((entry) => entry.text.startsWith("Deploy")).length, 7, query);
+	// A focused store: most records are about the subject the request names.
+	const billing = [
+		"The billing service retries webhooks three times.", "Billing webhooks arrive out of order under load.", "Billing uses idempotency keys because webhooks repeat.",
+		"The billing dashboard lags webhooks by a minute.", "Billing webhook secrets rotate monthly.", "Billing webhook tests need the stripe mock.",
+		"Never publish secrets.", "The user prefers concise replies.", "The user prefers tabs over spaces.", "Use UTC for dates everywhere.", "Commit messages use the imperative mood.",
+	].map((text) => ({ text, tags: [] as string[] }));
+	assert.equal(topical(billing, "why does billing fail?").length, 6, "every billing fact stays selectable");
+	assert.equal(topical(billing, "why do billing webhooks fail?").length, 6, "the rarer word orders the shared one and hides nothing");
+	assert.deepEqual(rankRetrievalEntries(billing, "why do billing webhooks fail?").slice(0, 4).map((row) => row.entry.text).sort(), billing.slice(0, 4).map((entry) => entry.text).sort());
+	// Scripts written without spaces keep the split at combining marks, so part of a clause can match.
+	const thai = [{ text: "ฐานข้อมูลใช้พอร์ต 5432 บนเครื่องพัฒนา", tags: [] as string[] }, { text: "The release script publishes from dist.", tags: [] as string[] }];
+	assert.deepEqual(topical(thai, "ฐานข้อมูล"), [thai[0]]);
+	assert.deepEqual(lexicalWords("ฐานข้อมูลใช้พอร์ต 5432"), ["ฐานข", "อม", "ลใช", "พอร", "ต", "5432"]);
+	assert.deepEqual(lexicalWords("माइग्रेशन चलाने से पहले"), ["माइग्रेशन", "चलाने", "से", "पहले"], "a spaced script keeps its marks inside the word");
+	// A function-word list never hides a subject: "su" and "ai" are also commands and acronyms.
+	const unix = [{ text: "su is disabled in the sandbox image; use sudo -u instead.", tags: [] as string[] }, { text: "Local models are off by default.", tags: ["ai", "llm"] }, { text: "Reviews need two approvals.", tags: [] as string[] }];
+	assert.deepEqual(topical(unix, "why does su fail here?"), [unix[0]]);
+	assert.deepEqual(topical(unix, "is ai enabled?"), [unix[1]]);
+});
+
+test("a negation, a lone digit or a function word selects nothing through a tag either", () => {
+	const row = (query: string, text: string, tags: string[]) => rankRetrievalEntries([{ text, tags }], query)[0]!;
+	assert.deepEqual([row("no, use pnpm instead", "Force pushes are refused on main.", ["no-force-push"]).hasTopic, row("no, use pnpm instead", "Force pushes are refused on main.", ["no-force-push"]).score > 0], [false, true]);
+	assert.equal(row("fix item 2 in the list", "Release checklist.", ["phase-2"]).hasTopic, false);
+	assert.equal(row("la regola del repo", "Usa sempre pnpm.", ["regola-del-repo"]).hasTopic, true, "the tag's own subject word still counts");
+	assert.equal(row("force push rules", "Force pushes are refused on main.", ["no-force-push"]).hasTopic, true);
 });

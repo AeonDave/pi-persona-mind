@@ -84,8 +84,19 @@ coupled through a versioned local companion handshake to
   at most 12 full source records/24k JSON characters, a 180s deadline and at most 4 strict JSON
   replacement operations/12 source IDs each, then validate/apply through parent-owned
   provenance/freshness/CAS checks. Automatic operations must consolidate at least two compatible
-  supplied sources; single-record rewrites remain explicit-only. A window without a same-kind pair
-  cannot start an automatic model call or consume its first-attempt allowance. Shared memories and
+  supplied sources; single-record rewrites remain explicit-only. A window in which no record restates
+  an earlier same-kind, same-owner record cannot start an automatic model call or consume its
+  first-attempt allowance. A worker operation applies only if `consolidationRisks` verifies that its
+  text is one of its records, unchanged, that every other record is restated in it in full, as whole
+  adjacent sentences, and that no other record was stated later than it (one record alone: its whole
+  text stated several times, reduced to once). Containing a text is not asserting it, so an older
+  record never absorbs a later one. That check compares text exactly: never fold case, marks or
+  symbols in it, and never add a word list. Judge each operation alone, and never apply a reworded or
+  joined merge from a worker: explicit runs list it as a suggestion, automatic runs discard it
+  quietly. Use the same predicate for the automatic admission check and for window order. A
+  replacement that is its latest source, unchanged, keeps that source's dates and expiry; any other
+  keeps its sources' earliest `recordedAt`, earliest expiry and latest
+  `lastSeenAt`. Shared memories and
   age-based deletion remain excluded. Persist the full proposal audit before apply, but keep it out
   of the automatic transcript; show one informative `mind` toast on successful change, no routine
   result card, and no no-op card or toast. Keep durable history and guarded undo available.
@@ -109,7 +120,30 @@ coupled through a versioned local companion handshake to
   prepared receipts are protected unless the store still holds the bytes they were prepared against
   (then the replacement is not in effect and they settle rejected; same store, owner and target only). Undo compares affected facts and owner generation under lock,
   never restores expired STM or clobbers unrelated writes. Propagate uncertain-finalization warnings.
-- Retrieval uses one lexical/tag/path ranker; do not introduce a second recall policy. Matches preserve Unicode and exact-term priority; identifier/vowel-accent bridges have lower weight.
+- A live request that matches a stored subject injects the matches plus context that does not depend
+  on the query: the standing core per owner group (three invariants, two preferences, one
+  convention; persona, shared, project and working facts each have their own), an objective restated
+  within 14 days, a working fact near expiry, each tier's latest write from today, and for a matched
+  fact the later fact that may correct it (one per match, two in total). The entry caps bound topic
+  matches and continuity rows only; the standing core and later facts never take a match's slot, and
+  the token estimate bounds everything. A delegated worker keeps every row inside its entry cap.
+  A request that matches nothing reuses the branch's last matching request when it is a short reply
+  or shares a word with the store; clear that carried request wherever `referencePrefix` is cleared,
+  except on compaction. With nothing carried, or for a request that shares no word with the store
+  (another language), list every tier by kind and recency as the preview does: selecting there
+  would hide every fact that is not a rule. Never return to a rules-only block for an unmatched
+  request, supervisor or worker.
+  Session notes keep standing rules and the latest note, and fall back to the latest objective only
+  when nothing matches. Render selected rows in an order independent of the query (kind and recency,
+  branch order for notes): the reference keeps its earlier position only while its text is unchanged.
+- Memory is multilingual: a prompt or a stored fact can be in any language or script. Saved facts are
+  guided to English, but nothing enforces it and automatic captures keep the user's words. A
+  heuristic (a word list, a word-ending bridge, a frequency discount, a tokenizer rule) may refine
+  ranking; it must never decide alone that a fact is hidden, replace the carried request, or let a
+  consolidation apply. When one misfires, the result must be what the previous release showed, never
+  less. A word-ending match and a frequency discount change scores and never `hasTopic`. Keep
+  scripts written without spaces (Thai, Lao, Khmer, Burmese) split at combining marks.
+- Retrieval uses one lexical/tag/path ranker; do not introduce a second recall policy. Matches preserve Unicode and exact-term priority; identifier, vowel-accent and word-ending bridges have lower weight.
   Keep numeric versions exact and retain negation/exception terms. Test false positives as well as hits.
   Ordinary `remember supersedes` receipts share the optimizer's history/CAS protocol and retain
   before/after provenance. Historical facts never join active recall or injection; ordinary receipt

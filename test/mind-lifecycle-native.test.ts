@@ -101,7 +101,7 @@ for (const automatic of [false, true]) test(`native branch navigation cancels he
 		const manager = h.session.sessionManager;
 		const scope = resolveScope(h.agentDir, h.cwd, { persona: null });
 		const mind = new MindService(scope);
-		for (const text of ["Keep release evidence concise.", "Release evidence includes exact test exits."]) await mind.remember({ term: "long", scope: "persona", kind: "convention", text });
+		for (const text of ["Keep release evidence concise.", "Keep release evidence concise. Release evidence includes exact test exits."]) await mind.remember({ term: "long", scope: "persona", kind: "convention", text });
 		const before = await readFile(scope.paths.ltm, "utf8");
 		const destination = manager.appendCustomEntry("branch-destination", {});
 		manager.appendCustomEntry("branch-origin", {});
@@ -126,7 +126,7 @@ for (const automatic of [false, true]) test(`native branch navigation cancels he
 		assert.equal(manager.getSessionFile(), file);
 		assert.equal(manager.getLeafId(), destination);
 		assert.equal(cancellations, 1, "branch event must cancel the held worker even though native owner identity is unchanged");
-		completion.resolve({ ok: true, status: "done", output: JSON.stringify({ operations: [{ sourceIds: payload.entries.map(({ id }) => id), kind: "convention", text: "Keep concise release evidence with exact test exits." }] }) });
+		completion.resolve({ ok: true, status: "done", output: JSON.stringify({ operations: [{ sourceIds: payload.entries.map(({ id }) => id), kind: "convention", text: "Keep release evidence concise. Release evidence includes exact test exits." }] }) });
 		// Join the old task BEFORE shutdown; shutdown must not mask a branch invalidation failure.
 		await scheduler.join();
 		assert.equal(await readFile(scope.paths.ltm, "utf8"), before);

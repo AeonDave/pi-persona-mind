@@ -244,3 +244,24 @@ test("inspection and staging expose caps, reject mixed ownership, and retain all
 	assert.deepEqual((await project.load()).entries.find((entry) => entry.id === foreign.id), foreign);
 	assert.deepEqual((await project.load()).entries.find((entry) => entry.id === unowned.id), unowned);
 }));
+
+test("a merged record keeps its sources' latest statement date, not the maintenance time", async () => fixture(async ({ optimizer, persona, tick }) => {
+	const old = { ...makeMemory({ term: "long", kind: "note", text: "Keep weekly receipts." }, T - 400 * 24 * H) };
+	const newer = { ...makeMemory({ term: "long", kind: "note", text: "Keep weekly receipts. Tag builds." }, T - 90 * 24 * H) };
+	await persona.update(() => [old, newer]);
+	tick(T + 5 * H);
+	const inspection = await optimizer.inspect("persona"); assert.ok(inspection.ok);
+	const plan = await optimizer.preview({ target: "persona", fingerprint: inspection.fingerprint, operations: [{ sourceIds: [old.id, newer.id], kind: "note", text: "Keep weekly receipts. Tag builds." }] });
+	assert.ok(plan.ok);
+	const after = plan.changes[0]!.after;
+	assert.equal(after.recordedAt, newer.recordedAt, "the latest record, kept unchanged, keeps its own date: only the older one is dropped");
+	assert.equal(after.lastSeenAt, newer.lastSeenAt, "last stated when the newest source was: consolidation is not a new statement");
+	const reworded = await optimizer.preview({ target: "persona", fingerprint: inspection.fingerprint, operations: [{ sourceIds: [old.id, newer.id], kind: "note", text: "Keep weekly receipts and tag builds." }] });
+	assert.ok(reworded.ok);
+	assert.equal(reworded.changes[0]!.after.recordedAt, old.recordedAt, "a new wording was first recorded when its oldest source was");
+	assert.equal(reworded.changes[0]!.after.lastSeenAt, newer.lastSeenAt);
+	// Keeping the older record's text is a new wording of the pair, not the survival of the latest one.
+	const older = await optimizer.preview({ target: "persona", fingerprint: inspection.fingerprint, operations: [{ sourceIds: [old.id, newer.id], kind: "note", text: "Keep weekly receipts." }] });
+	assert.ok(older.ok);
+	assert.equal(older.changes[0]!.after.recordedAt, old.recordedAt);
+}));

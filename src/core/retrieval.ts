@@ -23,26 +23,43 @@ export interface RetrievalSource {
 export interface RetrievalRank<T> {
 	entry: T;
 	score: number;
+	/** A subject match for automatic context; never a filter on explicit recall. */
+	hasTopic: boolean;
 	textTerms: string[];
 	tagTerms: string[];
 	pathMatches: string[];
-	/** Matched query terms that used a weaker identifier/vowel-accent bridge. */
+	/** Matched query terms that used a weaker identifier, vowel-accent or word-ending bridge. */
 	normalizedTerms: string[];
 }
+
+/** A subject term matching more than half of a store this large tells its entries apart less well. */
+const COMMON_TERM_MIN_ENTRIES = 8;
 
 function compareStrings(a: string, b: string): number {
 	return a < b ? -1 : a > b ? 1 : 0;
 }
 
-const TOKEN_SEGMENTS = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+|[vV]?\d+(?:\.\d+)+(?:-[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)*)?(?:\+[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)*)?|[\p{L}\p{N}]+/gu;
+const TOKEN_SEGMENTS = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+|[vV]?\d+(?:\.\d+)+(?:-[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)*)?(?:\+[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)*)?|[\p{L}\p{N}][\p{L}\p{N}\p{M}]*/gu;
 const EAST_ASIAN_START = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 const LATIN = /^\p{Script=Latin}+$/u;
+// Written without spaces between words: a run of letters and marks is a clause there, not a word.
+// These scripts split at combining marks, so a query can still match part of a clause.
+const UNSPACED = /[\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}\p{Script=Tai_Le}\p{Script=New_Tai_Lue}\p{Script=Tai_Tham}\p{Script=Tai_Viet}\p{Script=Javanese}\p{Script=Balinese}]/u;
+
+/** Unicode word, version and East Asian bigram tokens; shared by every lexical comparison in Mind. */
+export function lexicalWords(value: string): string[] {
+	return words(value);
+}
 
 function words(value: string): string[] {
 	const segments = value.normalize("NFC").match(TOKEN_SEGMENTS) ?? [];
 	const result: string[] = [];
 	for (const segment of segments) {
-		if (!EAST_ASIAN_START.test(segment)) { result.push(segment); continue; }
+		if (!EAST_ASIAN_START.test(segment)) {
+			if (UNSPACED.test(segment)) result.push(...(segment.match(/[\p{L}\p{N}]+/gu) ?? []));
+			else result.push(segment);
+			continue;
+		}
 		const chars = [...segment];
 		if (chars.length < 2) { result.push(segment); continue; }
 		for (let index = 0; index < chars.length - 1; index++) result.push(`${chars[index]}${chars[index + 1]}`);
@@ -67,7 +84,39 @@ function components(word: string): string[] {
 		.split(" ").map((part) => foldVowels(part.toLowerCase()));
 }
 
-interface QueryTerm { original: string; components: readonly string[] }
+/** stem: the first four letters when the term can take the word-ending bridge. */
+interface QueryTerm { original: string; components: readonly string[]; topic: boolean; stem?: string }
+
+// One alphabetic script per word: a bridge never crosses scripts, and unlisted scripts stay exact-only.
+const STEM_SCRIPTS = ["Latin", "Cyrillic", "Greek", "Armenian", "Georgian"].map((script) => new RegExp(`^\\p{Script=${script}}+$`, "u"));
+
+/**
+ * Word-ending bridge for inflected languages, with no word list: one form extends the other by a
+ * short ending (deploy/deployment, port/ports), or both differ only in a one- or two-letter ending
+ * after a shared stem of five letters (миграция/миграцию). Versions, identifiers with digits,
+ * mixed-script words and East Asian bigrams are never bridged. No length rule can tell test/tests
+ * from model/mode, so a bridged word never selects a fact for automatic context: it ranks below
+ * every exact match, and an explicit recall lists it last.
+ */
+function sharesStem(a: string, b: string): boolean {
+	const script = STEM_SCRIPTS.find((pattern) => pattern.test(a));
+	if (!script?.test(b)) return false;
+	const left = [...a];
+	const right = [...b];
+	const shorter = Math.min(left.length, right.length);
+	if (shorter < 4) return false;
+	let shared = 0;
+	while (shared < shorter && left[shared] === right[shared]) shared++;
+	const longerRest = Math.max(left.length, right.length) - shared;
+	if (shared === shorter) return shared >= 5 ? longerRest <= 4 : longerRest <= 1;
+	return shared >= 5 && longerRest <= 2;
+}
+
+function stemMatch(term: QueryTerm, vocabulary: ReadonlySet<string>): boolean {
+	if (term.stem === undefined) return false;
+	for (const word of vocabulary) if (word.startsWith(term.stem) && sharesStem(term.original, word)) return true;
+	return false;
+}
 
 function boundedQuery(query: string): string {
 	if (query.length <= 2 * QUERY_WINDOW_CHARS) return query;
@@ -80,8 +129,7 @@ function boundedQuery(query: string): string {
 }
 
 function queryTerms(query: string): QueryTerm[] {
-	const seen = new Set<string>();
-	const result: QueryTerm[] = [];
+	const seen = new Map<string, QueryTerm>();
 	const tokens = words(query);
 	// Require more than one distinct prose cue: lowercase "ai" or "di" is also a technical keyword.
 	const italianCues = new Set(tokens.filter((word) => word !== word.toUpperCase() && ITALIAN_FUNCTION_WORDS.has(word.toLowerCase())).map((word) => word.toLowerCase()));
@@ -90,11 +138,18 @@ function queryTerms(query: string): QueryTerm[] {
 		if (STOP_WORDS.has(term) && !NEGATION_AND_EXCEPTION.has(term)) continue;
 		// In prose, articles and prepositions swamp technical terms. A lone term or acronym (e.g. DI) remains searchable.
 		if (italianCues.size >= 2 && italianCues.has(term) && word !== word.toUpperCase()) continue;
-		if (seen.has(term)) continue;
-		seen.add(term);
-		result.push({ original: term, components: components(word) });
+		// A negation or an incidental digit can refine the ranking, but does not select a fact by
+		// itself. A function-word list never decides that: "su" and "ai" are also subjects.
+		const topic = !NEGATION_AND_EXCEPTION.has(term) && (tokens.length === 1 || !/^\d$/.test(term));
+		const prior = seen.get(term);
+		if (prior) prior.topic ||= topic;
+		else {
+			const letters = [...term];
+			const stem = letters.length >= 4 && !NEGATION_AND_EXCEPTION.has(term) && STEM_SCRIPTS.some((script) => script.test(term)) ? letters.slice(0, 4).join("") : undefined;
+			seen.set(term, { original: term, components: components(word), topic, ...(stem === undefined ? {} : { stem }) });
+		}
 	}
-	return result;
+	return [...seen.values()];
 }
 
 function repositoryPaths(value: string): string[] {
@@ -110,7 +165,8 @@ function repositoryPaths(value: string): string[] {
 
 function entryPathMatches(entry: RetrievalSource, paths: readonly string[]): string[] {
 	if (paths.length === 0) return [];
-	const stored = repositoryPaths(`${entry.text} ${(entry.tags ?? []).join(" ")}`);
+	const words = entryWords(entry);
+	const stored = words.paths ??= repositoryPaths(`${words.text} ${words.tagText}`);
 	return paths.filter((path) => stored.some((candidate) => candidate === path || candidate.endsWith(`/${path}`)));
 }
 
@@ -131,30 +187,66 @@ function vocabulary(value: string): { exact: ReadonlySet<string>; normalized: Re
 	return { exact, normalized };
 }
 
-function rankItem<T extends RetrievalSource>(entry: T, terms: readonly QueryTerm[], paths: readonly string[]): RetrievalRank<T> {
+type Vocabulary = ReturnType<typeof vocabulary>;
+interface EntryWords { text: string; tagText: string; textWords: Vocabulary; tagWords: Vocabulary; paths?: string[] }
+
+// Tokenizing a record costs more than matching it, and one prepared block ranks the same records
+// several times. The cached words are checked against the record's current text and tags.
+const ENTRY_WORDS = new WeakMap<RetrievalSource, EntryWords>();
+
+function entryWords(entry: RetrievalSource): EntryWords {
+	const tagText = (entry.tags ?? []).join(" ");
+	const cached = ENTRY_WORDS.get(entry);
+	if (cached && cached.text === entry.text && cached.tagText === tagText) return cached;
+	const fresh: EntryWords = { text: entry.text, tagText, textWords: vocabulary(entry.text), tagWords: vocabulary(tagText) };
+	ENTRY_WORDS.set(entry, fresh);
+	return fresh;
+}
+
+/** textWeights: what each subject term matched in the text added to the score, so the caller can
+ * discount the terms common to most of the store. A tag or path match is deliberate and keeps its weight. */
+function rankItem<T extends RetrievalSource>(entry: T, terms: readonly QueryTerm[], paths: readonly string[]): RetrievalRank<T> & { textWeights: Map<string, number> } {
 	if (terms.length === 0) {
 		const pathMatches = entryPathMatches(entry, paths);
-		return { entry, score: pathMatches.length * 12, textTerms: [], tagTerms: [], pathMatches, normalizedTerms: [] };
+		return { entry, score: pathMatches.length * 12, hasTopic: pathMatches.length > 0, textTerms: [], tagTerms: [], pathMatches, normalizedTerms: [], textWeights: new Map() };
 	}
-	const textWords = vocabulary(entry.text);
-	const tagWords = vocabulary((entry.tags ?? []).join(" "));
+	const { textWords, tagWords } = entryWords(entry);
 	const textTerms: string[] = [];
 	const tagTerms: string[] = [];
 	const normalizedTerms: string[] = [];
 	let lexicalScore = 0;
-	for (const { original, components: parts } of terms) {
+	let subject = false;
+	const textWeights = new Map<string, number>();
+	for (const term of terms) {
+		const { original, components: parts, topic } = term;
 		const negation = NEGATION_AND_EXCEPTION.has(original);
-		if (textWords.exact.has(original)) { textTerms.push(original); lexicalScore += negation ? 4 : 3; }
+		let weight = 0;
+		if (textWords.exact.has(original)) { textTerms.push(original); weight = negation ? 4 : 3; }
 		else if (tagWords.exact.has(original)) { tagTerms.push(original); lexicalScore += negation ? 3 : 2; }
 		else if (parts.every((part) => textWords.normalized.has(part))) {
-			textTerms.push(original); normalizedTerms.push(original); lexicalScore += 1;
+			textTerms.push(original); normalizedTerms.push(original); weight = 1;
 		} else if (parts.every((part) => tagWords.normalized.has(part))) {
 			tagTerms.push(original); normalizedTerms.push(original); lexicalScore += 0.75;
+		} else {
+			// A word-ending match is too weak to select a fact for automatic context.
+			if (stemMatch(term, textWords.exact)) { textTerms.push(original); normalizedTerms.push(original); lexicalScore += 0.5; }
+			else if (stemMatch(term, tagWords.exact)) { tagTerms.push(original); normalizedTerms.push(original); lexicalScore += 0.4; }
+			continue;
 		}
+		lexicalScore += weight;
+		// A negation or a lone digit selects nothing, in the text or in a tag.
+		if (!topic) continue;
+		subject = true;
+		if (weight > 0) textWeights.set(original, weight);
 	}
 	const pathMatches = entryPathMatches(entry, paths);
 	const score = lexicalScore + pathMatches.length * 12;
-	return { entry, score, textTerms, tagTerms, pathMatches, normalizedTerms };
+	return { entry, score, hasTopic: subject || pathMatches.length > 0, textTerms, tagTerms, pathMatches, normalizedTerms, textWeights };
+}
+
+/** Whether none of the given words occurs in any entry's text. */
+export function sharesNoWord(wanted: ReadonlySet<string>, entries: readonly RetrievalSource[]): boolean {
+	return !entries.some((entry) => { for (const word of entryWords(entry).textWords.exact) if (wanted.has(word)) return true; return false; });
 }
 
 /** Rank generic text/tag entries; optional ties are resolved by the supplied domain comparator. */
@@ -166,7 +258,17 @@ export function rankRetrievalEntries<T extends RetrievalSource>(
 	const bounded = boundedQuery(query);
 	const terms = queryTerms(bounded);
 	const paths = [...new Set(repositoryPaths(bounded))];
-	return entries.map((entry) => rankItem(entry, terms, paths)).sort((a, b) => {
+	const ranked = entries.map((entry) => rankItem(entry, terms, paths));
+	// Store-relative, so it needs no per-language word list: a word that most entries share
+	// (an article, the project's own name) counts half, so a rarer word of the request ranks its
+	// rows first. Order only: such a word is sometimes the subject, and a filler word of the request
+	// ("how do I deploy") must not hide the rows about it. Small stores are left alone.
+	if (entries.length >= COMMON_TERM_MIN_ENTRIES) {
+		const spread = new Map<string, number>();
+		for (const row of ranked) for (const term of row.textWeights.keys()) spread.set(term, (spread.get(term) ?? 0) + 1);
+		for (const row of ranked) for (const [term, weight] of row.textWeights) if (spread.get(term)! * 2 > entries.length) row.score -= weight / 2;
+	}
+	return ranked.map(({ textWeights: _textWeights, ...row }) => row as RetrievalRank<T>).sort((a, b) => {
 		if (a.score !== b.score) return b.score - a.score;
 		const tie = tieBreak?.(a.entry, b.entry) ?? 0;
 		if (tie !== 0) return tie;
@@ -183,8 +285,9 @@ function dateTie(a: Pick<MemoryEntry, "lastSeenAt">, b: Pick<MemoryEntry, "lastS
 }
 
 /**
- * Rank durable/working facts for a task or explicit recall. There is no stemming, synonym table,
- * embedding, or learned score: lexical matches and hand-authored tags explain every positive rank.
+ * Rank durable/working facts for a task or explicit recall. There is no synonym table, embedding,
+ * or learned score: lexical matches (exact first, then the weaker identifier, accent and word-ending
+ * bridges) and hand-authored tags explain every positive rank.
  */
 export function rankMemoryEntries(entries: readonly MemoryEntry[], query: string): RetrievalRank<MemoryEntry>[] {
 	return rankRetrievalEntries(entries, query, (a, b) => KIND_PRIORITY[a.kind] - KIND_PRIORITY[b.kind] || dateTie(a, b));

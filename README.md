@@ -37,15 +37,17 @@ Try this in a repository.
 ## Features
 
 - **Ranked recall.** Search saved facts by words, code identifiers, tags or paths. Mind supplies
-  relevant excerpts within a context budget and refreshes the supervisor’s reference after Pi
-  compacts a tool loop.
+  relevant excerpts for the current request, up to a context budget, and refreshes the supervisor’s reference after Pi
+  compacts a tool loop. Your newest standing rules and preferences stay in context whatever the
+  request says, and a short reply such as “ok” keeps the context of the request before it. A
+  request that matches no saved fact gets the newest facts of each kind.
 - **Memory inspector.** Use **F10** to browse full records, inspect prepared context or read the
   active branch’s timeline.
 - **Worker context.** Delegated workers receive a short selection of objectives and durable facts
   alongside their assigned skills. Session notes and memory tools stay with the supervisor.
 - **Handoffs and reminders.** Save the goal, progress, next step and references for a later session
   with the same project and persona. Backlog reminders appear in Pi without starting a model turn.
-- **Maintenance.** Consolidate related facts, inspect replacement history or review a fact against
+- **Maintenance.** Remove restated facts, inspect replacement history or review a fact against
   evidence you select.
 
 ## Choose what persists
@@ -61,8 +63,12 @@ plain language. You can check the result in **F10**.
 | “As reviewer, lead with the failing test in every repo.” | Persona preference | This persona across projects |
 | “Use UTC for me everywhere.” | Shared preference | Every persona and project in this Pi profile |
 
+The agent picks the narrowest destination that fits and asks before widening one.
 Automatic capture saves provisional session notes. Repeated cues reuse the same note on that
 branch. A long-term save needs a deliberate destination and has no automatic expiry.
+The agent saves facts in English, keeping quoted text, names and paths as written. You can write
+in the language you prefer: a prompt matches saved facts through the words they share, such as
+names, paths and technical terms.
 Ask “What do you remember about staging, and where is that saved?” to check the source and expiry.
 For a branch-only decision, ask the agent to search **session notes** explicitly.
 
@@ -74,7 +80,10 @@ Use `/mind handoff list` and `/mind handoff show <id>` to consult it when you re
 
 Browsing, recall and full-record reads use local data and need no additional model call.
 Automatic consolidation is on by default. After eligible saves and once the foreground settles,
-a visible Persona worker can use the **current session model** to consolidate saved facts.
+a visible Persona worker can use the **current session model** to consolidate saved facts. It starts
+only when a saved fact restates an earlier one in full, and the only change it applies is dropping
+the earlier one. `/mind optimize` also lists merges of facts worded differently as suggestions; to
+accept one, ask the agent to consolidate those facts and check the replacement it shows.
 Use `/mind optimize auto status` to check or `/mind optimize auto off` to disable it for this session.
 Set `PI_PERSONA_MIND_OPTIMIZE=off` to start with it disabled.
 

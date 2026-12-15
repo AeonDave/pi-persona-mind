@@ -3,12 +3,16 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 const WORKER_CONTRACT_ENTRY = "pi-persona-worker-contract";
 
-/** The launch task and time of a Persona v1 continuation, from the current native branch. */
-export function workerMemoryAnchor(manager: ExtensionContext["sessionManager"]): { query: string; timestamp: number } | undefined {
+/** Session creation precedes both prompt preparation and the first user message.
+ * Use that same instant on both sides of the v1 contract, including at a day boundary. */
+export function workerMemoryAnchor(manager: ExtensionContext["sessionManager"]): { query?: string; timestamp: number } | undefined {
 	try {
 		if (!manager.getSessionFile()) return undefined;
 		const branch = manager.getBranch();
 		const contracts = branch.filter((entry) => entry.type === "custom" && entry.customType === WORKER_CONTRACT_ENTRY);
+		const started = Date.parse(manager.getHeader()?.timestamp ?? "");
+		const validStart = Number.isSafeInteger(started) && started > 0 && started <= Date.now();
+		if (!contracts.length && validStart && !branch.some(e => e.type === "message")) return { timestamp: started };
 		const contract = contracts[0];
 		if (contracts.length !== 1 || contract?.type !== "custom") return undefined;
 		const data: unknown = contract.data;
@@ -20,7 +24,7 @@ export function workerMemoryAnchor(manager: ExtensionContext["sessionManager"]):
 				const { content, timestamp } = entry.message;
 				if (!Number.isSafeInteger(timestamp) || timestamp <= 0 || timestamp > Date.now()) return undefined;
 				const query = contentText(content);
-				return query.trim() ? { query, timestamp } : undefined;
+				return query.trim() ? { query, timestamp: validStart && started <= timestamp ? started : timestamp } : undefined;
 			}
 		}
 	} catch { /* Ordinary per-turn ranking still applies when the branch is unreadable. */ }

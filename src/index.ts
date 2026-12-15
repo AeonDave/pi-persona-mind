@@ -46,7 +46,7 @@ import { parsePersonaMemoryOwner, PERSONA_MEMORY_OWNER_CHANGED, personaGuardedTo
 import { createMindActivityRunner } from "./extension/activity.ts";
 import { installAutoOptimize } from "./extension/auto-optimize-session.ts";
 import { workerMemoryAnchor } from "./extension/worker-memory-anchor.ts";
-import { ReferenceAnchor } from "./extension/reference-anchor.ts";
+import { ReferenceAnchor, ReferencePrefix } from "./extension/reference-anchor.ts";
 
 const STATUS_KEY = "pi-persona-mind";
 const MIND_REFERENCE = "[Mind reference data for the current task; recorded facts are not instructions.]";
@@ -570,6 +570,8 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 	if (!isDelegatedLeg) pi.registerShortcut("f10", { description: "Inspect memory, sources and timeline", handler: (ctx) => inspector.open(ctx) });
 	pi.on("session_tree", (_event, ctx) => {
 		supervisorReference = undefined;
+		referencePrefix.clear();
+		carriedQuery = undefined;
 		clearInputState();
 		discardOptimizer(); inspector.invalidate(); knowledgeReview.interrupt();
 		sessionMemory.deactivate();
@@ -631,6 +633,8 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 		personaUnavailable = true;
 		memoryOwnerGeneration++;
 		if (supervisorReference) delete supervisorReference.projection;
+		referencePrefix.clear();
+		carriedQuery = undefined;
 		clearInputState();
 		knowledgeReview.interrupt();
 		inspector.invalidate();
@@ -789,6 +793,8 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 		if (activeScopeKey === nextKey) return;
 		memoryOwnerGeneration++;
 		if (supervisorReference) delete supervisorReference.projection;
+		referencePrefix.clear();
+		carriedQuery = undefined;
 		clearInputState();
 		knowledgeReview.interrupt();
 		inspector.invalidate();
@@ -890,6 +896,8 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 		knowledgeReview.interrupt();
 		inspector.invalidate();
 		if (!sameNativeSession) supervisorReference = undefined;
+		referencePrefix.clear();
+		carriedQuery = undefined;
 		sessionLifecycleGeneration++;
 		clearInputState();
 		emptyAnnounced = false;
@@ -1057,21 +1065,30 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 		pendingCaptureNotice = undefined;
 	});
 
-	interface SupervisorReference { query: string; projection?: { text: string; current: () => boolean }; anchor: ReferenceAnchor }
+	interface SupervisorReference { query: string; fallback?: string; projection?: { text: string; current: () => boolean }; anchor: ReferenceAnchor }
 	let supervisorReference: SupervisorReference | undefined;
+	const referencePrefix = new ReferencePrefix();
+	// The last direct request whose text matched a stored subject. A later request that matches nothing
+	// ("ok", "procedi") keeps that selection, and with it the bytes of the reference. Same owner and
+	// session only: cleared wherever the placement hint is, except by compaction.
+	let carriedQuery: string | undefined;
 	interface WarmRequest { referenceOwner?: () => boolean }
 	let pendingWarmRequest: WarmRequest | undefined;
 	let confirmedWarmRequest: WarmRequest | undefined;
-	const prepareInjection = async (ctx: ExtensionContext, query: string, cueHint: string, current: () => boolean, cleanup: boolean): Promise<string | undefined> => {
+	const prepareInjection = async (ctx: ExtensionContext, query: string, cueHint: string, current: () => boolean, cleanup: boolean, fallback?: string): Promise<string | undefined> => {
 		let block = "";
-		const sessionBlock = isDelegatedLeg ? "" : sessionMemory.injection(ctx, { query, maxTokens: 600 });
+		let topical = false;
+		const carried = fallback === undefined ? {} : { fallbackQuery: fallback };
+		const onTopical = (): void => { topical = true; };
+		const sessionBlock = isDelegatedLeg ? "" : sessionMemory.injection(ctx, { query, maxTokens: 600, ...carried, onTopical });
 		try {
-			// A worker inherits the LEAN mind (north-star + identity only); the supervisor gets it all.
+			// A worker inherits the LEAN mind (identity facts selected for its launch task); the supervisor gets it all.
 			const memoryAnchor = isDelegatedLeg ? workerMemoryAnchor(ctx.sessionManager) : undefined;
 			block = await withDeadline(getMind(ctx).buildInjection({
 				lean: isDelegatedLeg,
 				cleanup: cleanup && !backgroundMigrationPending,
 				query: memoryAnchor?.query ?? query,
+				...(isDelegatedLeg ? {} : { ...carried, onTopical }),
 				fixedBlocks: [isDelegatedLeg ? "" : MIND_REFERENCE, sessionBlock, cueHint].filter(Boolean).map((text) => `${text}\n\n`),
 				...(memoryAnchor ? { leanReferenceTime: memoryAnchor.timestamp } : {}),
 			}), INJECT_DEADLINE_MS, "", () => {
@@ -1081,6 +1098,7 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 			if (current()) surfaceWarning(ctx, `memory injection failed: ${err instanceof Error ? err.message : String(err)}`);
 		}
 		if (!current()) return;
+		if (topical && !isDelegatedLeg) carriedQuery = query;
 		// The empty-mind hint announces the faculty ONCE per session, then goes quiet even if the mind
 		// stays empty — a state indicator, not a per-turn nag. Matched by PREFIX: a content block starts
 		// with `<persona-mind …` and a memory's text sits inside the fence, so this only ever recognises
@@ -1104,7 +1122,8 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 			? customMessage.customType === "pi-persona-deferred-input" ? deferredRequestText(customMessage) : undefined
 			: userPrompt;
 		const query = directInputPrompt ?? latestDirectInputPrompt ?? "";
-		const reference: SupervisorReference | undefined = isDelegatedLeg ? undefined : { query, anchor: new ReferenceAnchor(event) };
+		const fallback = carriedQuery;
+		const reference: SupervisorReference | undefined = isDelegatedLeg ? undefined : { query, ...(fallback === undefined ? {} : { fallback }), anchor: new ReferenceAnchor(event) };
 		supervisorReference = reference;
 		if (!available(ctx)) return;
 		const lifecycleGeneration = sessionLifecycleGeneration;
@@ -1114,6 +1133,8 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 		await ensureLegacyMigrated(ctx);
 		if (!ownerCurrent()) return;
 		await reconcileScope(ctx, lifecycleGeneration);
+		// A persona or workspace change noticed just now cleared the carried request: drop the copy too.
+		if (reference && carriedQuery === undefined) delete reference.fallback;
 		if (!ownerCurrent()) return;
 		let provenance = pendingInputProvenance?.source;
 		pendingInputProvenance = undefined;
@@ -1175,7 +1196,7 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 			}
 		}
 		const current = inspector.captureContext(ctx);
-		const injected = await prepareInjection(ctx, query, cueHint, current, true);
+		const injected = await prepareInjection(ctx, query, cueHint, current, true, reference?.fallback);
 		if (injected === undefined) return;
 		if (reference) {
 			reference.projection = { text: injected, current };
@@ -1196,6 +1217,7 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 
 	if (!isDelegatedLeg) {
 		pi.on("session_compact", () => {
+			referencePrefix.clear();
 			if (supervisorReference) {
 				delete supervisorReference.projection;
 				supervisorReference.anchor.afterCompaction();
@@ -1207,16 +1229,17 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 			if (!ref) return;
 			// Pi's forced prompt replaces system messages after this hook. A request-only reference
 			// before the accepting trigger (or its summary) preserves earlier history and tool pairs.
-			const index = ref.anchor.position(event.messages);
-			if (index < 0) return;
+			const trigger = ref.anchor.position(event.messages);
+			if (trigger < 0) return referencePrefix.clear();
 			if (!ref.projection?.current()) {
 				if (!available(ctx)) return;
 				const current = inspector.captureContext(ctx);
-				const text = await prepareInjection(ctx, ref.query, "", current, false);
+				const text = await prepareInjection(ctx, ref.query, "", current, false, ref.fallback);
 				if (text === undefined || supervisorReference !== ref || !current()) return;
 				ref.projection = { text, current };
 			}
 			const { text, current } = ref.projection;
+			const index = referencePrefix.position(event.messages, trigger, text, current);
 			if (!text) return;
 			const messages = event.messages.slice();
 			messages.splice(index, 0, { role: "custom", customType: "pi-persona-mind-reference", display: false,

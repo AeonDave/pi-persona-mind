@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+- Select injected memory by the current request when it matches a stored subject. The block then holds the matches and a standing core: per owner group (persona, shared, project, working) the three newest invariants, two newest preferences and newest convention, plus an objective restated within 14 days. The standing core has its own allowance and takes no slot from the matches. A working fact near expiry and each tier's latest write from today also stay. Backlog items enter when taken, due or on topic. The 2,400-token budget stays a ceiling.
+- Keep context when a request matches nothing. A short reply such as "ok", or a follow-up in the language of the stored facts, reuses the last request of the branch that matched. With nothing to reuse, or for a request that shares no word with the stored facts (a prompt in another language), every tier is listed by kind and recency as before; an objective not restated for 14 days stays out. Standing session rules (invariant, preference, convention) stay in context, and the branch's latest objective stands in when nothing matches. The preview without a query and explicit recall are unchanged.
+- A delegated worker's memory lists its task's matches first, then standing rules, within the same entry cap as before.
+- Show a matched fact together with a later fact on the same subject that may correct it, from any tier, and tell the model to prefer the newer entry and the narrower scope. The pairing is by shared words, so a correction worded differently still needs `supersedes`.
+- List selected records by kind and recency instead of match score, so two requests that select the same records produce the same text.
+- Recall now finds inflected forms of a word (test/tests, миграция/миграции) below exact matches, without language word lists. Such a match never selects a fact for automatic context; in a recall it can list an unrelated row last.
+- A word that most of a store repeats now counts half in ranking, so a rarer word of the request ranks its facts first. A negation or a lone digit no longer selects a fact through a tag.
+- Treat a word written with combining marks (Devanagari, pointed Arabic or Hebrew) as one token. Such words no longer match unrelated facts through single-letter fragments; an inflected form of such a word no longer matches. Thai, Lao, Khmer and Burmese match as before.
+- Keep the memory reference at its earlier position only when its text, the previous user message and the owner are unchanged. This is a placement hint, not a cache-hit guarantee.
+- Delegated workers measure relative ages from the start of the worker session when valid, so preparation and the contract's first message agree. A v1 resume ranks by the original task.
+- Guide saves to the narrowest destination, stable tags and `short` for a ttl. Save facts in English with quoted text, names and paths verbatim. Save and promote receipts state audience and expiry, and say when a project fact saved from the home directory is reachable through recall only. A `supersedes` id stored in another tier is refused with that tier's address.
+- Apply a worker's consolidation only when its text is one of its records, unchanged, that record restates every other one in full, and no other record was stated later, in any language. Text is compared exactly. Each operation is judged alone; any other merge leaves its records unchanged. `/mind optimize` lists such merges as suggestions, and automatic review discards them quietly. Worker-driven consolidation no longer merges near-duplicates written in different words; ask the agent to consolidate them through the memory tool, which shows the exact replacement first.
+- Start an automatic review only when a record restates an earlier one of the same kind, and review such pairs first. Automatic review also samples one such older pair on its first window, chosen by the store snapshot.
+- Keep a merged record's latest statement date instead of the maintenance time. A record that replaces only older records it restates keeps its own recording date and expiry.
+- Add measurements and replay commands in [`docs/reviews/2026-12-15-adaptive-mind/`](https://github.com/AeonDave/pi-persona-mind/tree/main/docs/reviews/2026-12-15-adaptive-mind). They are small synthetic checks, not benchmarks.
+
 ## [0.9.12](https://github.com/AeonDave/pi-persona-mind/releases/tag/v0.9.12) - 2026-12-12
 
 - Require Pi 1.10.0 and align all four development SDK packages. Pi still pins minimatch 11.0.9, so the development override retains 11.0.12.

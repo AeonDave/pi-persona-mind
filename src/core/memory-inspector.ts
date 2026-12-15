@@ -62,8 +62,10 @@ export function findMemoryRecordingSource(memory: MemoryEntry, branch: readonly 
 				const resultDetails = record(result.details);
 				const recording = record(resultDetails?.recording);
 				const exactRecording = resultDetails?.ok === true && recording?.version === 1 && recording.target === target && recording.persona === owner.persona && (target === "project" || target === "project-long" ? recording.projectRoot === owner.projectRoot : true);
-				const expectedReceipt = `Remembered ${memory.id} — ${expectedTerm}-term ${memory.kind} in ${scope} scope.`;
-				if (exactRecording && output.trim().startsWith(expectedReceipt)) {
+				const receiptHead = `Remembered ${memory.id} — ${expectedTerm}-term ${memory.kind} in ${scope} scope`;
+				const receiptText = output.trim();
+				const receiptTail = receiptText.startsWith(receiptHead) ? receiptText.slice(receiptHead.length) : undefined;
+				if (exactRecording && receiptTail !== undefined && (receiptTail.startsWith(".") || receiptTail.startsWith(" ("))) {
 					const callText = JSON.stringify({ tool: "memory", toolCallId: call.id, action: params.action, term: params.term, scope, kind: params.kind, text: params.text, tags: params.tags ?? [] });
 					const recordingText = JSON.stringify(recording);
 					return { title: "Recording context (not truth evidence)", body: `Active branch assistant entry ${String(raw.id)}; matching memory toolCall ${call.id}; successful toolResult entry ${String(resultRaw?.id)}. Recording call summary (selected fields): ${clipped(callText)}. Matched native result recording metadata: ${clipped(recordingText)}. Exact successful result text: ${clipped(output)} This is recording context, not proof of factual truth.` };

@@ -14,8 +14,8 @@ import type { MindWorkerResult } from "../src/extension/mind-worker.ts";
 import { runtimeHarness } from "./setup/pi-runtime.ts";
 
 const entry = fileURLToPath(new URL("../src/index.ts", import.meta.url));
-const notes = ["Use concise release notes.", "Release notes should be concise and include verified test results."];
-const replacement = "Use concise release notes that include verified test results.";
+const notes = ["Use concise release notes.", "Use concise release notes. Release notes include verified test results."];
+const replacement = "Use concise release notes. Release notes include verified test results.";
 type Harness = Awaited<ReturnType<typeof runtimeHarness>>;
 type Result = MindWorkerResult;
 
@@ -86,7 +86,7 @@ test("native automatic optimization coalesces saves, preserves history and appli
 		const after = JSON.parse(await readFile(scope.paths.ltm, "utf8"));
 		assert.equal(after.entries.length, 1);
 		assert.equal(after.entries[0].text, replacement);
-		assert.equal(after.entries[0].derivedFrom.length, 2);
+		assert.deepEqual(after.entries[0].derivedFrom, [before.entries.find((e: { text: string }) => e.text === notes[0]).id], "the kept wording keeps its id; the absorbed record is its lineage");
 		const entries = h.session.sessionManager.getEntries();
 		const audit = entries.filter((e) => e.type === "custom" && e.customType === "pi-persona-mind-auto-proposal");
 		assert.equal(audit.length, 1, "the complete proposal remains in a separate durable audit entry");
@@ -247,7 +247,7 @@ test("native optimizer requires one million main input tokens and a dirty store,
 		h.faux.setResponses([
 			fauxAssistantMessage([
 				fauxToolCall("memory", { action: "remember", term: "long", scope: "persona", kind: "convention", text: "The first optimizer batch keeps verified release evidence." }),
-				fauxToolCall("memory", { action: "remember", term: "long", scope: "persona", kind: "convention", text: "Release evidence remains scoped to this persona." }),
+				fauxToolCall("memory", { action: "remember", term: "long", scope: "persona", kind: "convention", text: "The first optimizer batch keeps verified release evidence. Release evidence remains scoped to this persona." }),
 			], { stopReason: "toolUse" }),
 			fauxAssistantMessage("Saved both verified facts."),
 		]);

@@ -18,7 +18,7 @@ import {
 } from "./backlog.ts";
 import { contentId } from "./ids.ts";
 import type { MindBudget } from "./inject.ts";
-import { renderMind } from "./inject.ts";
+import { renderMindSelection } from "./inject.ts";
 import { readMemory, memoryTargets, type MemoryReadResult, type MemoryReadScope } from "./memory-read.ts";
 import { MemoryOptimizer } from "./optimize-service.ts";
 import { OptimizeHistoryStore, type OptimizeReceipt } from "./optimize-history.ts";
@@ -357,14 +357,18 @@ export class MindService {
 		const snapshot = await store.inspectStrict().catch((err: unknown) => {
 			throw new Error(`destination memory store ${store.filePath}: ${(err instanceof Error ? err.message : String(err)).replace("; repair before optimizing", "; repair it before replacing a memory")}`);
 		});
-		const others = await Promise.all(Object.values(this.memoryStores()).filter((memoryStore) => memoryStore !== store).map((memoryStore) =>
-			this.loadCompletely(memoryStore)));
+		const stores = this.memoryStores();
+		const elsewhere = (Object.keys(stores) as OptimizeTarget[]).filter((name) => stores[name] !== store);
+		const others = await Promise.all(elsewhere.map((name) => this.loadCompletely(stores[name])));
 		const visible = [snapshot.store, ...others].flatMap((file) => pruneExpired(file.entries, this.now()));
 		const resolved = supersedeTargets(visible, entry.supersedes!);
 		if (resolved.ambiguous) return { ok: false, reason: ambiguousSupersedesReason(entry.supersedes!, ambiguityCandidates(visible, entry.supersedes!)) };
 		const active = pruneExpired(snapshot.store.entries, this.now());
 		if (resolved.targets.length > 0 && !active.some((candidate) => memoryIdMatches(candidate, entry.supersedes!))) {
-			return { ok: false, reason: "memory supersedes id exists only outside the destination tier; use the source's scope and lifetime to replace it" };
+			// A narrower or wider save must not delete a fact that other projects or personas still read.
+			const address: Record<OptimizeTarget, string> = { project: "term=short", "project-long": "term=long scope=project", persona: "term=long scope=persona", shared: "term=long scope=shared" };
+			const holders = elsewhere.filter((_, index) => pruneExpired(others[index]!.entries, this.now()).some((candidate) => memoryIdMatches(candidate, entry.supersedes!)));
+			return { ok: false, reason: `memory supersedes id is stored under ${holders.map((name) => address[name]).join(" and ")}, not under ${address[target]}; a save never deletes a fact in another tier. To replace it, save with that term and scope. To keep both, save without supersedes: where entries disagree, the model is told to prefer the newer one and the narrower scope` };
 		}
 		const retired = supersedeTargets(active, entry.supersedes!).targets.filter((candidate) => !sameMemoryContent(candidate, entry));
 		const mutate = (entries: MemoryEntry[]) => {
@@ -749,12 +753,12 @@ export class MindService {
 
 	/**
 	 * Assemble the deterministic `<persona-mind>` block. Full mode = long-term ⊕ working-context ⊕
-	 * open backlog. `lean` mode (a DELEGATED worker leg) = the north-star + durable identity (long-term)
-	 * ONLY, dropping the supervisor's working-context (STM) and backlog: a one-shot worker is not the
+	 * open backlog. `lean` mode (a DELEGATED worker leg) = durable identity (long-term) selected for its
+	 * launch task ONLY, dropping the supervisor's working-context (STM) and backlog: a one-shot worker is not the
 	 * persona, so it inherits who the persona IS but not the supervisor's project state or deferred
 	 * intent. (The caller also withholds the write tools + wakes from a leg — see index.ts.)
 	 */
-	async buildInjection(opts: { lean?: boolean; query?: string; fixedBlocks?: readonly string[]; cleanup?: boolean; leanReferenceTime?: number } = {}): Promise<string> {
+	async buildInjection(opts: { lean?: boolean; query?: string; fallbackQuery?: string; onTopical?: () => void; fixedBlocks?: readonly string[]; cleanup?: boolean; leanReferenceTime?: number } = {}): Promise<string> {
 		// Workers inherit a read-only lean block; they must not mutate the supervisor's stores.
 		// A background import may own the profile lock while awaiting another store writer. Reads
 		// already filter expiry; defer disk hygiene until a later turn rather than joining that import.
@@ -770,7 +774,7 @@ export class MindService {
 			if (locations.targets.includes("shared")) shared.add(entry);
 			return entry;
 		});
-		return renderMind({
+		const selection = renderMindSelection({
 			persona: this.scope.persona,
 			ltm: this.safeMemories(ltm, "long-term"),
 			shared,
@@ -780,8 +784,11 @@ export class MindService {
 			now: opts.lean ? opts.leanReferenceTime ?? now : now,
 			...(opts.lean ? { lean: true } : {}),
 			...(opts.query === undefined ? {} : { query: opts.query }),
+			...(opts.fallbackQuery === undefined ? {} : { fallbackQuery: opts.fallbackQuery }),
 			...(opts.fixedBlocks === undefined ? {} : { fixedBlocks: opts.fixedBlocks }),
 			...(this.budget ? { budget: this.budget } : {}),
 		});
+		if (selection.topical) opts.onTopical?.();
+		return selection.text;
 	}
 }

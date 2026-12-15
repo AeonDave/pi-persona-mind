@@ -33,11 +33,19 @@ Mind uses deterministic lexical, tag and path ranking, with explicit full reads 
 injection. This is explainable and avoids an additional indexing service, but differently worded
 queries may miss relevant facts. No general semantic-recall guarantee follows from a passing test.
 
-Identifier components and vowel-accent folding are lower-weight fallback matches, behind exact
-words and paths. Numeric versions stay exact atoms; alphabetic tail words are also indexed at ordinary
+Identifier components, vowel-accent folding and word endings (test/tests, миграция/миграции) are
+lower-weight fallback matches, behind exact words and paths. Numeric versions stay exact atoms; alphabetic tail words are also indexed at ordinary
 word weight, while numeric or digit-bearing tail parts stay inside the atom. Negation remains searchable, and Unicode/CJK
 segmentation is preserved. A fallback can still add irrelevant rows: fewer missed identifiers does
 not imply perfect precision. Tags already normalized when saved cannot recover lost camel casing.
+
+The word-ending bridge compares stems within one script and needs no language table. It cannot
+tell an inflection from another word: model/mode, import/important and contract/contrast pass any
+length rule that test/tests passes. It therefore never selects a fact for automatic context. In an
+explicit recall it ranks below every exact match, and it can list an unrelated row last when
+nothing else matches. A request in an inflected language can thus miss a fact stored in another
+form of the word; an inflection that changes the stem's letters misses in recall too, and so does
+any inflection in a script the bridge does not cover, such as Devanagari.
 
 `npm run eval:memory` compares the previous ranker and injection renderer with the current ones on
 the same corpus, scope and budget. In the 12-case development fixture, positive top-one hits improve
@@ -50,6 +58,23 @@ on the labels excusing weaker accent matches. A weak `memory`/`memoryOwnership` 
 The preceding 30-case fixture's metrics and
 seven sentinel outcomes are unchanged. These small synthetic sets and their labels are inspectable
 regression evidence, not an external benchmark or a general semantic-quality claim.
+
+Injection selects by subject when the request matches one: topic matches, a standing core of rules
+per owner group, the later fact that may correct a match, and one recent record per tier. The
+2,400-token budget is a ceiling, not a fill target. Selection stays lexical, so a paraphrase, a
+synonym or an inflected form can miss a topical fact; a fact that is neither a rule nor matched
+then needs `memory recall`. A prompt in another language than the stored facts is a different
+case: it matches nothing, on every turn. A first version showed such a request the standing rules
+only, and an adversarial review found that an Italian or Russian prompt against English facts then
+lost every fact the previous release had shown. Lexical matching cannot tell an unrelated request
+from an unreadable one, so a request that selects nothing, with no earlier request to carry, now
+gets every tier listed by kind and recency, as before. The noise reduction therefore applies to
+requests that match something, and the development set, whose negative cases run alone, shows
+none. The rule adopted for every heuristic here (a word list, a word-ending bridge, a frequency
+discount) is that it may order rows and never hide one: each of them hid a relevant fact in review
+when it was allowed to. Measurements are in the
+[adaptive Mind review](https://github.com/AeonDave/pi-persona-mind/tree/main/docs/reviews/2026-12-15-adaptive-mind);
+they are synthetic and small.
 
 Injection is a planning budget, not a billing measurement. Preserve wrappers, omission counts and
 whole admitted excerpts within the documented limits. The runtime estimate operates on UTF-8 bytes;
@@ -70,6 +95,24 @@ encoding remains a comparison to that encoding, not a count for every possible s
    subject to the admission and cost-control rules documented in [DESIGN](DESIGN.md).
 6. Retain bounded before/after receipts and guarded undo. This is recovery of affected consolidation
    records, not unlimited history or rollback of unrelated user edits.
+
+A worker's operation is applied only when a wording check verifies that its text is one of its
+records, unchanged, that this record restates every other one in full, and that no other record
+was stated later. The check uses no word list and folds nothing. A list of negations, conditions
+or environments covers one or two languages and misses every synonym: on the review corpus the
+first, list-based veto applied 27 of 33 meaning-changing merges while withholding 7 of 12 faithful
+rewordings. A second design compared sentences after folding case, punctuation and symbols; an
+adversarial review then merged `>=` with `<`, a question with a decision and `Config` with
+`config` through it. Each normalization is a guess about which characters carry no meaning, and
+some text always proves it wrong. A third design required exact containment, and a second review
+showed that containing a text is not asserting it: an older record that lists a line under "Not
+allowed:" holds that line in full. Requiring the containing record to be the later statement
+closes that case without reading the text: if the two agree nothing is lost, and if they disagree
+the later word stays. The cost is stated plainly: a worker no longer merges near-duplicates worded
+differently, records that only share a sentence, or a later short record into an earlier longer
+one. An explicit run shows such merges as suggestions, and the staged memory-tool path applies one
+after the exact replacement has been shown. Whether an unsupervised model can paraphrase stored
+facts safely is left open; nothing here measures it.
 
 Successful validation establishes structural permission and freshness, not semantic truth. A worker
 can still propose a bad summary. Keep proposals inspectable and state that limitation explicitly.

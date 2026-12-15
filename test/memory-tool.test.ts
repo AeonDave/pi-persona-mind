@@ -29,9 +29,9 @@ function makeToolHarness(activity?: MindActivityRunner) {
 	const calls: { mindRecall: string[]; sessionRecall: string[]; nativeRememberInputs: unknown[]; sessionRememberInputs: unknown[]; nativeForget: number; sessionForget: number; optimizeInspect: number; inspectOffsets: number[]; optimizeStage: number; optimizeApply: number; historyReads: number; receiptReads: number } = {
 		mindRecall: [], sessionRecall: [], nativeRememberInputs: [], sessionRememberInputs: [], nativeForget: 0, sessionForget: 0, optimizeInspect: 0, inspectOffsets: [], optimizeStage: 0, optimizeApply: 0, historyReads: 0, receiptReads: 0,
 	};
-	const state = { sessionCurrent: true, ownerGeneration: 0, holdInspection: false, releaseInspection: undefined as ((value: typeof inspection) => void) | undefined, onHistoryRead: undefined as (() => void) | undefined };
+	const state = { homeWorkspace: false, sessionCurrent: true, ownerGeneration: 0, holdInspection: false, releaseInspection: undefined as ((value: typeof inspection) => void) | undefined, onHistoryRead: undefined as (() => void) | undefined };
 	const mind = {
-		inspectionScope: () => ({ persona: "elite", projectRoot: "/work/project" }),
+		inspectionScope: () => ({ persona: "elite", projectRoot: "/work/project", ...(state.homeWorkspace ? { homeWorkspace: true as const } : {}) }),
 		remember: async (input: unknown) => { calls.nativeRememberInputs.push(input); return { ok: true, entry: nativeEntry }; },
 		recall: async (_query: string, scope: string) => { calls.mindRecall.push(scope); return { hits: [nativeEntry], locations: [{ targets: ["persona"] }], total: 1, withheldUnsafe: 0 }; },
 		readMemory: async (id: string, scope: string) => ({ ok: true, entries: [{ entry: { ...nativeEntry, id }, target: scope === "short" ? "project" : "persona" }], total: 1, withheld: 0 }),
@@ -82,14 +82,18 @@ test("the model sees string choices for storage and retrieval without a nested l
 test("memory guidance maps task context and durable scopes without treating scope as consent", () => {
 	const h = makeToolHarness();
 	const declaration = JSON.stringify(h.tool);
-	assert.match(declaration, /term=session/);
-	assert.match(declaration, /models, strategies, and task constraints/);
-	assert.match(declaration, /stable repository facts/);
+	assert.match(declaration, /session = uncertain or one task/);
+	assert.match(declaration, /models, strategies, constraints/);
+	assert.match(declaration, /stable repo facts/);
 	assert.match(declaration, /all projects of this persona/);
 	assert.match(declaration, /across personas/);
 	assert.match(declaration, /not authenticated consent/);
-	assert.match(declaration, /model chooses lifetime and scope from meaning and context/i);
-	assert.match(declaration, /users need not name API scopes/i);
+	assert.match(declaration, /choose lifetime and scope from meaning/i);
+	assert.match(declaration, /users need not name them/i);
+	assert.match(declaration, /narrowest/i);
+	assert.match(declaration, /same repo.*project/i);
+	assert.match(declaration, /changing tags changes the id/i);
+	assert.match(declaration, /only if useful later and wanted/i);
 });
 
 async function execute(harness: ReturnType<typeof makeToolHarness>, params: Record<string, unknown>) {
@@ -108,6 +112,29 @@ test("recall rejects a write lifetime before lookup and explains the read-only r
 	assert.equal(result.details.ok, true);
 	assert.deepEqual(h.calls.sessionRecall, [search.query]);
 	assert.deepEqual(h.calls.mindRecall, []);
+});
+
+test("expiry mistakes recommend an expiring write, never dropping the user's TTL", async () => {
+	const h = makeToolHarness();
+	for (const params of [{ term: "long" }, { term: "long", scope: "shared" }, { term: "short", scope: "persona" }]) {
+		const result = await execute(h, { action: "remember", ...params, ttlHours: 2, kind: "objective", text: "Restore service." });
+		assert.equal(result.details.ok, false);
+		assert.match(result.content[0]!.text, /term.*short.*ttlHours.*2/i);
+		assert.doesNotMatch(result.content[0]!.text, /omit ttlHours/i);
+	}
+	assert.equal(h.calls.nativeRememberInputs.length, 0);
+});
+
+test("a memory write reports its audience and leaves tags and destination under caller control", async () => {
+	const h = makeToolHarness();
+	for (const [scope, audience] of [["project", "this project"], ["persona", "across projects"], ["shared", "across personas and projects"]] as const) {
+		const args = { term: "long", scope, kind: "objective", text: "Keep one synthetic ledger.", tags: ["ledger", "registro"] };
+		const result = await execute(h, { action: "remember", ...args });
+		assert.equal(result.details.ok, true);
+		assert.equal(result.details.scope, scope);
+		assert.ok(result.content[0]!.text.includes(audience));
+		assert.deepEqual(h.calls.nativeRememberInputs.at(-1), args);
+	}
 });
 
 test("save receipts promise retained retrieval rather than guaranteed context reinjection", async () => {
@@ -453,4 +480,38 @@ test("memory optimize drops a late inspection when the native session owner chan
 	assert.equal(result.details.reason, "owner_changed");
 	assert.match(result.content[0]!.text, /owner changed/i);
 	assert.doesNotMatch(result.content[0]!.text, /fingerprint-1/);
+});
+
+test("saved facts are written in English with quoted text, names and paths verbatim", () => {
+	const declaration = JSON.parse(JSON.stringify(makeToolHarness().tool));
+	assert.match(declaration.parameters.properties.text.description, /declarative fact in English, quoted text, names and paths verbatim/);
+});
+
+test("receipts name the real audience: a promoted fact, and a project fact saved outside a repository", async () => {
+	const h = makeToolHarness();
+	for (const [scope, audience] of [[undefined, "this project"], ["persona", "this persona across projects"], ["shared", "across personas and projects"]] as const) {
+		const promoted = await execute(h, { action: "promote", id: "memory-source-1", ...(scope ? { scope } : {}) });
+		assert.equal(promoted.details.ok, true);
+		assert.ok(promoted.content[0]!.text.includes(`(${audience}; no automatic expiry)`), promoted.content[0]!.text);
+	}
+	h.state.homeWorkspace = true;
+	for (const params of [{ term: "long", scope: "project" }, { term: "short" }]) {
+		const saved = await execute(h, { action: "remember", ...params, kind: "note", text: "A fact saved from the home directory." });
+		assert.match(saved.content[0]!.text, /the home directory, not a repository/);
+		assert.match(saved.content[0]!.text, /recall\/read only: outside a repository, project facts are not added to context/);
+		assert.doesNotMatch(saved.content[0]!.text, /ranked for bounded context/);
+	}
+	const persona = await execute(h, { action: "remember", term: "long", scope: "persona", kind: "note", text: "A fact for this persona." });
+	assert.match(persona.content[0]!.text, /this persona across projects[\s\S]+ranked for bounded context/);
+	assert.match((await execute(h, { action: "promote", id: "memory-source-1" })).content[0]!.text, /recall\/read only/);
+});
+
+test("an expiry on a durable destination is refused by its own cause, and an invalid scope stays an invalid scope", async () => {
+	const h = makeToolHarness();
+	const text = async (params: Record<string, unknown>) => (await execute(h, { action: "remember", kind: "note", text: "Fact.", ttlHours: 2, ...params })).content[0]!.text;
+	assert.match(await text({ term: "long", scope: "project" }), /ttlHours requires term=short in project scope/);
+	assert.match(await text({ term: "short", scope: "persona" }), /ttlHours expires a project fact; persona and shared memory is durable/);
+	assert.match(await text({ term: "short", scope: "shared" }), /persona and shared memory is durable/);
+	assert.match(await text({ term: "short", scope: "both" }), /scope is invalid: short-term scope must be project/);
+	assert.equal(h.calls.nativeRememberInputs.length, 0);
 });

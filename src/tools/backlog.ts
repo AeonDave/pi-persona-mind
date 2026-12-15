@@ -22,21 +22,21 @@ export type GetMind = (ctx: ExtensionContext) => MindService;
 
 const BacklogParams = Type.Object({
 	action: Type.Enum(["add", "list", "take", "done", "drop"], { type: "string",
-		description: "add = queue a lead · list = show items · take = claim (in progress) · done / drop = close",
+		description: "add = queue · list = show · take = claim · done / drop = close",
 	}),
-	text: Type.Optional(Type.String({ maxLength: MAX_BACKLOG_TEXT_CHARS, description: "add: the lead/task to defer. Required for add." })),
-	tags: Type.Optional(Type.Array(Type.String({ maxLength: MAX_BACKLOG_TAG_CHARS }), { maxItems: MAX_BACKLOG_TAGS, description: "add: optional tags" })),
-	dueInSeconds: Type.Optional(Type.Number({ exclusiveMinimum: 0, description: "add: wake me about this item after N seconds (a durable alarm re-armed across restarts). Extends the 48h auto-delete so the wake can still fire." })),
-	ttlHours: Type.Optional(Type.Number({ exclusiveMinimum: 0, description: "add: hours until this lead is deleted (default 48). A later dueInSeconds wins." })),
-	id: Type.Optional(Type.String({ maxLength: MAX_BACKLOG_ID_CHARS, description: "take/done/drop: the item id (see list)" })),
-	note: Type.Optional(Type.String({ maxLength: MAX_BACKLOG_NOTE_CHARS, description: "done/drop: why (optional)" })),
+	text: Type.Optional(Type.String({ maxLength: MAX_BACKLOG_TEXT_CHARS, description: "add (required): the lead/task to defer" })),
+	tags: Type.Optional(Type.Array(Type.String({ maxLength: MAX_BACKLOG_TAG_CHARS }), { maxItems: MAX_BACKLOG_TAGS, description: "add: tags" })),
+	dueInSeconds: Type.Optional(Type.Number({ exclusiveMinimum: 0, description: "add: wake me after N seconds (durable alarm; extends the 48h life so it can fire)" })),
+	ttlHours: Type.Optional(Type.Number({ exclusiveMinimum: 0, description: "add: hours until deletion (default 48); a later dueInSeconds wins" })),
+	id: Type.Optional(Type.String({ maxLength: MAX_BACKLOG_ID_CHARS, description: "take/done/drop: item id (see list)" })),
+	note: Type.Optional(Type.String({ maxLength: MAX_BACKLOG_NOTE_CHARS, description: "done/drop: optional reason" })),
 	state: Type.Optional(
 		Type.Enum(BACKLOG_STATES, { type: "string",
-			description: "list: filter to this state; omitted means unfinished open/taken work",
+			description: "list: filter; omitted = open/taken",
 		}),
 	),
-	all: Type.Optional(Type.Boolean({ description: "list: include every persona's items (default: only this persona's)" })),
-	max: Type.Optional(Type.Number({ description: "list: maximum results, clamped to 1..50 (default 20)" })),
+	all: Type.Optional(Type.Boolean({ description: "list: every persona's items (default: this persona's)" })),
+	max: Type.Optional(Type.Number({ description: "list: clamped 1..50 (default 20)" })),
 }, { additionalProperties: false });
 
 interface ToolResult {
@@ -71,15 +71,14 @@ export function registerBacklogTool(pi: MindToolRegistrar, getMind: GetMind): vo
 	pi.registerTool({
 		name: "backlog",
 		label: "Backlog",
-		promptSnippet: "backlog — persist unfinished or blocked project intent across compaction and restarts",
+		promptSnippet: "backlog — persist unfinished or blocked project intent across compaction and restart",
 		promptGuidelines: [
-			"When work is deferred, blocked, or deliberately left incomplete, record one actionable `backlog add`; close it with `done` or `drop` when resolved. Leads auto-delete after ~48h — promote anything that must survive into long-term `memory`. Do not queue routine next steps you will complete in the current turn.",
+			"Record one actionable `backlog add` for deferred, blocked or incomplete work; close it with done/drop. Promote anything that must outlive ~48h into long-term `memory`. Don't queue steps you'll finish this turn.",
 		],
 		description: [
-			"Your deferred-intent backlog — leads and tasks to come back to, per project. `add` a lead so",
-			"it survives compaction and restart for about 48 hours (then it is deleted); optionally attach",
-			"a wake time. `take` to claim one, `done`/`drop` to close it, `list` to review. Park a blocked",
-			"vector here instead of abandoning it. Durable identity belongs in long-term memory, not here.",
+			"Per-project deferred-intent backlog. `add` a lead or task so it survives compaction and restart for about",
+			"48 hours, optionally with a wake time; `take` claims, `done`/`drop` close, `list` reviews. Park a blocked",
+			"vector here instead of abandoning it.",
 		].join(" "),
 		parameters: BacklogParams,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
