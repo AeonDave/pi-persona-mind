@@ -670,6 +670,16 @@ test("one incidental exact word hides nothing that a request without it shows", 
 	assert.equal(renderMindSelection({ ...input, query: "What should I do next?" }).topical, true, "the incidental word does count as a match of its own");
 });
 
+test("a stored identity objective is dated reference data, not evidence of the current task", () => {
+	const goal = fact("objective", "Quarzo migration completed.", 20);
+	const input = { persona: "dev", ltm: [goal], stm: [], backlog: [], now: T0 };
+	const text = renderMind({ ...input, query: "Review a different repository." });
+	assert.match(text, /Quarzo migration completed\. \(recorded 2026-06-26; not a current task assignment\)/);
+	assert.equal(renderMind({ ...input, now: T0 + 34 * DAY, query: "Quarzo" }), text);
+	assert.match(renderMind({ ...input, lean: true }), /- Quarzo migration completed\.\n/, "do not change a saved worker's lean prompt");
+	assert.doesNotMatch(renderMind({ ...input, ltm: [{ ...goal, recordedAt: "unreadable" }] }), /NaN|Invalid Date/);
+});
+
 test("an objective last seen 20 days ago is the goal for the supervisor and for a worker, however full the tier", () => {
 	const goal = fact("objective", "Ship the quarzo importer.", 20);
 	const ltm = [goal, ...FILLERS.map((text, i) => fact("note", text, 1 + i / 100))];

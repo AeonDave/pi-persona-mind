@@ -19,6 +19,8 @@ Missing/incompatible presence leaves tools inactive and suppresses capture, stor
 injection and reminders. A settings file or installed npm package is not proof of an active
 companion. Mind requires Persona 1.18.1 or later for these paired contracts. Its optional npm
 peer declares that requirement without auto-installing or activating another extension.
+Use Persona 2.0.0 or later to isolate the internal review worker from inherited memory.
+The v1 handshake alone does not guarantee that isolation on earlier Persona releases.
 
 The node-only core has no Pi imports. The factory wires native Pi hooks, tools, scope, scheduling
 and lifecycle owners. Session persistence uses Pi's public SessionManager and appendEntry contracts.
@@ -282,6 +284,12 @@ record content or claiming rollback.
 
 ## Reviewing branch saves with the supervisor
 
+An operator can inspect the branch without a model via `/mind optimize inspect session`.
+The command displays 20 rows per expandable result card, including a literal continuation
+command for the next page. It uses the same inventory and owner checks as the tool. A card
+is part of native session history; the command does not edit memory, start a worker, send a
+user message or authorize a later change. It is not a semantic audit.
+
 Ask the active agent to audit the session's saves. The read-only tool call
 `memory { action: "optimize", mode: "inspect", scope: "session" }` pages through active branch
 notes plus still-live, safe saves, renewals and promotions identified by structured receipts in
@@ -301,6 +309,18 @@ authorized maintenance only, verify the destination copy before considering a se
 forget. This is not an atomic move: stop on failed verification, ambiguous IDs or collateral
 copies (`scope=project` addresses working **and** durable project records). Do not extend
 lifetime implicitly. This does not admit shared or session records to an optimizer worker.
+
+### Branch inspection decision · 2026-12-16
+
+In a guarded development trial, Sonnet 5.5 low inspected the seven-record branch before
+a requested relocation on one of two prompt wordings. A stricter instruction to inspect
+first and finish every page also passed only one of two. Both variants moved the authorized
+synthetic record, checked the destination and asked about the ambiguous recipient. A
+test-only hook restricted writes; the results are not a guarantee of production behavior.
+No prompt change was adopted. Use the explicit operator command for a deterministic
+inventory. It cannot certify what a model considered or change memory. A persona objective
+can still be relevant across projects: correcting a misplaced one requires actual intent,
+not its age or similarity.
 
 ## Explicit consolidation
 
@@ -643,7 +663,9 @@ single digit unless it is the whole query.
 
 - **Standing core.** Per owner group (the persona's own facts, shared facts, durable project facts,
   working facts): the three newest invariants, two newest preferences and newest convention, and in
-  the persona tier the newest identity objective, however old. They sit beside the entry cap and do
+  the persona tier the newest identity objective, however old. The supervisor sees the recording
+  date in UTC and a reminder that the saved objective does not assign the current task. No completion
+  or project membership is inferred from age, text or an unavailable receipt. These rows sit beside the entry cap and do
   not depend on the request. Later facts (see below) also sit beside the cap, so a request changes
   how many rows a tier offers only by at most two later facts, or by one fewer when a fact stored in
   two tiers is listed by the upper tier. Shared rules have their own allowance, so newer persona

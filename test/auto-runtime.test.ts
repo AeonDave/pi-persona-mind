@@ -1,9 +1,9 @@
 /** Actual Pi lifecycle/tool pipeline; only the worker transport is an offline protocol fixture. The automatic path must never reach it. */
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
@@ -110,7 +110,11 @@ test("native automatic consolidation reports an apply failure as one attention c
 	try {
 		h = await runtimeHarness(root, entry, [worker.factory]); await h.bind();
 		const scope = resolveScope(h.agentDir, h.cwd, { persona: null });
-		await writeFile(`${scope.paths.ltm}.optimize-history.json`, "{ not json");
+		// Startup may return while migration is still running. The fixture,
+		// not an unrelated background writer, owns this corrupt history.
+		const history = `${scope.paths.ltm}.optimize-history.json`;
+		await mkdir(dirname(history), { recursive: true });
+		await writeFile(history, "{ not json");
 		h.session.setActiveToolsByName(["memory"]);
 		h.faux.setResponses([fauxAssistantMessage(notes.map((text) => fauxToolCall("memory", { action: "remember", term: "long", scope: "persona", kind: "convention", text })), { stopReason: "toolUse" }), fauxAssistantMessage("Saved.")]);
 		await h.session.prompt("Save these verified conventions.");
@@ -118,6 +122,7 @@ test("native automatic consolidation reports an apply failure as one attention c
 		assert.match(JSON.stringify(cards(h)), /"attention":true/);
 		assert.ok(h.notifications.some((message) => message === "mind · persona consolidation needs attention"));
 		assert.equal(JSON.parse(await readFile(scope.paths.ltm, "utf8")).entries.length, 2, "nothing was dropped");
+		assert.equal(await readFile(history, "utf8"), "{ not json", "corrupt history was not overwritten");
 		assert.equal(worker.requests.length, 0);
 	} finally { await h?.dispose(); await rm(root, { recursive: true, force: true }); }
 });

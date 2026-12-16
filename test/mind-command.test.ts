@@ -87,6 +87,15 @@ test("explicit optimize commands start a worker while inspect remains read-only 
 	assert.match(notices.at(-1) ?? "", /excluded.*inspect shared/i);
 });
 
+test("operator branch inspection accepts a page only with its fingerprint, never starts a writer", () => {
+	const fingerprint = "b".repeat(64);
+	assert.deepEqual(parseMindCommand("optimize inspect session"), { type: "inspect-branch", offset: 0 });
+	assert.deepEqual(parseMindCommand("optimize inspect session 20 " + fingerprint), { type: "inspect-branch", offset: 20, fingerprint });
+	for (const tail of ["20", "-1 " + fingerprint, "20 fake", "20 " + fingerprint + " apply", "0 " + fingerprint, "999999 " + fingerprint]) {
+		assert.equal(parseMindCommand("optimize inspect session " + tail).type, "invalid", tail);
+	}
+});
+
 test("automatic optimization command grammar accepts only status and explicit session switches", () => {
 	assert.deepEqual(parseMindCommand("optimize auto"), { type: "optimize-auto", action: "status" });
 	for (const action of ["status", "on", "off"] as const) {

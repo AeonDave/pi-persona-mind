@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## [1.0.0](https://github.com/AeonDave/pi-persona-mind/releases/tag/v1.0.0) - 2026-12-16
+
+- Inspect the active branch directly with `/mind optimize inspect session`. The command uses
+  the same read-only pages as the supervisor tool and starts no worker. The supervisor's
+  context dates stored objectives and distinguishes them from current task assignments.
 
 ### Retrieval and context
 

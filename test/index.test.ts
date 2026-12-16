@@ -327,6 +327,37 @@ test("inspector displays the prepared native session context and closes on branc
 	await m.handlers.get("session_shutdown")?.({}, ctx);
 });
 
+test("an operator can inspect all branch pages without depending on a model call or starting review", async (t) => {
+	const cwd = join(dir, "operator-inventory", "repo");
+	const manager = SessionManager.inMemory(cwd);
+	const m = mockPi({}, () => manager);
+	const ctx = { ...ctxFor(cwd), sessionManager: manager };
+	let launches = 0;
+	m.events.on("pi-persona:mind-worker:v1", () => { launches++; });
+	createExtension(m.pi, { agentDir: join(dir, "operator-inventory", "profile") });
+	await m.handlers.get("session_start")?.({}, ctx);
+	t.after(async () => { await m.handlers.get("session_shutdown")?.({}, ctx); });
+	const save = async (i: number) => {
+		const r = await m.tools.get("memory")!.execute("s" + i, { action: "remember", term: "session", kind: "note", text: "Scope sample " + i + "." }, undefined, undefined, ctx);
+		assert.equal(r.details.ok, true);
+	};
+	for (let i = 0; i < 21; i++) await save(i);
+	const { handler } = m.commands.get("mind")!;
+	await handler("optimize inspect session", ctx);
+	const first = commandTexts(m).at(-1) ?? "";
+	assert.match(first, /20\/21 active facts/);
+	const more = first.match(/\/mind optimize inspect session 20 [0-9a-f]{64}/)?.[0];
+	assert.ok(more);
+	await handler(more.slice(6), ctx);
+	assert.match(commandTexts(m).at(-1)!, /1\/21 active facts/);
+	await save(22);
+	await handler(more.slice(6), ctx);
+	assert.match(ctx.notifications.at(-1) ?? "", /restart/i);
+	assert.equal(launches, 0);
+	assert.equal(m.messages.length, 0);
+	assert.equal((await m.tools.get("memory")!.execute("r", { action: "recall", scope: "session" }, undefined, undefined, ctx)).details.total, 22);
+});
+
 test("native review commands launch through Persona and require a separate approved apply", async () => {
 	const cwd = join(dir, "knowledge-review-wiring", "project");
 	await mkdir(cwd, { recursive: true });

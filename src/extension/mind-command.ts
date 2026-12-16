@@ -7,7 +7,8 @@ import type { Scope } from "../core/scope.ts";
 import type { MindService } from "../core/service.ts";
 import type { SessionMemory } from "../session-memory.ts";
 import type { MemoryOptimizer } from "../core/optimize-service.ts";
-import { formatOptimizeApplied, formatOptimizeFailure, formatOptimizeInspection, formatOptimizePlan, formatOptimizeUndone } from "../tools/memory-optimize.ts";
+import { DEFAULT_STORE_MAX_ENTRIES } from "../core/store.ts";
+import { inspectBranchSaves, formatOptimizeApplied, formatOptimizeFailure, formatOptimizeInspection, formatOptimizePlan, formatOptimizeUndone } from "../tools/memory-optimize.ts";
 import { isOptimizeTarget } from "../core/optimize.ts";
 import { runMindActivity } from "./activity.ts";
 import type { MindActivityRunner } from "./activity.ts";
@@ -37,6 +38,7 @@ export type MindCommand =
 	| { type: "history"; target?: MindOptimizeTarget; receiptId?: string; offset?: number }
 	| { type: "optimize-run"; target?: Exclude<MindOptimizeTarget, "shared"> }
 	| { type: "optimize-shared-refused" }
+	| { type: "inspect-branch"; offset: number; fingerprint?: string }
 	| { type: "optimize-inspect"; target: MindOptimizeTarget }
 	| { type: "optimize-show"; planId: string }
 	| { type: "optimize-apply"; planId: string }
@@ -116,6 +118,7 @@ export function registerMindCommands(pi: ExtensionAPI, deps: MindCommandDeps): v
 				"/persona-mind reset [workspace] — clear this project's short-term memory and backlog",
 				"/persona-mind migrate-persona — explicitly import an ambiguous historical persona alias",
 				"/persona-mind optimize [all|project|project-long|persona] — bare/all reviews each allowed tier in one bounded sequential pass; a named tier stays single-target",
+				"/mind optimize inspect session — read-only branch inventory, not a model review; follow the page link before editing.",
 				"/persona-mind optimize inspect [project|project-long|persona|shared] — read-only inspection; shared changes require a manually reviewed workflow.",
 				"/persona-mind optimize show <planId> — inspect exact staged text; /persona-mind optimize apply <planId> commits that plan only",
 				"/persona-mind optimize history [target] — inspect bounded durable before/after receipts; /persona-mind optimize undo <receiptId> [target] restores unchanged affected facts (target defaults to project)",
@@ -241,6 +244,23 @@ export function registerMindCommands(pi: ExtensionAPI, deps: MindCommandDeps): v
 			const result = active.optimizer.getPlan(command.planId);
 			const formatted = result.ok ? formatOptimizePlan(result) : formatOptimizeFailure(result);
 			publish(ctx, deps, "Staged memory optimization plan", formatted.content[0]?.text ?? "No result.", "Staged memory plan is in the expandable card.");
+			return;
+		}
+		if (command.type === "inspect-branch") {
+			const active = !deps.isDelegatedLeg && captureOptimizer(deps, ctx);
+			if (!active) { ctx.ui.notify("Branch inspection requires an active supervisor.", "warning"); return; }
+			const current = () => optimizerIsCurrent(deps, ctx, active.optimizer, active.ownerCurrent);
+			try {
+				const page = await inspectBranchSaves(ctx, deps.getMind(ctx), deps.getSessionMemory(), command.offset, 20, command.fingerprint);
+				if (!current()) return;
+				const body = page.content[0]?.text ?? "Inventory unavailable.";
+				if (!page.details.ok) { ctx.ui.notify(body, "warning"); return; }
+				const { nextOffset, fingerprint } = page.details;
+				const next = nextOffset === undefined ? "" : `\nNext page: /mind optimize inspect session ${nextOffset} ${fingerprint}`;
+				publish(ctx, deps, "Branch saves · read only", body + next);
+			} catch {
+				if (current()) ctx.ui.notify("Branch inspection unavailable. Check /mind doctor; no repair attempted.", "warning");
+			}
 			return;
 		}
 		if (command.type === "optimize-inspect") {
@@ -428,6 +448,14 @@ export function parseMindCommand(args: string): MindCommand {
 			if (parts.length === 2) return { type: "optimize-auto", action: "status" };
 			if (parts.length === 3 && (parts[2] === "status" || parts[2] === "on" || parts[2] === "off")) return { type: "optimize-auto", action: parts[2] };
 			return { type: "invalid", message: USAGE };
+		}
+		if (parts[1] === "inspect" && parts[2] === "session") {
+			if (parts.length === 3) return { type: "inspect-branch", offset: 0 };
+			const offset = Number(parts[3]);
+			const fingerprint = original[4];
+			if (parts.length === 5 && /^[1-9]\d*$/.test(parts[3]!) && offset <= DEFAULT_STORE_MAX_ENTRIES
+				&& fingerprint && /^[a-f0-9]{64}$/.test(fingerprint)) return { type: "inspect-branch", offset, fingerprint };
+			return { type: "invalid", message: "Restart with /mind optimize inspect session or copy the complete next-page command." };
 		}
 		if (parts[1] === "inspect" && parts.length === 2) return { type: "optimize-inspect", target: "project" };
 		if (parts[1] === "inspect" && parts.length === 3 && isOptimizeTarget(parts[2])) return { type: "optimize-inspect", target: parts[2] };

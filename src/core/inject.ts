@@ -100,7 +100,7 @@ function timestamp(value: string): number {
 	return Number.isFinite(parsed) ? parsed : Number.NEGATIVE_INFINITY;
 }
 
-function memoryLine(entry: MemoryEntry, section: Section, labels: string, now: number): string {
+function memoryLine(entry: MemoryEntry, section: Section, labels: string, now: number, lean: boolean): string {
 	const text = safeText(entry.text);
 	const prefix = `- ${labels}`;
 	if (entry.expiresAt || section === "stm") {
@@ -109,7 +109,14 @@ function memoryLine(entry: MemoryEntry, section: Section, labels: string, now: n
 		const warning = nearExpiry(entry, now, NEAR_EXPIRY_MS) ? "⚠️ verify — " : "";
 		return `${prefix}${warning}${text} (${when})`;
 	}
-	if (section === "objective") return prefix + text;
+	if (section === "objective") {
+		// Pinning is not task selection. An absolute date does not tick in the
+		// prefix; keep the existing lean bytes bound into saved worker sessions.
+		if (lean) return prefix + text;
+		const recorded = timestamp(entry.recordedAt);
+		const date = Number.isFinite(recorded) ? new Date(recorded).toISOString().slice(0, 10) : "?";
+		return `${prefix}${text} (recorded ${date}; not a current task assignment)`;
+	}
 	return `${prefix}[${entry.kind}] ${text} (${ageLabel(entry.recordedAt, now)})`;
 }
 
@@ -394,7 +401,7 @@ export function renderMindSelection(input: RenderMindInput): { text: string; top
 			pool.push({
 				key: `${section}:${order}:${entry.id}`,
 				section: rowSection,
-				line: memoryLine(working ?? project ?? entry, rowSection, labels, input.now),
+				line: memoryLine(working ?? project ?? entry, rowSection, labels, input.now, lean),
 				priority: working ? 0 : project ? 1 : shared && !privateCopy ? 3 : 2,
 				fallback: !shown.has(entry) && !topics.has(entry)
 					&& ![entry, working, project].some((copy) => copy && continuity.has(copy)),
