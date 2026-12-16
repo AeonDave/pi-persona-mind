@@ -60,14 +60,14 @@ coupled through a versioned local companion handshake to
   persistent, are not copied to a new session, and stay absent from delegated workers. A non-persistent
   host session reports in-memory storage; forget is a branch-local tombstone.
 - AUTO strong direct-user cue capture writes only native session notes; even explicit “remember”,
-  “from now on”, or durable wording does not write project/persona/shared stores or dirty optimizer
-  targets. Capture feedback states session-only lifetime and does not claim durable storage. Prompt
+  “from now on”, or durable wording does not write project/persona/shared stores or arm the automatic
+  consolidation pass. Capture feedback states session-only lifetime and does not claim durable storage. Prompt
   mode remains nudge-only; off disables capture; foreign/quoted/worker content remains non-direct.
   Broader persistence requires a deliberate memory call with an explicit scope chosen from actual intent.
   Never fall back to durable storage if a native session append fails.
 - Explicit consolidation: bare `/mind optimize` (or `all`) reviews one bounded window per allowed
-  nonshared target, sequentially, at most three workers; a named target stays single. It bypasses the
-  automatic dirty and auto-off gates, never the owner, busy, validation or CAS safeguards. Keep the real
+  nonshared target, sequentially; a named target stays single. It needs no new save and ignores the
+  automatic on/off setting, but never bypasses the owner, busy, validation or CAS safeguards. Keep the real
   Persona worker on the exact session model (no fallback, no tools), strict JSON, provenance, preview,
   apply and receipt, and honest bounded no-op/skip diagnostics: a skipped page does not prove a target
   empty. Stop a batch on cancellation, owner change or failed/refused/uncertain work. Shared is refused
@@ -80,11 +80,9 @@ coupled through a versioned local companion handshake to
   Similarity is advisory.
 - A worker's operation applies only if `consolidationRisks` accepts it: the replacement is one of its
   records, unchanged, and restates every other in full, exactly, with none stated later or outliving
-  it (the rule: [DESIGN](docs/DESIGN.md#explicit-consolidation)). Compare text exactly: never fold
-  case, marks or symbols, never add a word list. Judge each operation alone; a reworded or joined
-  merge is only a suggestion. A replacement that is its latest source stores its own text and keeps
-  its dates and expiry; any other keeps its sources' earliest `recordedAt`, earliest expiry and latest
-  `lastSeenAt`.
+  it (the rule and the dates a replacement keeps: [DESIGN](docs/DESIGN.md#explicit-consolidation)).
+  Compare text exactly: never fold case, marks or symbols, never add a word list. Judge each operation
+  alone; a reworded or joined merge is only a suggestion.
 - Automatic consolidation is user-authorized, on by default unless `PI_PERSONA_MIND_OPTIMIZE=off`,
   switchable per session, and uses no model. It acts only on records a save just created, never
   changes such a record (its text, tags and id stay those the save returned) and drops only older
@@ -111,16 +109,17 @@ coupled through a versioned local companion handshake to
   receives focus only while searching. Keep owner revocation and close-before-action safeguards.
 - Rotate completed explicit review over older records/pages; account for actual byte admission,
   preserve newest-fact inclusion, and never mark stopped/interrupted work as completed. No unbounded
-  sweeper. Optimizer receipts precede replacement and persist at most 32/2MiB per target; unresolved
-  prepared receipts are protected unless the store still holds the bytes they were prepared against
-  (then the replacement is not in effect and they settle rejected; same store, owner and target only).
+  sweeper. Optimizer receipts precede replacement and are bounded per target
+  ([DESIGN](docs/DESIGN.md#explicit-consolidation)); unresolved prepared receipts are protected
+  unless the store still holds the bytes they were prepared against (then the replacement is not in
+  effect and they settle rejected; same store, owner and target only).
   Undo compares affected facts and owner generation under lock, never restores expired STM or
   clobbers unrelated writes. Propagate uncertain-finalization warnings.
 - Injection has one policy for every request, the preview included. A request only orders the rows
   for the cap and never hides a fact a heuristic alone would hide: topic matches take the entry-cap
   slots first, by score. The standing core and the persona's newest objective sit beside the cap, and
   so do up to `MAX_LATER_FACTS` later facts of the matches; a tier that fits renders the same bytes
-  for any request. The newest objective takes the token budget ahead of every match. A delegated
+  for any request. The newest objective and the standing invariants take the token budget ahead of every match. A delegated
   worker is the exception: its entry cap bounds every row, its goal and newest invariant first. List
   a fact once per block, and never let a tier that does not list it hide it. Render selected rows in
   an order independent of the query: the reference keeps its earlier position only while its text is
@@ -140,14 +139,14 @@ coupled through a versioned local companion handshake to
 - Retrieval uses one lexical/tag/path ranker; do not introduce a second recall policy. Matches
   preserve Unicode and exact-term priority; identifier, vowel-accent and word-ending bridges have
   lower weight. Keep numeric versions exact and retain negation/exception terms. Test false positives
-  as well as hits. Explicit recall breaks equal scores, and orders an empty query, by `recordedAt`
-  (the timestamp the printed age counts from), then kind. The same-subject rule (`sameSubject`,
+  as well as hits. Explicit recall breaks equal scores by `recordedAt` (the timestamp the printed age
+  counts from), then kind; an empty query is ordered by `recordedAt` alone. The same-subject rule (`sameSubject`,
   private to `inject.ts`) serves only the later-fact pairing; a save names no related facts. A
   session note is corrected by forgetting it, then saving the new note.
 - Ordinary `remember supersedes` receipts share the optimizer's history/CAS protocol and retain
   before/after provenance. Historical facts never join active recall or injection; ordinary receipt
   undo is refused. History lists metadata and explicit receipt details are paged, not full-store dumps.
-- Explicit handoffs use one bounded project sidecar (32 entries per persona, 128 KiB for the file)
+- Explicit handoffs use one bounded project sidecar ([bounds](docs/DESIGN.md#cross-session-handoffs))
   with persona ownership, native session/branch origin and revision checks. No automatic
   expiry/eviction, injection or worker access. Complete requires a resolution; pending text remains
   historical. Recheck accepting owners under the store lock and reject malformed/unsafe persisted

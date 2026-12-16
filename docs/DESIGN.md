@@ -79,9 +79,10 @@ so, renews it and removes the short-term copy. Saved facts are written in Englis
 commands, names and paths verbatim, whatever language the conversation uses: one storage language
 keeps tags, recall queries and the standing rules consistent across projects. Nothing enforces it,
 and an automatic capture keeps the user's own words. A prompt in another language than the stored
-facts cannot select among them; it sees the same block as any other request (see Ranking and
-selection). A save that names a `supersedes` id stored in another tier is refused with that tier's
-address: a narrower or wider save never deletes a fact other projects or personas still read.
+facts matches only through the words they share (names, paths, technical terms); one that shares none
+sees the same block as any request that matches nothing (see Ranking and selection). A save that
+names a `supersedes` id stored in another tier is refused with that tier's address: a narrower or
+wider save never deletes a fact other projects or personas still read.
 
 A save whose `supersedes` id retired nothing keeps the save and says so (`replaced: false` in its
 details): either the id is the saved fact's own record, so there was nothing to retire, or it matched
@@ -281,7 +282,7 @@ record content or claiming rollback.
 
 ## Explicit consolidation
 
-Bare `/mind optimize` (and `/mind optimize all`) launches one bounded real Persona-hosted LLM review for each currently allowed nonshared target, sequentially, at most three workers; home allows only persona. A named `/mind optimize project|project-long|persona` remains one target. Each worker uses the exact session model and existing worker admission, prompt, strict JSON validation, provenance, preview, CAS apply and durable receipt pipeline. Explicit requests bypass the automatic dirty and auto-off gates but honor current owner, idle/busy, single-flight and safety checks. The command returns after scheduler acceptance, before store inspection or worker admission; the default toast lists allowed targets and says one bounded window per tier will run sequentially. Completion is displayed as ordinary target-qualified Mind result cards, without a separate activity row.
+Bare `/mind optimize` (and `/mind optimize all`) launches one bounded real Persona-hosted LLM review for each currently allowed nonshared target, sequentially, at most three workers; home allows only persona. A named `/mind optimize project|project-long|persona` remains one target. Each worker uses the exact session model and existing worker admission, prompt, strict JSON validation, provenance, preview, CAS apply and durable receipt pipeline. Explicit requests need no new save and ignore the automatic on/off setting, but honor current owner, idle/busy, single-flight and safety checks. The command returns after scheduler acceptance, before store inspection or worker admission; the default toast lists allowed targets and says one bounded window per tier will run sequentially. Completion is displayed as ordinary target-qualified Mind result cards, without a separate activity row.
 
 Each tier inspects only one bounded page/window; no-input results show target-local counts, page coverage and a typed reason (invalid input, empty/exhausted page, no safe/owned facts, a single short fact, or insufficient full-record budget), followed by the explicit statement that no worker started and no memory changed. An empty page is not a claim that the whole target is empty. A completed worker returning no operations is a reviewed no-op, not a skipped tier. Skipped tiers and reviewed no-ops allow the batch to continue; cancellation, owner change, failed/refused/uncertain workers or writes stop later tiers. A terminal explicit batch report names the accepting/current target and, when any remain, prominently lists the exact tiers not yet examined; earlier skipped, reviewed, or applied tiers are not called unreviewed. Stale lifecycle work emits no report.
 
@@ -307,8 +308,9 @@ plan/CAS boundary. Kind does not change lifetime: consolidating owned short-term
 project STM and preserves the earliest expiry. Unrelated rows survive, and semantic deletion by age is
 not introduced. A merge count does not establish semantic truth.
 
-The explicit worker and the automatic pass share one wording check, `consolidationRisks`. It uses no
-word list and folds nothing, so it behaves the same in every language and script. The host applies an
+The explicit worker and the automatic pass apply one wording rule, built from the same helpers in
+core/auto-optimize.ts. `consolidationRisks` checks the worker's operations against it; the automatic
+pass builds only operations that rule accepts. The rule uses no word list and folds nothing, so it behaves the same in every language and script. The host applies an
 operation by itself in one case only: the replacement is one of the operation's records, unchanged;
 every other record is restated in it in full, as whole adjacent sentences in the same order and as
 its exact text; and no other record was stated later than it. The other records are then dropped.
@@ -346,9 +348,9 @@ a person accepts a staged merge, which takes the union of its sources' tags. No 
 one or two languages and misses every synonym) and no folding of case, punctuation or symbols (it
 merges `>=` with `<`, a question with a decision, `Config` with `config`) is used: each guesses which
 characters carry no meaning, and some text proves it wrong. `test/auto-optimize.test.ts` holds the
-meaning-changing, later-statement, symbol, layout and multilingual cases, and a corpus in which ten
-restated pairs, each later record saved, give 8 operations, 9 dropped records and 17 entries reduced
-to 8. Whether an unsupervised model can paraphrase stored facts safely is left open; nothing here
+meaning-changing, later-statement, symbol, layout and multilingual cases, and a corpus of seven
+restated pairs and a three-record chain (ten restated pairs in all), the latest record of each saved,
+gives 8 operations (the 8-record cap), 9 dropped records and 17 entries reduced to 8. Whether an unsupervised model can paraphrase stored facts safely is left open; nothing here
 measures it.
 
 The manual workflow is inspect → stage exact replacements → apply plan ID. An omitted replacement tag
@@ -428,16 +430,18 @@ one of its sentences, latest stated first; a record the checks below withhold st
 64. A record joins the kept one only when the kept record restates it in full, as whole adjacent
 sentences in order and as its exact text (trimmed, Unicode NFC: spacing, tabs, NBSP and line endings
 included; a multi-line record must start a line); it adds no tag the kept record lacks; it does not
-expire later; and the plan rules accept the group (source and provenance bounds, scanner). Cheap
-bounds (tags, expiry, receipt bytes estimated from the records' sizes, lineage count) are checked
-before a candidate's sentence comparison or plan. Dropped records stop joining once the receipt's
+expire later; and the plan rules accept the group (source and provenance bounds, scanner). Receipt
+bytes estimated from the records' sizes and the lineage count are checked before a candidate's
+sentence comparison or plan; the exact-text comparison runs first, then the expiry and tag checks.
+Dropped records stop joining once the receipt's
 before/after images reach 128 KiB.
 
 The kept record's text, tags and content-addressed id stay those the save returned, so the id the
 memory tool reported keeps resolving; it keeps its dates and expiry and gains the dropped ids as
-lineage (a saved record with leading or trailing space keeps nothing). A record that would add a tag
-or differs only in spacing, and restated records that no new save touches, are left to explicit
-`/mind optimize`.
+lineage (a saved record with leading or trailing space keeps nothing). A record that would add a tag,
+and restated records that no new save touches, stay for explicit `/mind optimize`, which can apply a
+tag-adding merge (the kept record then takes the union of tags and a new id). A pair that differs only
+in spacing is dropped by neither path; explicit review only suggests it.
 
 The operations go through preview and CAS apply with a write-ahead receipt, so `/mind optimize
 history` and guarded undo cover them. Each armed record is decided once. A store conflict at preview
@@ -535,7 +539,7 @@ suppress late events; terminal rows have bounded retention. This is cooperative 
 
 In AUTO mode, strong direct-user persistence cues may be captured deterministically before the model
 starts, but every such capture is provisional and writes only a native active-branch session note—never
-external project/persona/shared memory, migration destinations, or optimizer dirty state. This includes
+external project/persona/shared memory, migration destinations, or the automatic pass's armed saves. This includes
 “remember”, “from now on”, and explicitly durable/permanent wording. The receipt says session-only, says
 no durable store was written, and invites a separate deliberate scoped memory call if broader retention
 matches actual user intent; it does not forbid deliberate durable curation. A session append failure has
@@ -550,8 +554,8 @@ original native owner and are never copied to a replacement session. Asynchronou
 same owner guard: results and failures from a previous owner cannot replace the current owner's counts
 or display a stale storage warning after shutdown.
 
-The receipt, a soft-cue or prompt-mode nudge and the one-time empty-mind announcement reach the model
-as a separate hidden `pi-persona-mind-notice` message that `before_agent_start` appends to that run's
+The receipt, the append-failure line, a nudge (soft cue, prompt mode or unknown provenance) and the
+one-time empty-mind announcement reach the model as a separate hidden `pi-persona-mind-notice` message that `before_agent_start` appends to that run's
 input. It holds no stored memory text: session-note ids, fixed failure reasons and static wording. It
 is outside the memory reference and its token estimate, so a notice never changes the reference; F10
 Context shows the reference without it, and Mind never reads its own notice as input, as a capture or
@@ -562,7 +566,8 @@ appended note, or an identical note already held when the cue was not yet acknow
 nudge. A cue captured again after a forget creates a note again and gets its own receipt; repeating
 an acknowledged cue that saves nothing new adds nothing, and the announcement is made once per
 session. A cue counts as acknowledged only when the notice is
-returned from `before_agent_start`. The message's `details`, which Pi does not send to the model,
+returned from `before_agent_start`. A failed append acknowledges nothing, so its warning line repeats
+whenever the cue is saved again and fails again. The message's `details`, which Pi does not send to the model,
 record the acknowledged cues as digests and the announcement; Mind recalls them from the session's
 notice entries at every session start, `/reload` and resume included.
 
@@ -590,9 +595,10 @@ Working facts carry UTC deadlines in the prepared reference and in recall. Share
 labelled. A fact's age label (`today`, `3d`, `2w`, `5mo`, `1y`, `?` for an unreadable date) counts
 UTC calendar days since it was recorded: `today` is the current UTC date, `1d` the previous one, and
 every label that changes on a given day changes at 00:00 UTC, not at the fact's own time of day. The
-latest-write continuity row below uses the same date, and recall lines show the same age. The one
-other clock-driven change is the near-expiry warning on a working fact: 8 listed facts sampled every
-5 minutes for 24 hours, offline, changed the reference only at midnight and at the warning.
+latest-write continuity row below uses the same date, and recall lines show the same age. Besides the
+age labels and the latest-write row, the clock changes the reference at a working fact's near-expiry
+warning, at its expiry and when a backlog item becomes overdue. 8 listed facts sampled every 5 minutes
+for 24 hours, offline, changed the reference only at midnight and at the warning.
 
 Normal injection uses entry caps (8 persona/shared LTM, 4 project LTM, 5 STM, 6 backlog), plus a
 combined 2,400-token planning estimate across all memory blocks, including session notes (up to 600),
@@ -622,9 +628,11 @@ single digit unless it is the whole query.
   kind and recency. A request that matches nothing is the same path with no matches. A tier whose rows
   all fit is listed whole and renders the same bytes for any request.
 - **Carried request.** A bare continuation (fewer than three significant words in the text the
-  ranker scores, ASCII words of one or two letters aside, such as "ok" or "procedi") that matches
-  nothing reuses the ranking of the last request of this branch that matched. A request with words of
-  its own that the store ranked and found matching nothing ends it; a timed-out or failed injection
+  ranker scores, ASCII words of one or two letters aside, such as "ok" or "procedi") is ranked as
+  itself whenever it matches something. Only when it matches nothing in the block being ranked does
+  it reuse the ranking of the last request of this branch that matched, and only if that request
+  still matches something there. Any request that matches becomes the carried one. A request with
+  words of its own that the store ranked and found matching nothing ends it; a timed-out or failed injection
   leaves it as it was. Session notes and stored memory each apply it to their own block. A session
   start or resume, branch navigation and an owner or scope change clear it; compaction does not.
 
@@ -637,12 +645,12 @@ a fact, and differently worded duplicates are not detected.
 
 A delegated worker runs one task: its entry cap bounds every row. Its goal (the persona's newest
 objective) and newest invariant come first and take the token budget first, whatever the request;
-then come its matches, their later facts and its standing rules.
+then come its matches, their later facts, its standing rules and the persona's latest write from today.
 
 Backlog items that are taken, due (any due date) or on topic take the backlog cap first, ordered
 taken before open, overdue before dated before undated, then by match score; the block lists the
 chosen items in the backlog's own order (taken before open, overdue before dated before undated,
-then newest).
+then earliest due date, then newest).
 
 A matched fact also brings the later fact that may correct it. For up to four of the best matches,
 the same ranker looks among records last seen later, in every tier, for one on the matched fact's own
