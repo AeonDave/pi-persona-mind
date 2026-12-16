@@ -34,7 +34,6 @@
   "files": [
     "src",
     "docs/DESIGN.md",
-    "docs/MEMORY-RESEARCH.md",
     "assets/banner.png",
     "README.md",
     "CHANGELOG.md",

@@ -38,9 +38,10 @@ Try this in a repository.
 
 - **Ranked recall.** Search saved facts by words, code identifiers, tags or paths. Mind supplies
   relevant excerpts for the current request, up to a context budget, and refreshes the supervisor’s reference after Pi
-  compacts a tool loop. Your newest standing rules and preferences stay in context whatever the
-  request says, and a short reply such as “ok” keeps the context of the request before it. A
-  request that matches no saved fact gets the newest facts of each kind.
+  compacts a tool loop. Your newest standing rules, preferences and objective stay in context whatever the request
+  says, and a short reply such as “ok” keeps the context of the request before it. A store that fits
+  its entry caps and the token ceiling is listed whole, the same for every request; a larger one
+  lists the facts that match first.
 - **Memory inspector.** Use **F10** to browse full records, inspect prepared context or read the
   active branch’s timeline.
 - **Worker context.** Delegated workers receive a short selection of objectives and durable facts
@@ -79,15 +80,18 @@ Use `/mind handoff list` and `/mind handoff show <id>` to consult it when you re
 ## Maintenance and model usage
 
 Browsing, recall and full-record reads use local data and need no additional model call.
-Automatic consolidation is on by default. After eligible saves and once the foreground settles,
-a visible Persona worker can use the **current session model** to consolidate saved facts. It starts
-only when a saved fact restates an earlier one in full, and the only change it applies is dropping
-the earlier one. `/mind optimize` also lists merges of facts worded differently as suggestions; to
-accept one, ask the agent to consolidate those facts and check the replacement it shows.
+Automatic consolidation is on by default and uses no model. Once the foreground settles
+after a save, Mind drops older facts that the newly saved fact restates in full, word for word
+(spacing and line breaks included) and that carry no tag it lacks; the new fact is kept exactly as
+written. Restated facts already in memory are left to `/mind optimize`. A toast shows how many facts
+were dropped and the undo command; if Mind cannot tell whether a change was written, it says so and
+names the undo command.
 Use `/mind optimize auto status` to check or `/mind optimize auto off` to disable it for this session.
 Set `PI_PERSONA_MIND_OPTIMIZE=off` to start with it disabled.
 
-Explicit consolidation and evidence-grounded review also use the current model. Use
+Explicit `/mind optimize` and evidence-grounded review run a visible worker on the **current
+session model**. `/mind optimize` also lists merges of facts worded differently as suggestions; to
+accept one, ask the agent to consolidate those facts and check the replacement it shows. Use
 `/mind optimize history` to inspect consolidation changes. Guarded undo restores them when conflict
 checks pass. Explicit fact replacements retain a before/after history for inspection. To check
 a fact against trusted repository files or recent user messages, start `/mind review` in the TUI,
@@ -97,5 +101,5 @@ choose the evidence and approve any proposed correction before it is applied.
 
 - [Storage, scopes and companion integration](docs/DESIGN.md#scope-and-companion-integration) · [Session notes](docs/DESIGN.md#session-notes) · [Handoffs](docs/DESIGN.md#cross-session-handoffs)
 - [F10 inspector and recording sources](docs/DESIGN.md#read-only-memory-inspector)
-- [Automatic consolidation and usage limits](docs/DESIGN.md#automatic-semantic-review) · [Replacement history](docs/DESIGN.md#replacement-history) · [Knowledge review](docs/DESIGN.md#evidence-grounded-knowledge-review)
-- [Design decisions and evaluation](docs/MEMORY-RESEARCH.md) · [Release history](CHANGELOG.md)
+- [Automatic consolidation](docs/DESIGN.md#automatic-consolidation) · [Replacement history](docs/DESIGN.md#replacement-history) · [Knowledge review](docs/DESIGN.md#evidence-grounded-knowledge-review)
+- [Ranking, selection and what it costs](docs/DESIGN.md#ranking-and-selection) · [Verification boundaries](docs/DESIGN.md#verification-boundaries) · [Release history](CHANGELOG.md)

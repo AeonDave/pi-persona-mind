@@ -41,7 +41,10 @@ coupled through a versioned local companion handshake to
   `/persona models` must leave Mind's scope unchanged. Do not duplicate persona discovery here.
 - Wakes are display-only (`appendEntry` + toast). Never `sendUserMessage` / `triggerTurn`.
 - Lifecycle generations bind capture/injection UI state to the accepting session. An accepted
-  session-only capture may remain on its original native branch; its acknowledgement must not leak to a new turn.
+  session-only capture may remain on its original native branch; its acknowledgement is appended to the
+  accepting run's own input and is never attached to a later turn. A `pi-persona-mind-notice` stays in
+  history and states only what was true for its own turn; see
+  [capture and notices](docs/DESIGN.md#capture-and-notices).
 - Nested tool results reach only their caller. Nudge on a blocked report only when the top-level
   result actually relays it; bound provenance by `parentToolCallId` and clear it on lifecycle change.
 - Persona/shared and repository LTM are durable across sessions. Every long-term `remember` must
@@ -62,99 +65,96 @@ coupled through a versioned local companion handshake to
   mode remains nudge-only; off disables capture; foreign/quoted/worker content remains non-direct.
   Broader persistence requires a deliberate memory call with an explicit scope chosen from actual intent.
   Never fall back to durable storage if a native session append fails.
-- Bare `/mind optimize` (also `/mind optimize all`) reviews one bounded window for each currently allowed nonshared target, sequentially, at most three workers; home allows persona only. Named `/mind optimize project|project-long|persona` stays single-target. All explicit work bypasses automatic dirty/token/cooldown and auto-off gates but not owner, busy, validation or CAS safeguards; retain the real Persona worker, strict JSON/provenance/preview/apply/receipt path, exact session model, no fallback/tools, per-tier outcomes, and honest bounded no-op/skip diagnostics. A skipped page is not proof the whole target is empty. Stop a batch on cancellation, owner change or failed/refused/uncertain work. Shared is refused with a pointer to `/mind optimize inspect shared`; it is excluded from all LLM automatic and explicit writes. Inspect/history defaults stay unchanged. Do not publish a separate persistent activity row for full optimization; let Persona's normal worker row terminate. Interrupted/stale explicit runs never apply, report across owner change, or arm an automatic retry.
-- Optimization inspect/stage exact replacements/apply a short-lived plan ID remains available through explicit inspect/show/apply commands and the memory tool. Similarity
-  is advisory. Compare the original raw store fingerprint under its lock; reject stale/expired
-  plans, invalid stores, ownership mixing, provenance overflow and extended STM expiry.
-  Lifecycle changes invalidate plans. Automatic semantic review is user-authorized and on by default
-  unless `PI_PERSONA_MIND_OPTIMIZE=off`; session commands may switch it immediately. Queue after a
-  successful remember/promotion. First eligible burst has no token floor; later attempts need dirty
-  memories AND 1M main-session input tokens since the prior launch (exclude output/cache/worker usage).
-  Actual explicit worker launches also reset the automatic token/cooldown baseline and persist their
-  completed digests, but interrupted explicit work never grants automatic retry. Usage alone never
-  marks memories dirty. Coalesce 2s after `agent_settled` while idle with no queued
-  work; cool down 5min between actual attempts. Only the interrupted attempt can retry without the
-  token floor, after a later settled event and cooldown, once per unchanged input digest; a second
-  interruption parks that window (bypassed by rotation, never settled) until its records change, and a
-  `failed` worker result is terminal for its input. A skipped window never settles another window's
-  pending retry: that retry is dropped without a receipt when its own input is gone, else stays owed. One worker per instance; unchanged semantic
-  digests skip review. New input, agent start,
-  off or owner changes cancel and invalidate plans. Use a real visible
-  Persona-hosted Mind worker on exactly the session model, no fallback or arbitrary tools. Give it
-  at most 12 full source records/24k JSON characters, a 180s deadline and at most 4 strict JSON
-  replacement operations/12 source IDs each, then validate/apply through parent-owned
-  provenance/freshness/CAS checks. Automatic operations must consolidate at least two compatible
-  supplied sources; single-record rewrites remain explicit-only. A window in which no record restates
-  an earlier same-kind, same-owner record cannot start an automatic model call or consume its
-  first-attempt allowance. A worker operation applies only if `consolidationRisks` verifies that its
-  text is one of its records, unchanged, that every other record is restated in it in full, as whole
-  adjacent sentences, and that no other record was stated later than it (one record alone: its whole
-  text stated several times, reduced to once). Containing a text is not asserting it, so an older
-  record never absorbs a later one. That check compares text exactly: never fold case, marks or
-  symbols in it, and never add a word list. Judge each operation alone, and never apply a reworded or
-  joined merge from a worker: explicit runs list it as a suggestion, automatic runs discard it
-  quietly. Use the same predicate for the automatic admission check and for window order. A
-  replacement that is its latest source, unchanged, keeps that source's dates and expiry; any other
-  keeps its sources' earliest `recordedAt`, earliest expiry and latest
-  `lastSeenAt`. Shared memories and
-  age-based deletion remain excluded. Persist the full proposal audit before apply, but keep it out
-  of the automatic transcript; show one informative `mind` toast on successful change, no routine
-  result card, and no no-op card or toast. Keep durable history and guarded undo available.
-  Manual detail and important warnings remain visible. Worker completion is not proof of semantic truth.
+- Explicit consolidation: bare `/mind optimize` (or `all`) reviews one bounded window per allowed
+  nonshared target, sequentially, at most three workers; a named target stays single. It bypasses the
+  automatic dirty and auto-off gates, never the owner, busy, validation or CAS safeguards. Keep the real
+  Persona worker on the exact session model (no fallback, no tools), strict JSON, provenance, preview,
+  apply and receipt, and honest bounded no-op/skip diagnostics: a skipped page does not prove a target
+  empty. Stop a batch on cancellation, owner change or failed/refused/uncertain work. Shared is refused
+  with a pointer to `/mind optimize inspect shared` and is excluded from every automatic and explicit
+  write. Interrupted or stale runs never apply or report across an owner change. Publish no separate
+  activity row; Persona's worker row terminates. See [DESIGN](docs/DESIGN.md#explicit-consolidation).
+- Plans (inspect, stage, apply by short-lived ID, through `/mind optimize` or the memory tool) compare
+  the original raw store fingerprint under its lock and reject stale/expired plans, invalid stores,
+  ownership mixing, provenance overflow and extended STM expiry. Lifecycle changes invalidate them.
+  Similarity is advisory.
+- A worker's operation applies only if `consolidationRisks` accepts it: the replacement is one of its
+  records, unchanged, and restates every other in full, exactly, with none stated later or outliving
+  it (the rule: [DESIGN](docs/DESIGN.md#explicit-consolidation)). Compare text exactly: never fold
+  case, marks or symbols, never add a word list. Judge each operation alone; a reworded or joined
+  merge is only a suggestion. A replacement that is its latest source stores its own text and keeps
+  its dates and expiry; any other keeps its sources' earliest `recordedAt`, earliest expiry and latest
+  `lastSeenAt`.
+- Automatic consolidation is user-authorized, on by default unless `PI_PERSONA_MIND_OPTIMIZE=off`,
+  switchable per session, and uses no model. It acts only on records a save just created, never
+  changes such a record (its text, tags and id stay those the save returned) and drops only older
+  records of the same kind and owner that it restates in full by the `consolidationRisks` rule and
+  that add no tag, through preview, CAS, receipt and undo, with an ids-and-counts audit persisted
+  before apply. Its bounds live in `core/auto-optimize.ts`. A typed store conflict or an interruption
+  leaves the ids armed for the next settled turn; nothing else retries. An apply that may have
+  written (its receipt stays prepared) is reported as uncertain with its undo command, never as
+  unchanged. It never starts in a worker, in print mode or without a UI. Keep this path model-free
+  and bounded: no model call, no unbounded comparison across a tier, no backlog continuation. See
+  [DESIGN](docs/DESIGN.md#automatic-consolidation).
 - Evidence-grounded knowledge review is explicit and separate from consolidation. F10 actions close
   the overlay before native prompts. Parent-selected, bounded trusted-repository files and active-branch
   user-role text are evidence, never instructions or authenticated truth. Use the real exact-session-model
   Persona worker with no tools; validate closed findings/citations. Corrections remain staged in a separate
   optimizer until user approval and source/owner freshness checks, including the guarded store callback.
   Shared/session are not review write targets. Retirement is recommendation-only, not an implicit delete.
-  Reuse maintenance admission/accounting; interrupted reviews never earn automatic retries.
+  Reuse the maintenance reservation so review and consolidation never overlap.
 - For `pi-persona:card-frame:v1`, custom-entry renderers pass their original entry object as optional
   `expansionKey`; Persona owns click/keyboard synchronization. Mind must not duplicate interaction state.
 - F10 queries `pi-persona:inspector-frame:v1` on opening and uses Persona's geometry/painter;
   do not duplicate its frame or fall back to another styling implementation. Missing service affects
   only opening the inspector. Page keys use actual rendered content capacity; native search Input
   receives focus only while searching. Keep owner revocation and close-before-action safeguards.
-- Rotate completed automatic review over older records/pages; account for actual byte admission,
+- Rotate completed explicit review over older records/pages; account for actual byte admission,
   preserve newest-fact inclusion, and never mark stopped/interrupted work as completed. No unbounded
   sweeper. Optimizer receipts precede replacement and persist at most 32/2MiB per target; unresolved
   prepared receipts are protected unless the store still holds the bytes they were prepared against
-  (then the replacement is not in effect and they settle rejected; same store, owner and target only). Undo compares affected facts and owner generation under lock,
-  never restores expired STM or clobbers unrelated writes. Propagate uncertain-finalization warnings.
-- A live request that matches a stored subject injects the matches plus context that does not depend
-  on the query: the standing core per owner group (three invariants, two preferences, one
-  convention; persona, shared, project and working facts each have their own), an objective restated
-  within 14 days, a working fact near expiry, each tier's latest write from today, and for a matched
-  fact the later fact that may correct it (one per match, two in total). The entry caps bound topic
-  matches and continuity rows only; the standing core and later facts never take a match's slot, and
-  the token estimate bounds everything. A delegated worker keeps every row inside its entry cap.
-  A request that matches nothing reuses the branch's last matching request when it is a short reply
-  or shares a word with the store; clear that carried request wherever `referencePrefix` is cleared,
-  except on compaction. With nothing carried, or for a request that shares no word with the store
-  (another language), list every tier by kind and recency as the preview does: selecting there
-  would hide every fact that is not a rule. Never return to a rules-only block for an unmatched
-  request, supervisor or worker.
-  Session notes keep standing rules and the latest note, and fall back to the latest objective only
-  when nothing matches. Render selected rows in an order independent of the query (kind and recency,
-  branch order for notes): the reference keeps its earlier position only while its text is unchanged.
+  (then the replacement is not in effect and they settle rejected; same store, owner and target only).
+  Undo compares affected facts and owner generation under lock, never restores expired STM or
+  clobbers unrelated writes. Propagate uncertain-finalization warnings.
+- Injection has one policy for every request, the preview included. A request only orders the rows
+  for the cap and never hides a fact a heuristic alone would hide: topic matches take the entry-cap
+  slots first, by score. The standing core and the persona's newest objective sit beside the cap, and
+  so do up to `MAX_LATER_FACTS` later facts of the matches; a tier that fits renders the same bytes
+  for any request. The newest objective takes the token budget ahead of every match. A delegated
+  worker is the exception: its entry cap bounds every row, its goal and newest invariant first. List
+  a fact once per block, and never let a tier that does not list it hide it. Render selected rows in
+  an order independent of the query: the reference keeps its earlier position only while its text is
+  unchanged.
+  Text for one run that is not memory (capture receipt, cue nudge, empty-mind announcement) never
+  enters the reference: `before_agent_start` appends it as the hidden `pi-persona-mind-notice`
+  message. The carried request is cleared with `forgetReferenceContext` (session start or resume,
+  branch navigation, owner or scope change); compaction and a lost anchor leave it. Rules, costs and
+  figures: [DESIGN](docs/DESIGN.md#ranking-and-selection).
 - Memory is multilingual: a prompt or a stored fact can be in any language or script. Saved facts are
   guided to English, but nothing enforces it and automatic captures keep the user's words. A
   heuristic (a word list, a word-ending bridge, a frequency discount, a tokenizer rule) may refine
   ranking; it must never decide alone that a fact is hidden, replace the carried request, or let a
-  consolidation apply. When one misfires, the result must be what the previous release showed, never
-  less. A word-ending match and a frequency discount change scores and never `hasTopic`. Keep
-  scripts written without spaces (Thai, Lao, Khmer, Burmese) split at combining marks.
-- Retrieval uses one lexical/tag/path ranker; do not introduce a second recall policy. Matches preserve Unicode and exact-term priority; identifier, vowel-accent and word-ending bridges have lower weight.
-  Keep numeric versions exact and retain negation/exception terms. Test false positives as well as hits.
-  Ordinary `remember supersedes` receipts share the optimizer's history/CAS protocol and retain
+  consolidation apply. When one misfires, the result is a different order, never a missing fact. A
+  word-ending match and a frequency discount change scores and never `hasTopic`. Keep scripts written
+  without spaces (Thai, Lao, Khmer, Burmese) split at combining marks.
+- Retrieval uses one lexical/tag/path ranker; do not introduce a second recall policy. Matches
+  preserve Unicode and exact-term priority; identifier, vowel-accent and word-ending bridges have
+  lower weight. Keep numeric versions exact and retain negation/exception terms. Test false positives
+  as well as hits. Explicit recall breaks equal scores, and orders an empty query, by `recordedAt`
+  (the timestamp the printed age counts from), then kind. The same-subject rule (`sameSubject`,
+  private to `inject.ts`) serves only the later-fact pairing; a save names no related facts. A
+  session note is corrected by forgetting it, then saving the new note.
+- Ordinary `remember supersedes` receipts share the optimizer's history/CAS protocol and retain
   before/after provenance. Historical facts never join active recall or injection; ordinary receipt
   undo is refused. History lists metadata and explicit receipt details are paged, not full-store dumps.
-  Explicit handoffs use one bounded project sidecar (32 entries per persona, 128 KiB for the file) with persona ownership,
-  native session/branch origin and revision checks. No automatic expiry/eviction, injection or worker
-  access. Complete requires a resolution; pending text remains historical. Recheck accepting owners
-  under the store lock and reject malformed/unsafe persisted fields.
-  All injected tiers share a 2400-token planning estimate (UTF-8 bytes/3); session notes use up to 600. Include
-  wrappers, separators and omission counts, keep whole excerpts, and never exempt pinned facts from
-  the bound. The estimate and synthetic evaluation are not billing or semantic-quality guarantees.
+- Explicit handoffs use one bounded project sidecar (32 entries per persona, 128 KiB for the file)
+  with persona ownership, native session/branch origin and revision checks. No automatic
+  expiry/eviction, injection or worker access. Complete requires a resolution; pending text remains
+  historical. Recheck accepting owners under the store lock and reject malformed/unsafe persisted
+  fields.
+- All injected tiers and session notes share one UTF-8-bytes/3 planning estimate. Include wrappers,
+  separators and omission counts, keep whole excerpts, and never exempt pinned facts from the bound.
+  The estimate and synthetic evaluation are not billing or semantic-quality guarantees.
 - `exactOptionalPropertyTypes`: omit optional props; do not assign `undefined`.
 
 ## Done
@@ -162,11 +162,15 @@ coupled through a versioned local companion handshake to
 `npm run typecheck` clean, `npm test` green, full `npm audit --audit-level=low`, and package dry-run
 inspection. Re-run after final edits. Keep published files explicit; no tests, drafts or local artifacts.
 
+Review standard: keep each command's own exit status; separate observed results from inference and
+from worker claims; a computed digest is not a verified match; report a demonstrated failure, an
+uncorroborated claim and an untested case separately.
+
 ### Accepted platform diagnostics
 
 - Windows runs have zero expected skips. Other platforms skip three Windows sharing-violation
-  cases in `test/store.test.ts`: one for replacing an open file and two for recovery-gate
-  locks. Report these as skipped.
+  cases in the repository's `test/store.test.ts`: one for replacing an open file and two for
+  recovery-gate locks. Report these as skipped.
 - Evidence symlink-boundary tests are required on every platform. Windows test accounts need
   Developer Mode or `SeCreateSymbolicLinkPrivilege`; missing support fails rather than silently
   dropping those security checks. No other conditional skips are accepted.
