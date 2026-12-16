@@ -15,7 +15,8 @@ branch.
 ## Quick start
 
 Mind requires **Pi 1.10.0**, **Node.js 22.19.0+** and a compatible **pi-persona 1.18.1+** release
-loaded in the same Pi instance. Install the current companion release for this Pi version.
+loaded in the same Pi instance. Persona works without Mind. Without Persona, Mind stays inactive:
+no memory tools, capture, injection or maintenance. Install the current companion release for this Pi version.
 [pi-persona releases](https://github.com/AeonDave/pi-persona/releases)
 
 ```bash
@@ -41,7 +42,9 @@ Try this in a repository.
   compacts a tool loop. Your newest standing rules, preferences and objective stay in context whatever the request
   says, and a short reply such as “ok” keeps the context of the request before it. A store that fits
   its entry caps and the token ceiling is listed whole, the same for every request; a larger one
-  lists the facts that match first.
+  gives matching facts priority and limits unrelated fallback lines. A project exception takes
+  precedence over a persona or shared default, a working exception over the durable project rule,
+  and an active session exception over both.
 - **Memory inspector.** Use **F10** to browse full records, inspect prepared context or read the
   active branch’s timeline.
 - **Worker context.** Delegated workers receive a short selection of objectives and durable facts
@@ -78,6 +81,14 @@ For longer work, ask the agent to save a handoff.
 Use `/mind handoff list` and `/mind handoff show <id>` to consult it when you return.
 
 ## Maintenance and model usage
+
+For an explicit audit, ask: **“Use `memory optimize inspect scope=session` to review the branch’s
+saves. Check related facts and ask before resolving unclear intent.”** This lists active notes and
+current facts linked to recent save receipts, then read the related records across scopes and
+judge whether they actually disagree. Local exceptions can coexist with defaults. The supervisor
+should ask if intent is unclear, and verify any authorized destination copy before removing
+the original. No background model, automatic move or similarity-based popup is involved.
+[Coverage and limits](docs/DESIGN.md#reviewing-branch-saves-with-the-supervisor).
 
 Browsing, recall and full-record reads use local data and need no additional model call.
 Automatic consolidation is on by default and uses no model. Once the foreground settles

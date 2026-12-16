@@ -253,11 +253,28 @@ function restates(outer: ArrayLike<string>, inner: ArrayLike<string>, accepts: (
  * (trimmed, both Unicode-composed): indentation, tabs, double spaces, NBSP and line endings all match, and
  * a pair that differs only in spacing is left alone. A multi-line text must start a line there, so its
  * first line keeps its indentation relative to the others. */
-function quotes(outer: string, inner: string): boolean {
-	const text = inner.trim().normalize("NFC");
+function quoteMatcher(outer: string): (inner: string) => boolean {
 	const within = outer.normalize("NFC");
-	const multiLine = /[\r\n]/u.test(text);
-	return restates(within, text, (start) => !multiLine || start === 0 || within[start - 1] === "\n" || within[start - 1] === "\r");
+	// The exact bytes and the whole sentences must be the SAME occurrence. A
+	// respaced sentence elsewhere cannot license a substring inside another one.
+	const starts = new Set<number>();
+	const ends = new Set<number>();
+	let cursor = 0;
+	for (const part of within.split(SENTENCE_END)) {
+		const phrase = part.trim();
+		if (!phrase) continue;
+		const at = within.indexOf(phrase, cursor);
+		cursor = at + phrase.length;
+		starts.add(at);
+		ends.add(cursor);
+		if (FINAL_PERIOD.test(phrase)) ends.add(cursor - 1);
+	}
+	return (inner) => {
+		const text = inner.trim().normalize("NFC");
+		const multiLine = /[\r\n]/u.test(text);
+		return restates(within, text, (start) => starts.has(start) && ends.has(start + text.length)
+			&& (!multiLine || start === 0 || within[start - 1] === "\n" || within[start - 1] === "\r"));
+	};
 }
 
 type Stated = Pick<MemoryEntry, "text" | "lastSeenAt" | "expiresAt">;
@@ -275,9 +292,16 @@ function outlives(dropped: Pick<MemoryEntry, "expiresAt">, kept: Pick<MemoryEntr
 function wordingRisk(sources: readonly Stated[], replacement: string): string | undefined {
 	if (sources.length < 2) {
 		// One record alone: only a text stated two or more times over, reduced to one statement.
-		const once = sentences(replacement);
-		const all = sentences(sources[0]?.text ?? "");
-		const repeated = once.length > 0 && all.length > once.length && all.length % once.length === 0 && all.every((sentence, index) => sentence === once[index % once.length]);
+		const unit = replacement.trim().normalize("NFC");
+		const original = (sources[0]?.text ?? "").trim().normalize("NFC");
+		const once = sentences(unit);
+		const all = sentences(original);
+		// Sentence comparison folds whitespace. Require every copy to preserve
+		// the proposed layout too, including a tab at the start of a recipe.
+		const gaps = original.split(unit);
+		const repeated = once.length > 0 && gaps.length >= 3 && all.length === once.length * (gaps.length - 1)
+			&& all.every((sentence, index) => sentence === once[index % once.length])
+			&& gaps.every((gap) => !gap.trim() && (!gap || !/[\r\n]/u.test(unit) || /[\r\n]$/u.test(gap)));
 		return repeated ? undefined : "it rewrites one record";
 	}
 	// A record without a readable date cannot be shown to be the latest: withhold.
@@ -287,7 +311,8 @@ function wordingRisk(sources: readonly Stated[], replacement: string): string | 
 	if (same.length === 0) return "its text is not one of its records, unchanged";
 	const kept = same.reduce((newest, source) => statedAt(source) > statedAt(newest) ? source : newest);
 	const outer = sentences(kept.text);
-	if (sources.some((source) => source !== kept && !(restates(outer, sentences(source.text)) && quotes(kept.text, source.text)))) return "the kept record does not restate another one in full";
+	const quotes = quoteMatcher(kept.text);
+	if (sources.some((source) => source !== kept && !(restates(outer, sentences(source.text)) && quotes(source.text)))) return "the kept record does not restate another one in full";
 	if (sources.some((source) => statedAt(source) > statedAt(kept))) return "the kept record is older than a record it would drop";
 	// The kept record keeps its own expiry, so a longer chosen lifetime would be cut short; never extend one either.
 	return sources.some((source) => source !== kept && outlives(source, kept)) ? "a dropped record outlives the kept one" : undefined;
@@ -312,11 +337,12 @@ export function consolidationRisks(input: Pick<AutoOptimizeInput, "entries">, op
  * stays a human advisory). Orders the explicit reviewer's window; ordered by position, deterministic for one snapshot. */
 export function restatedPairs(entries: readonly MemoryEntry[]): [MemoryEntry, MemoryEntry][] {
 	const lists = entries.map((entry) => sentences(entry.text));
+	const quotes = entries.map((entry) => quoteMatcher(entry.text));
 	return entries.flatMap((left, i) => entries.slice(i + 1).flatMap((right, offset): [MemoryEntry, MemoryEntry][] => {
 		const other = lists[i + 1 + offset]!;
 		// A comparison with an unreadable date is false, so such a pair is never admitted.
-		const keepsLeft = statedAt(left) >= statedAt(right) && !outlives(right, left) && restates(lists[i]!, other) && quotes(left.text, right.text);
-		const keepsRight = statedAt(right) >= statedAt(left) && !outlives(left, right) && restates(other, lists[i]!) && quotes(right.text, left.text);
+		const keepsLeft = statedAt(left) >= statedAt(right) && !outlives(right, left) && restates(lists[i]!, other) && quotes[i]!(right.text);
+		const keepsRight = statedAt(right) >= statedAt(left) && !outlives(left, right) && restates(other, lists[i]!) && quotes[i + 1 + offset]!(left.text);
 		return left.kind === right.kind && left.persona === right.persona && (keepsLeft || keepsRight) ? [[left, right]] : [];
 	}));
 }
@@ -359,6 +385,7 @@ export function restatedOperations(entries: readonly MemoryEntry[], target: Auto
 		const keptImage = imageOf(kept);
 		if (used.has(kept) || spent + keptImage > AUTO_PASS_MAX_RECEIPT_BYTES) continue;
 		const keptSentences = sentencesOf(kept);
+		const quotes = quoteMatcher(kept.text);
 		const held = new Set(keptSentences);
 		const tags = new Set(kept.tags);
 		const candidates: MemoryEntry[] = [];
@@ -366,7 +393,7 @@ export function restatedOperations(entries: readonly MemoryEntry[], target: Auto
 		for (const row of rows) {
 			if (row === kept || used.has(row) || row.kind !== kept.kind || row.persona !== kept.persona || !(statedAt(row) <= statedAt(kept)) || !held.has(sentencesOf(row)[0] ?? "")) continue;
 			if (++compared > AUTO_PASS_MAX_CANDIDATES) { withheld.add(`over ${AUTO_PASS_MAX_CANDIDATES} candidates, the rest not compared`); break; }
-			if (!quotes(kept.text, row.text)) {
+			if (!quotes(row.text)) {
 				if (restates(keptSentences, sentencesOf(row))) withheld.add("a record it restates differs in spacing or line breaks");
 				continue;
 			}

@@ -1,8 +1,22 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildInspectorTimeline, findMemoryRecordingSource, findSessionNoteRecordingSource, MAX_INSPECTOR_BRANCH_ENTRIES } from "../src/core/memory-inspector.ts";
+import { branchRecordingIds, buildInspectorTimeline, findMemoryRecordingSource, findSessionNoteRecordingSource, MAX_INSPECTOR_BRANCH_ENTRIES } from "../src/core/memory-inspector.ts";
 
 const entry = (id: string, role: string, content: unknown, timestamp = "2026-01-01T00:00:00.000Z") => ({ type: "message", id, parentId: null, timestamp, message: { role, content } });
+
+test("branch recording IDs use bounded structured successful receipts for this exact owner", () => {
+	const owner = { persona: "owner", projectRoot: "C:/project" };
+	const receipt = (id: string, target: string, extra: Record<string, unknown> = {}) => ({ type: "message", message: { role: "toolResult", toolName: "memory", isError: false, details: { ok: true, id, created: true, recording: { version: 1, ...owner, target }, ...extra } } });
+	const v1 = "0123456789abcdef", v2 = "abcdef0123456789abcdef0123456789";
+	const rows = [receipt(v1, "project"), receipt(v2, "project-long", { created: false }), receipt(v1, "persona"), receipt(v1, "shared"), receipt(v1, "project")];
+	assert.deepEqual(branchRecordingIds(rows, owner), new Map([["project", new Set([v1])], ["project-long", new Set([v2])], ["persona", new Set([v1])], ["shared", new Set([v1])]]));
+	const good = receipt(v1, "persona");
+	const wrong = [null, {}, { ...good, type: "custom" }, { ...good, message: { ...good.message, role: "assistant" } }, { ...good, message: { ...good.message, toolName: "other" } }, { ...good, message: { ...good.message, isError: true } }, { ...good, message: { ...good.message, isError: undefined } }, receipt(v1, "persona", { ok: false }), receipt("bad id", "persona"), receipt("", "persona"), receipt(v1, "session"), receipt(v1, "persona", { recording: undefined }), receipt(v1, "persona", { recording: { version: 2, ...owner, target: "persona" } }), receipt(v1, "persona", { recording: { version: 1, ...owner, persona: "other", target: "persona" } }), receipt(v1, "shared", { recording: { version: 1, ...owner, projectRoot: "elsewhere", target: "shared" } }), { type: "message", message: { role: "toolResult", toolName: "memory", isError: false, content: `Remembered ${v1}`, details: { ok: true } } }];
+	assert.deepEqual(branchRecordingIds(wrong, owner), new Map());
+	assert.deepEqual(branchRecordingIds([], owner), new Map());
+	assert.deepEqual(branchRecordingIds([good, ...Array.from({ length: MAX_INSPECTOR_BRANCH_ENTRIES }, () => null)], owner), new Map());
+	assert.deepEqual(branchRecordingIds([good, ...Array.from({ length: MAX_INSPECTOR_BRANCH_ENTRIES - 1 }, () => null)], owner), new Map([["persona", new Set([v1])]]));
+});
 
 test("timeline reads only plain user/assistant text and active-branch entries", () => {
 	const rows = buildInspectorTimeline([

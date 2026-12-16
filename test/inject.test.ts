@@ -337,7 +337,8 @@ test("shared rules keep their own allowance beside newer persona rules, and the 
 	const block = renderMind({ persona: "dev", ltm: [...own, ...shared], shared: new Set(shared), projectLtm: project, stm, backlog: [], now: T0, query: "fix the flaky parser test" });
 	for (const kept of ["Secrets never go into memory", "Never push directly to main", "Never deploy on Friday", "Prefer small focused diffs", "Name fixtures", "Conventional Commits", "never import the host", "terse answers"]) assert.ok(block.includes(kept), kept);
 	assert.match(block, /\[shared\] \[convention\] Never push directly/);
-	assert.match(block, /prefer the newer one and the narrower scope: working, then project, then persona, then shared/);
+	assert.match(block, /session, then working, then project, then persona, then shared/);
+	assert.match(block, /newer within (one|a|the same) scope/i);
 	// Beside a cap of one, a newer persona rule still cannot evict the shared ones.
 	const tight = renderMind({ persona: "dev", ltm: [...own, ...shared, fact("note", "Extra detail one.", 1), fact("note", "Extra detail two.", 1)], shared: new Set(shared), stm: [], backlog: [], now: T0, query: "write a haiku", budget: { ltm: 1, stm: 5, backlog: 6 } });
 	for (const kept of ["Secrets never go into memory", "Never push directly to main", "Never deploy on Friday", "Prefer small focused diffs"]) assert.ok(tight.includes(kept), kept);
@@ -707,6 +708,78 @@ test("a backlog request offers as many open items as any other, taken, due and o
 	assert.equal(renderMind({ persona: "dev", ltm: [], stm: [], backlog: few, now: T0, query: "osprey" }), renderMind({ persona: "dev", ltm: [], stm: [], backlog: few, now: T0, query: "write a haiku" }));
 });
 
+
+test("equal subject hits give a local exception the budget before a broader default", () => {
+	const local = fact("note", "Quarzo uses EMERALD. " + "repository ".repeat(16), 20);
+	const general = fact("note", "Quarzo uses PURPLE. " + "everywhere ".repeat(16), 1);
+	const working = makeMemory({ term: "short", kind: "note", text: "Quarzo uses WHITE. " + "temporary ".repeat(16) }, T0 - 20 * H);
+	const base = { persona: "dev", ltm: [general], projectLtm: [local], stm: [], backlog: [], now: T0, query: "Quarzo", budget: { ltm: 8, projectLtm: 4, stm: 5, backlog: 6, tokens: 200 } };
+	const block = renderMind(base);
+	assert.match(block, /EMERALD/);
+	assert.doesNotMatch(block, /PURPLE/);
+	assert.ok(estimateTokens(block) <= 200);
+	const temporary = renderMind({ ...base, stm: [working] });
+	assert.match(temporary, /WHITE/);
+	assert.doesNotMatch(temporary, /PURPLE|EMERALD/);
+	assert.ok(estimateTokens(temporary) <= 200);
+});
+
+test("one copy in the broad tier keeps the narrower project's scope and temporary expiry visible", () => {
+	const entry = fact("note", "Quarzo uses EMERALD.", 40);
+	const project = { ...entry };
+	const working = makeMemory({ term: "short", kind: entry.kind, text: entry.text }, T0 - 45 * H);
+	const base = { persona: "dev", ltm: [entry, fact("note", "Quarzo uses PURPLE.", 1)], shared: new Set([entry]), projectLtm: [project], stm: [], backlog: [], now: T0 };
+	assert.match(renderMind(base), /also project.*EMERALD/);
+	const live = renderMind({ ...base, stm: [working] });
+	assert.equal(live.match(/EMERALD/g)?.length, 1);
+	assert.match(live, /also project.*also working.*verify.*EMERALD/);
+	assert.ok(live.includes(working.expiresAt!));
+	assert.doesNotMatch(renderMind({ ...base, stm: [working], lean: true }), /also working|also project|expires/);
+});
+
+test("a crowded store leaves headroom rather than packing every spare slot with unrelated long rows", () => {
+	const old = Array.from({ length: 20 }, (_, i) => fact("note", "OldJob" + i + " " + "tundra ".repeat(94), i+2));
+	const topic = fact("note", "Quarzo uses EMERALD.", 50);
+	const rule = fact("invariant", "Keep source receipts.", 100);
+	const base = { persona: "dev", ltm: [topic, rule, ...old], stm: [], backlog: [], now: T0 };
+	for (const query of ["Quarzo", "unrelated query", ""]) {
+		const block = renderMind({ ...base, query });
+		assert.match(block, /Keep source receipts/);
+		if (query === "Quarzo") assert.match(block, /EMERALD/);
+		assert.ok(estimateTokens(block) < 1000, "avoid filling the 2400 token ceiling with off-topic records");
+		assert.match(block, /not shown/);
+	}
+	const selected = renderMind({ ...base, query: "OldJob19" });
+	assert.match(selected, /OldJob19/);
+	assert.doesNotMatch(selected, /OldJob6 /);
+	const small = { ...base, ltm: old.slice(0, 5) };
+	assert.equal(renderMind(small), renderMind({ ...small, query: "OldJob2" }));
+	assert.equal(renderMind(small).match(/OldJob/g)?.length, 5);
+});
+
+test("working filler cannot crowd out today's identity write or active backlog when stores overflow", () => {
+	const latest = makeMemory({ term: "long", kind: "note", text: "Fresh identity detail " + "x".repeat(610) }, T0);
+	const old = Array.from({ length: 10 }, (_, i) => fact("note", "Old detail " + i + " " + "x".repeat(610), 7));
+	const stm = Array.from({ length: 8 }, (_, i) => makeMemory({ term: "short", kind: "note", text: "Archive " + i + " " + "y".repeat(610) }, T0 - 27 * H));
+	const backlog = [{ ...makeBacklog({ text: "Active work" }, T0), state: "taken" as const }];
+	const block = renderMind({ persona: "dev", ltm: [latest, ...old], stm, backlog, query: "unrelated query", now: T0 });
+	assert.match(block, /Fresh identity detail/);
+	assert.match(block, /Active work/);
+	assert.ok(estimateTokens(block) <= 2400);
+});
+
+test("under token pressure a bare negation or digit cannot evict the only subject hit", () => {
+	const tail = "x".repeat(650);
+	const row = (text: string, age: number) => makeMemory({ term: "long", kind: "note", text: text + " " + tail }, T0 - age * H);
+	const ltm = [row("Corallo project.", 10), ...Array.from({ length: 7 }, (_, i) => row("Never skip 2 tests. Fixture " + i, i + 1))];
+	const fixedBlocks = ["s".repeat(1700)]; // session notes already occupy part of the shared budget
+	for (const query of ["Corallo", "Never restart Corallo", "Corallo phase 2"]) {
+		const block = renderMind({ persona: "dev", ltm, stm: [], backlog: [], now: T0, fixedBlocks, query });
+		assert.ok(estimateTokens([...fixedBlocks, block]) <= 2400);
+		assert.match(block, /not shown/);
+		assert.ok(block.includes("Corallo project"), query);
+	}
+});
 
 test("a later fact sits beside the cap and never takes a match's slot, even when the matches alone exceed it", () => {
 	const best = fact("note", "The dev server listens on port 8080.", 90);

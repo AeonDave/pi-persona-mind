@@ -233,7 +233,8 @@ function withDeadline<T>(p: Promise<T>, ms: number, fallback: T, onTimeout?: () 
 			onTimeout?.();
 			resolve(fallback);
 		}, ms);
-		timer.unref?.();
+		// A foreground turn awaits this deadline. In print mode it can be the
+		// last handle keeping Pi alive until the fallback is delivered.
 		void p.then(
 			(value) => {
 				if (settled) return;
@@ -1097,6 +1098,7 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 	const forgetReferenceContext = (): void => {
 		referencePrefix.clear();
 		carriedQuery = undefined;
+		if (supervisorReference) delete supervisorReference.fallback;
 	};
 	interface WarmRequest { referenceOwner?: () => boolean }
 	let pendingWarmRequest: WarmRequest | undefined;
@@ -1312,6 +1314,8 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 			const details = event.details && typeof event.details === "object" ? (event.details as Record<string, unknown>) : undefined;
 			if (details?.ok === false) return { isError: true };
 			if (details?.ok === true) {
+				// Inspection is read-only. summary() can repair an unrelated store from backup.
+				if (event.toolName === "memory" && event.input?.action === "optimize" && (event.input.mode ?? "inspect") === "inspect") return;
 				await refreshStatus(ctx);
 				// A due item added during a running session must be armed now, not only after the next
 				// restart. Re-arm on every successful backlog mutation so take/done/drop also cancel

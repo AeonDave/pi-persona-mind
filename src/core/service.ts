@@ -250,6 +250,27 @@ export class MindService {
 		return { persona: this.scope.persona, projectRoot: this.scope.projectRoot, ...(this.scope.homeWorkspace ? { homeWorkspace: true as const } : {}) };
 	}
 
+	/** A branch receipt is just a hint. Intersect it with live, safe records
+	 * in the current owner's stores. No repair, migration or history writes. */
+	async inspectRecorded(ids: ReadonlyMap<string, ReadonlySet<string>>) {
+		const rows: { target: OptimizeTarget; entry: MemoryEntry }[] = [];
+		const stores = this.memoryStores();
+		for (const target of memoryTargets("both")) {
+			const wanted = ids.get(target);
+			if (!wanted?.size || (this.scope.homeWorkspace && target.startsWith("project"))) continue;
+			this.assertMemoryOwner("inspection");
+			const { store } = await stores[target].inspectStrict();
+			for (const entry of store.entries) {
+				if (!wanted.has(entry.id) || !isSafeMemoryContent(entry)) continue;
+				if (target.startsWith("project") && entry.persona !== this.scope.persona) continue;
+				rows.push({ target, entry });
+			}
+		}
+		this.assertMemoryOwner("inspection");
+		const now = this.now();
+		return rows.filter(({ entry }) => !isExpired(entry, now));
+	}
+
 	/** Explicit full retrieval; reads never refresh age/expiry or repair malformed stores. */
 	readMemory(id: string, scope: MemoryReadScope = "both"): Promise<MemoryReadResult> {
 		return readMemory(this.memoryStores(), id, scope, this.now());
@@ -372,7 +393,7 @@ export class MindService {
 			// A narrower or wider save must not delete a fact that other projects or personas still read.
 			const address: Record<OptimizeTarget, string> = { project: "term=short", "project-long": "term=long scope=project", persona: "term=long scope=persona", shared: "term=long scope=shared" };
 			const holders = elsewhere.filter((_, index) => pruneExpired(others[index]!.entries, this.now()).some((candidate) => memoryIdMatches(candidate, entry.supersedes!)));
-			return { ok: false, reason: `memory supersedes id is stored under ${holders.map((name) => address[name]).join(" and ")}, not under ${address[target]}; a save never deletes a fact in another tier. To replace it, save with that term and scope. To keep both, save without supersedes: where entries disagree, the model is told to prefer the newer one and the narrower scope` };
+			return { ok: false, reason: `memory supersedes id is stored under ${holders.map((name) => address[name]).join(" and ")}, not under ${address[target]}; a save never deletes a fact in another tier. To replace it, save with that term and scope. To keep both, save without supersedes: where entries disagree, the narrower applicable scope takes precedence, then recency within a scope` };
 		}
 		const retired = supersedeTargets(active, entry.supersedes!).targets.filter((candidate) => !sameMemoryContent(candidate, entry));
 		let created = false;
@@ -780,14 +801,18 @@ export class MindService {
 			project ? this.stm.load() : undefined, project ? this.backlog.load() : undefined,
 		]);
 		const shared = new Set<MemoryEntry>();
+		const alsoPersona = new Set<MemoryEntry>();
 		const ltm = Array.from(identity.values(), ({ entry, locations }) => {
-			if (locations.targets.includes("shared")) shared.add(entry);
+			if (locations.targets.includes("shared")) {
+				shared.add(entry);
+				if (locations.targets.includes("persona")) alsoPersona.add(entry);
+			}
 			return entry;
 		});
 		const selection = renderMindSelection({
 			persona: this.scope.persona,
 			ltm: this.safeMemories(ltm, "long-term"),
-			shared,
+			shared, alsoPersona,
 			projectLtm: this.safeMemories(projectRaw?.entries ?? [], "project long-term"),
 			stm: this.safeMemories(pruneExpired(stmRaw?.entries ?? [], now), "short-term"),
 			backlog: this.safeBacklog(orderBacklog(this.liveBacklog(backlogRaw?.entries ?? [], now), now)),

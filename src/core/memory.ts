@@ -10,7 +10,7 @@
  */
 
 import { compatibleContentIds, contentId, normalizeTags, normalizeText } from "./ids.ts";
-import { rankMemoryEntries } from "./retrieval.ts";
+import { compareRelevance, rankMemoryEntries } from "./retrieval.ts";
 import { scanContent } from "./scanner.ts";
 
 export const MEMORY_KINDS = ["objective", "invariant", "preference", "convention", "gotcha", "rationale", "note"] as const;
@@ -239,7 +239,7 @@ export interface RecallOptions {
 
 /**
  * Explainable lexical/path recall, shared with injection. A query only returns positive matches;
- * equal scores list the newer fact first by `recordedAt`, the time its printed age counts from (then
+ * equal matches list the newer fact first by `recordedAt`, the time its printed age counts from (then
  * the ranker's kind order), so two conflicting matches read newest first. Empty discovery lists every
  * row newest first by the same `recordedAt`, so the order never contradicts the ages either way.
  * Ranking never changes stored age or expiry.
@@ -248,7 +248,7 @@ export function recall(entries: readonly MemoryEntry[], query: string, _now: num
 	const newer = (a: MemoryEntry, b: MemoryEntry): number => Date.parse(b.recordedAt) - Date.parse(a.recordedAt);
 	if (!query.trim()) return [...entries].sort(newer).slice(0, opts.max);
 	return rankMemoryEntries(entries, query).filter((match) => match.score > 0)
-		.sort((a, b) => b.score - a.score || newer(a.entry, b.entry)).slice(0, opts.max).map((match) => match.entry);
+		.sort((a, b) => compareRelevance(a, b) || newer(a.entry, b.entry)).slice(0, opts.max).map((match) => match.entry);
 }
 
 const DAY_MS = 86_400_000;

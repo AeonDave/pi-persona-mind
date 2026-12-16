@@ -1,5 +1,5 @@
 import { normalizeTags } from "./ids.ts";
-import type { MemoryEntry } from "./memory.ts";
+import { isMemoryId, type MemoryEntry } from "./memory.ts";
 import { replaySessionNotes, SESSION_NOTE_ENTRY_TYPE } from "./session-memory.ts";
 
 export const MAX_INSPECTOR_BRANCH_ENTRIES = 2_000;
@@ -40,6 +40,26 @@ function normalizedTags(value: unknown): string[] | undefined {
 	return normalizeTags(value);
 }
 export interface InspectorRecordingOwner { persona: string; projectRoot: string }
+
+/** Receipt hints only: intersect with records already read in authorized scopes. */
+export function branchRecordingIds(branch: readonly unknown[], owner: InspectorRecordingOwner): Map<string, Set<string>> {
+	const ids = new Map<string, Set<string>>();
+	for (const raw of branch.slice(-MAX_INSPECTOR_BRANCH_ENTRIES)) {
+		const entry = record(raw);
+		const message = record(entry?.message);
+		if (entry?.type !== "message" || message?.role !== "toolResult" || message.toolName !== "memory" || message.isError !== false) continue;
+		const details = record(message.details);
+		const recording = record(details?.recording);
+		if (details?.ok !== true || !isMemoryId(details.id) || recording?.version !== 1 || recording.persona !== owner.persona || recording.projectRoot !== owner.projectRoot) continue;
+		const target = recording.target;
+		if (target !== "project" && target !== "project-long" && target !== "persona" && target !== "shared") continue;
+		const group = ids.get(target) ?? new Set<string>();
+		group.add(details.id);
+		ids.set(target, group);
+	}
+	return ids;
+}
+
 export function findMemoryRecordingSource(memory: MemoryEntry, branch: readonly unknown[], target: "project" | "project-long" | "persona" | "shared", owner: InspectorRecordingOwner): InspectorTimelineItem["source"] {
 	for (let index = 0; index < branch.length; index++) {
 		const raw = record(branch[index]);

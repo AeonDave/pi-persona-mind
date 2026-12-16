@@ -101,6 +101,9 @@ test("memory guidance maps task context and durable scopes without treating scop
 	assert.match(declaration, /same repo.*project/i);
 	assert.match(declaration, /changing tags changes the id/i);
 	assert.match(declaration, /only if useful later and wanted/i);
+	assert.match(declaration, /optimize inspect scope=session/i);
+	assert.match(declaration, /session > working > project > persona > shared, then age/);
+	assert.match(declaration, /ask (?:the user )?if (?:intent|unclear)/i);
 });
 
 async function execute(harness: ReturnType<typeof makeToolHarness>, params: Record<string, unknown>) {
@@ -500,6 +503,7 @@ test("receipts name the real audience: a promoted fact, and a project fact saved
 		const promoted = await execute(h, { action: "promote", id: "memory-source-1", ...(scope ? { scope } : {}) });
 		assert.equal(promoted.details.ok, true);
 		assert.ok(promoted.content[0]!.text.includes(`(${audience}; no automatic expiry)`), promoted.content[0]!.text);
+		assert.equal((promoted.details.recording as { target: string }).target, scope ?? "project-long");
 	}
 	h.state.homeWorkspace = true;
 	for (const params of [{ term: "long", scope: "project" }, { term: "short" }]) {

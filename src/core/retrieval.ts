@@ -39,8 +39,19 @@ function compareStrings(a: string, b: string): number {
 	return a < b ? -1 : a > b ? 1 : 0;
 }
 
-const TOKEN_SEGMENTS = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+|[vV]?\d+(?:\.\d+)+(?:-[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)*)?(?:\+[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)*)?|[\p{L}\p{N}][\p{L}\p{N}\p{M}]*/gu;
-const EAST_ASIAN_START = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+const EAST_ASIAN = String.raw`\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}`;
+const TOKEN_SEGMENTS = new RegExp([
+	`[${EAST_ASIAN}]+`,
+	String.raw`[vV]?\d+(?:\.\d+)+(?:-[\p{L}\p{N}\-]+(?:\.[\p{L}\p{N}\-]+)*)?(?:\+[\p{L}\p{N}\-]+(?:\.[\p{L}\p{N}\-]+)*)?`,
+	String.raw`[\p{L}\p{N}][[\p{L}\p{N}\p{M}]--[${EAST_ASIAN}]]*`,
+].join("|"), "gv");
+const EAST_ASIAN_START = new RegExp(`^[${EAST_ASIAN}]`, "u");
+// Non-ASCII punctuation cannot occur inside the version, identifier or path atoms.
+const CJK_PUNCTUATION = String.raw`[\p{P}--\p{ASCII}]`;
+const CJK_PROSE = `[${EAST_ASIAN}${CJK_PUNCTUATION}]`;
+const CJK_HEAD = new RegExp(`^${CJK_PROSE}*[${EAST_ASIAN}]${CJK_PUNCTUATION}`, "v");
+const CJK_TAIL = new RegExp(`${CJK_PUNCTUATION}[${EAST_ASIAN}]${CJK_PROSE}*$`, "v");
+const CJK_RUN = new RegExp(`^[${EAST_ASIAN}]+$`, "u");
 const LATIN = /^\p{Script=Latin}+$/u;
 // Written without spaces between words: a run of letters and marks is a clause there, not a word.
 // These scripts split at combining marks, so a query can still match part of a clause.
@@ -119,8 +130,11 @@ function boundedQuery(query: string): string {
 	// Drop partial tokens at the cuts so part of a version, path or identifier cannot become a hit.
 	const head = query.slice(0, QUERY_WINDOW_CHARS);
 	const tail = query.slice(-QUERY_WINDOW_CHARS);
-	const completeHead = /\s/u.test(query[QUERY_WINDOW_CHARS]!) ? head : head.replace(/\S+$/u, "");
-	const completeTail = /\s/u.test(query[query.length - QUERY_WINDOW_CHARS - 1]!) ? tail : tail.replace(/^\S+/u, "");
+	const completeHead = /\s/u.test(query[QUERY_WINDOW_CHARS]!) ? head : head.replace(/\S+$/u, (cut) => cut.match(CJK_HEAD)?.[0] ?? "");
+	const completeTail = /\s/u.test(query[query.length - QUERY_WINDOW_CHARS - 1]!) ? tail : tail.replace(/^\S+/u, (cut) => cut.match(CJK_TAIL)?.[0] ?? "");
+	// Without even a punctuation boundary, keep complete bigrams only if the entire run is CJK.
+	// Looking just at the two visible slices could mistake a long version suffix for prose.
+	if (!completeHead && !completeTail && EAST_ASIAN_START.test(query) && CJK_RUN.test(query)) return `${head} ${tail}`;
 	return `${completeHead} ${completeTail}`;
 }
 
@@ -170,6 +184,12 @@ function vocabulary(value: string): { exact: ReadonlySet<string>; normalized: Re
 	const exact = new Set<string>();
 	const normalized = new Set<string>();
 	for (const word of new Set(lexicalWords(value))) {
+		// A plain lowercase ASCII word has no version tail and is its own component.
+		if (/^[a-z]+$/.test(word)) {
+			exact.add(word);
+			normalized.add(word);
+			continue;
+		}
 		// Expand only stored tail words: expanding queries would make partial versions match.
 		const tail = word.match(/^[vV]?\d+(?:\.\d+)+[-+](.*)$/u)?.[1];
 		// Tail qualifiers do not express negation; ordinary occurrences remain searchable.
@@ -260,6 +280,13 @@ export function selectionOrder<T>(rows: readonly RetrievalRank<T>[], first: Iter
 	return [...new Set([...first, ...rows.filter((row) => row.hasTopic).map((row) => row.entry), ...next, ...rows.map((row) => row.entry)])];
 }
 
+type Relevance = Pick<RetrievalRank<unknown>, "hasTopic" | "score">;
+
+/** Modifiers refine matches but cannot crowd the only subject out of a bounded page. */
+export function compareRelevance(a: Relevance, b: Relevance): number {
+	return Number(b.hasTopic) - Number(a.hasTopic) || b.score - a.score;
+}
+
 /** Rank generic text/tag entries; optional ties are resolved by the supplied domain comparator. */
 export function rankRetrievalEntries<T extends RetrievalSource>(
 	entries: readonly T[],
@@ -280,7 +307,8 @@ export function rankRetrievalEntries<T extends RetrievalSource>(
 		for (const row of ranked) for (const [term, weight] of row.textWeights) if (spread.get(term)! * 2 > entries.length) row.score -= weight / 2;
 	}
 	return ranked.map(({ textWeights: _textWeights, ...row }) => row as RetrievalRank<T>).sort((a, b) => {
-		if (a.score !== b.score) return b.score - a.score;
+		const relevance = compareRelevance(a, b);
+		if (relevance) return relevance;
 		const tie = tieBreak?.(a.entry, b.entry) ?? 0;
 		if (tie !== 0) return tie;
 		return compareStrings(a.entry.id ?? "", b.entry.id ?? "");

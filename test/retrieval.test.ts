@@ -79,6 +79,21 @@ test("task text after a long preamble can select the memory, without accepting p
 	for (const text of ["1.10.0", "beta"]) assert.equal(rankRetrievalEntries([{ text }], cutVersion)[0]?.score, 0);
 });
 
+test("explicit recall puts subject hits ahead of modifier-only matches without hiding either", () => {
+	for (const [query, subject, modifier] of [
+		["Never restart Corallo", "Corallo project.", "Never fly by night."],
+		["Corallo phase 2", "Corallo project.", "There are 2 official rules."],
+		["deploy senza riavvio", "Il deploy del motore usa un mutex.", "Pane senza sale."],
+	] as const) {
+		const wanted = makeMemory({ term: "long", kind: "note", text: subject }, NOW - HOUR);
+		const others = Array.from({ length: 10 }, (_, i) => makeMemory({ term: "long", kind: "note", text: modifier + " item" + i }, NOW + i));
+		const entries = [...others, wanted];
+		assert.equal(rankMemoryEntries(entries, query)[0]?.entry, wanted, query);
+		assert.equal(recall(entries, query, NOW, { max: 8 })[0], wanted, query);
+		assert.equal(recall(entries, query, NOW, { max: 20 }).length, entries.length);
+	}
+});
+
 test("negation and exception words remain searchable as explicit terms", () => {
 	const broad = makeMemory({ term: "long", kind: "invariant", text: "Retry provider errors automatically after every failure" }, NOW);
 	const constrained = makeMemory({ term: "long", kind: "invariant", text: "Do not retry provider errors except after explicit operator approval" }, NOW - HOUR);
@@ -103,6 +118,43 @@ test("contiguous CJK text can be queried with overlapping character bigrams", ()
 		const entry = makeMemory({ term: "long", kind: "note", text }, NOW);
 		assert.ok((rankMemoryEntries([entry], text)[0]?.score ?? 0) > 0, text);
 	}
+});
+
+test("long unspaced Chinese is a new task and keeps matches at both ends, not in the middle", () => {
+	assert.equal(bareContinuation("修复登录流程。".repeat(200)), false);
+	for (const separator of ["。", ""]) {
+		const filler = `修复登录流程${separator}`.repeat(200);
+		const query = `数据库${separator}${filler}缓存${filler}防火墙${separator}`;
+		const ranked = rankRetrievalEntries(["数据库", "防火墙", "缓存"].map((text) => ({ text })), query);
+		assert.deepEqual(ranked.map(({ entry, hasTopic }) => [entry.text, hasTopic]), [
+			["数据库", true], ["防火墙", true], ["缓存", false],
+		], separator || "no punctuation");
+	}
+	const supplementary = `𠮷${"野𠮷".repeat(400)}`;
+	assert.deepEqual(rankRetrievalEntries([{ text: "𠮷野 野𠮷" }], supplementary)[0]?.textTerms, ["𠮷野", "野𠮷"]);
+});
+
+test("adjacent CJK and Latin preserve exact terms in text, tags and queries", () => {
+	for (const [mixed, terms] of [["使用Docker部署服务", ["docker", "部署"]], ["Dockerを使う", ["docker", "使う"]]] as const) {
+		const query = terms.join(" ");
+		assert.deepEqual(rankRetrievalEntries([{ text: mixed }], query)[0]?.textTerms, terms, mixed);
+		assert.deepEqual(rankRetrievalEntries([{ text: "", tags: [mixed] }], query)[0]?.tagTerms, terms, mixed);
+		assert.deepEqual(rankRetrievalEntries([{ text: query }], mixed)[0]?.textTerms, terms, mixed);
+	}
+});
+
+test("CJK at a window cut cannot turn a version, identifier or path into a partial hit", () => {
+	const gap = " ".repeat(1100);
+	const query = `${" ".repeat(504)}v1.0-日本語版${gap}v2.0-日本語版${" ".repeat(508)}`;
+	const fragments = ["v1.0-日本語", "v2.0", "日本語", "語版"];
+	assert.ok(rankRetrievalEntries(fragments.map((text) => ({ text })), query).every(({ score }) => score === 0));
+	const longVersion = `${"日".repeat(1200)} v1.0-${"日".repeat(1200)}本語`;
+	assert.equal(rankRetrievalEntries([{ text: "本語" }], longVersion)[0]?.score, 0);
+	assert.equal(rankRetrievalEntries([{ text: "v1.0-Docker日本語" }], "v1.0-Docker")[0]?.score, 0);
+	const cutPath = `${" ".repeat(504)}src/日本語版.ts${gap}prefix/src/日本語版.ts${" ".repeat(500)}`;
+	assert.ok(rankRetrievalEntries([{ text: "src/日本語版.ts src/日本語版" }], cutPath)[0]?.pathMatches.length === 0);
+	const cutIdentifier = `${" ".repeat(506)}Docker日本語${gap}日本語Docker${" ".repeat(506)}`;
+	assert.equal(rankRetrievalEntries([{ text: "Docker" }], cutIdentifier)[0]?.score, 0);
 });
 
 test("word queries discover camelCase and acronym boundaries without replacing original tokens", () => {

@@ -42,8 +42,13 @@ test("discovery preserves every visible lifetime without counting identical fact
 	const lean = await mind.buildInjection({ lean: true });
 	assert.match(lean, /\[shared\].*Portable objective/);
 	assert.match(lean, /\[shared\].*Quarzo/);
+	assert.match(lean, /\[also persona\].*Quarzo/);
+	assert.doesNotMatch(lean, /also project|also working/);
 	assert.equal(lean.match(/Quarzo/g)?.length, 1);
-	assert.equal((await mind.buildInjection()).match(/Quarzo/g)?.length, 1);
+	const full = await mind.buildInjection();
+	assert.equal(full.match(/Quarzo/g)?.length, 1);
+	assert.match(full, /\[shared\] \[also persona\] \[also project\] \[also working\].*Quarzo/);
+	assert.ok(full.includes(working.entry.expiresAt), "only the working copy expires");
 });
 
 test("forget cannot commit after its persona has been revoked", async (t) => {

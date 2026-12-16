@@ -52,6 +52,14 @@ test("a relevant session objective wins an equal score without overriding strong
 	assert.match(f.notes.injection(f.ctx, { query: "saffron evidence" }), /Saffron latest/);
 });
 
+test("session recall does not let a negation alone outrank the subject of the request", () => {
+	const f = fixture();
+	for (const text of ["Corallo project.", "Never fly by night."]) assert.ok(f.notes.remember(f.ctx, { kind: "note", text }).ok);
+	const hits = f.notes.recall(f.ctx, { query: "Never restart Corallo", max: 1 });
+	assert.equal(hits.hits[0]?.text, "Corallo project.");
+	assert.equal(hits.total, 2);
+});
+
 test("session recall uses canonical lexical/path ranking and preserves native recency ties and source lookup", () => {
 	const f = fixture();
 	const older = f.notes.remember(f.ctx, { kind: "note", text: "Use rollback for database changes.", source: "deployment journal" });

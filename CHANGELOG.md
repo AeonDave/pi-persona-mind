@@ -2,25 +2,39 @@
 
 ## Unreleased
 
-- Injected memory now has one order for every request. Per owner group (persona, shared, project, working) the three newest invariants, two newest preferences and newest convention, plus, in the persona tier, the newest objective of any age, stay beside the entry cap whatever the request says. The request only decides which other facts take the cap: its matches first, then a working fact near expiry and each tier's latest write from today, then the rest by kind and recency. A request only orders the rows for the cap; it never hides a fact a heuristic alone would hide, and a store whose facts fit is listed whole with the same text for every request. The block is a few rows larger on a small store than before. The newest objective and the standing invariants take the token budget ahead of every match; a delegated worker pins its goal and newest invariant, and its cap bounds every row. Backlog items that are taken, due or on topic take the cap first, taken before open and overdue before dated before undated, then by match score. The 2,400-token budget stays a ceiling.
-- A short reply such as "ok" that matches nothing in the stored memory reuses the ordering of the branch's last matching request, if that request still matches; a short reply that matches is ordered by itself, and a request with words of its own that matches nothing starts fresh. Session notes follow the same order: standing rules first, then matches, then every other note by recency. Explicit recall lists equal matches, and an empty query, newest recorded first and shows each stored fact's age.
-- A delegated worker's memory keeps its goal and newest invariant first, then its task's matches, their later facts, standing rules and the persona's latest write from today, within the same entry cap as before.
-- A matched fact is shown with a later fact on the same subject that may correct it, from any tier, beside the entry cap so it never displaces a match; the model is told to prefer the newer entry and the narrower scope. The pairing is by shared words, so a correction worded differently still needs `supersedes`.
-- Age labels (`today`, `3d`, `2w`) now count UTC calendar days, so they change together at 00:00 UTC instead of at each fact's own time of day. A fact's "latest write from today" means the current UTC date.
-- The capture receipt, a cue nudge and the empty-mind announcement now reach the model as a separate hidden message, not as part of the memory reference. A notice no longer changes the reference, so the provider does not re-read what follows it. Each cue gets at most one notice per session (a cue captured again after a forget gets its own receipt) and the announcement is made once, also across `/reload` and resume; a repeated cue that saves nothing new adds none. The texts are shorter and say what was true when their turn began.
-- Recall now finds inflected forms of a word (test/tests, миграция/миграции) below exact matches, without language word lists. Such a match is never a topic match: in automatic context it takes a cap slot only after the matches, and in a recall it can list an unrelated row last.
-- A word that most of a store repeats now counts half in ranking, so a rarer word of the request ranks its facts first. A negation or a lone digit no longer selects a fact through a tag.
-- Treat a word written with combining marks (Devanagari, pointed Arabic or Hebrew) as one token. Such words no longer match unrelated facts through single-letter fragments; an inflected form of such a word no longer matches. Thai, Lao, Khmer and Burmese match as before.
-- Keep the memory reference at its earlier position only when its text, the previous user message and the owner are unchanged. This is a placement hint, not a cache-hit guarantee.
-- Delegated workers measure relative ages from the start of the worker session when valid, so preparation and the contract's first message agree. A v1 resume ranks by the original task.
-- A `supersedes` id that retired nothing is reported instead of passing as a replacement. The save guideline tells the model to recall a changed fact and save with `supersedes`, and to forget a session note before saving its correction; a session save carrying `supersedes` is refused with that instruction.
-- Repeating an identical explicit session note (same kind and text, whatever its source) reuses the existing note, also at the note limit, and says it was already noted.
-- A save that only renews a record already stored now says so ("Already stored under <id>", nothing new saved) instead of "Remembered", and so does a promotion whose target already holds the fact. A `supersedes` id that is the saved fact's own record is reported as such.
-- Guide saves to the narrowest destination, stable tags and `short` for a ttl. Save facts in English with quoted text, commands, names and paths verbatim. Save and promote receipts state audience and expiry, and say when a project fact saved from the home directory is reachable through recall only. A `supersedes` id stored in another tier is refused with that tier's address.
-- Apply a worker's consolidation only when its text is one of its records, unchanged, that record restates every other one in full, as whole sentences and as its exact text (spacing, tabs and line breaks included; a pair that differs only in spacing is left alone), no other record was stated later, and no dropped record would outlive it, in any language. Text is compared exactly. Each operation is judged alone; any other merge leaves its records unchanged. `/mind optimize` lists such merges as suggestions. Worker-driven consolidation no longer merges near-duplicates written in different words; ask the agent to consolidate them through the memory tool, which shows the exact replacement first.
-- Automatic consolidation no longer calls a model. Once the foreground settles after a save, Mind drops the older records of the same kind and owner that the newly saved record restates in full, through the same preview, receipt and undo path, and shows one toast with the undo command. The saved record never changes: its text, tags and id stay those the save returned, and an older record that would add a tag is left to `/mind optimize`. It acts only on records a save just created; restated records already in memory are left to `/mind optimize`, and an undo lasts. An apply that may have written before it failed is reported as an uncertain outcome with its undo command, not as unchanged. `/mind optimize auto status` shows the saves waiting, why a found restatement was withheld, and the last change with its receipt.
-- A merged record keeps its latest statement date instead of the maintenance time. A record that replaces only older records it restates stores its own text and keeps its recording date and expiry, on every path.
-- Add a development-only semver 7.8.6 override for GHSA-rfgr-cjwv-66j6, which affects the 7.8.5 that Pi 1.10.0 pins. This does not patch the user's installed Pi host.
+### Retrieval and context
+
+- Rank by topic, tags and paths. Subject hits outrank modifier-only matches; weaker word endings
+  and frequent words refine the order. Improve multilingual and mixed CJK/Latin queries without
+  matching partial versions. Recall shows age and location and breaks equal matches by recording date.
+- Keep a stable reference when all facts fit. In crowded supervisor contexts, limit fallback lines
+  to a quarter of the token budget. Preserve standing rules, current goals, relevant facts and
+  possible later corrections within the 2,400-token ceiling. Show narrower copies and working expiry.
+- Prefer applicable session and project exceptions over broader defaults, then recency within a
+  scope. A short unmatched reply can reuse the branch's last matching request. Clear that ranking
+  on owner changes, including mid-turn. A pending foreground deadline keeps headless Pi alive.
+- Keep an unchanged reference at its previous user boundary while the owner and anchor are valid.
+  Separate capture notices from the reference; count ages by UTC day. Saved workers rank lean
+  memory against the launch task and use the worker session start for relative dates.
+
+### Saving and maintenance
+
+- Guide the supervisor to the narrowest intended scope, stable tags and an explicit lifetime.
+  Confirm audience and expiry, distinguish renewals from new saves and disclose unmatched
+  `supersedes` IDs. Reuse identical session notes. The inspector links renewed saves too.
+- Add read-only, paged branch inspection (`memory optimize inspect scope=session`). The
+  supervisor can check related facts across scopes and ask about ambiguity. No automatic move.
+- Automatic consolidation now uses no model. After a new save it drops only older facts of
+  the same kind and owner that the saved record restates in full, with no extra tags or longer
+  lifetime. Preserve the saved record's identity and dates. Report uncertainty, receipts and undo.
+- Explicit `/mind optimize` applies only verified restatements or exact repetition removal;
+  other rewrites are suggestions. Require exact text at the same sentence boundaries, including
+  indentation and line breaks. See [maintenance and model usage](README.md#maintenance-and-model-usage).
+
+### Development
+
+- Override the development host's semver 7.8.5 with 7.8.6 for GHSA-rfgr-cjwv-66j6. This does
+  not patch the user's installed Pi host.
 
 ## [0.9.12](https://github.com/AeonDave/pi-persona-mind/releases/tag/v0.9.12) - 2026-12-12
 

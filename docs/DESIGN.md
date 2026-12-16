@@ -280,6 +280,28 @@ the store lock. A source or replacement that expires while awaiting commit is re
 after a completed write reports possible persistence in the original scope without exposing stale
 record content or claiming rollback.
 
+## Reviewing branch saves with the supervisor
+
+Ask the active agent to audit the session's saves. The read-only tool call
+`memory { action: "optimize", mode: "inspect", scope: "session" }` pages through active branch
+notes plus still-live, safe saves, renewals and promotions identified by structured receipts in
+the last 2,000 branch entries. It intersects target and exact ID with strict current store snapshots
+for this persona and project root. It does not repair files, inspect other projects, include
+project stores at home, create plans, launch a worker, or record a new touch log. An absent
+receipt (for example a nested tool call without a transcript result), an older branch entry or
+a read alone does not count. Use `max` and `offset` to finish discovery before making changes.
+Pass the returned fingerprint with a positive offset. A different ordered set, including an
+expiry between pages, refuses continuation; restart at zero. This is not a transaction. The tool returns
+excerpts, subject to normal tool-result history, not permission to change the underlying facts.
+
+The supervisor reads full records and checks related facts, exceptions and current evidence via
+ordinary recall and read calls. It judges intent, not lexical similarity. Different defaults
+and local exceptions can coexist. Ask if the user's intent or destination is unclear. Within
+authorized maintenance only, verify the destination copy before considering a separately scoped
+forget. This is not an atomic move: stop on failed verification, ambiguous IDs or collateral
+copies (`scope=project` addresses working **and** durable project records). Do not extend
+lifetime implicitly. This does not admit shared or session records to an optimizer worker.
+
 ## Explicit consolidation
 
 Bare `/mind optimize` (and `/mind optimize all`) launches one bounded real Persona-hosted LLM review for each currently allowed nonshared target, sequentially, at most three workers; home allows only persona. A named `/mind optimize project|project-long|persona` remains one target. Each worker uses the exact session model and existing worker admission, prompt, strict JSON validation, provenance, preview, CAS apply and durable receipt pipeline. Explicit requests need no new save and ignore the automatic on/off setting, but honor current owner, idle/busy, single-flight and safety checks. The command returns after scheduler acceptance, before store inspection or worker admission; the default toast lists allowed targets and says one bounded window per tier will run sequentially. Completion is displayed as ordinary target-qualified Mind result cards, without a separate activity row.
@@ -321,7 +343,8 @@ also hold the dropped record's exact text (trimmed, Unicode NFC): tabs, indentat
 NBSP and line endings included, and a multi-line text must start a line, so indentation, YAML
 nesting and a Makefile tab keep their meaning. A pair that differs only in spacing is left alone. One
 record alone is rewritten only when it states its whole text two or more times and the replacement
-states it once.
+states it once, preserving the layout of every copy. In a merge, the exact text must itself occupy
+whole sentences, not occur as a fragment elsewhere alongside a differently spaced sentence.
 
 The date and expiry conditions exist because containing a text is not asserting it: "Not allowed in
 this repo:" followed by a line holds that line in full and reverses it, in any language. Dropping the
@@ -581,13 +604,17 @@ from another word (model/mode), so a bridged word is never a topic match: in aut
 a cap slot only after the matches. In an explicit recall it ranks below every exact match and can list
 an unrelated row last. A word written with combining marks (Devanagari, Arabic or Hebrew pointing) is
 one token, and such scripts match whole words only. Chinese, Japanese and Korean match by character
-pairs. Thai, Lao, Khmer and Burmese are written without spaces: their text splits at combining marks, so
+pairs, including beside a Latin word. Long unspaced CJK prose retains complete text at the two
+ends of the query window instead of becoming an empty continuation. Cuts through a version,
+identifier or path are still discarded. Thai, Lao, Khmer and Burmese are written without spaces: their text splits at combining marks, so
 a query matches a clause through shared fragments, imprecisely. A word that more than half of a store of
 eight or more records repeats counts half, in any language, so a rarer word of the request ranks its
 rows first. This orders rows and hides none: the shared word is sometimes the subject. English stop
 words are skipped, and common Italian function words are skipped in a prompt that uses two or more of
 them; standalone terms and uppercase acronyms stay searchable. Negations and exceptions remain signals
-but select nothing alone, in the text or in a tag. For turns longer than 1,024 characters Mind scores
+but select nothing alone, in the text or in a tag. Explicit recall (including session notes) lists
+positive matches without a subject after the subject hits, so a page of unrelated negations or
+incidental digits cannot displace the only subject hit. For turns longer than 1,024 characters Mind scores
 the first and last 512, dropping split tokens at the cuts. A clue only in the middle or a paraphrase
 without matching terms can miss; the standing core and a targeted `memory recall` remain.
 
@@ -625,8 +652,15 @@ single digit unless it is the whole query.
 - **Cap slots.** The request decides which other rows take the slots. In each tier, in order: every
   topic match by score; a working fact within six hours of expiry; the tier's latest write from today;
   then every other row in rank order, a weaker positive match such as a word-ending bridge first, then
-  kind and recency. A request that matches nothing is the same path with no matches. A tier whose rows
-  all fit is listed whole and renders the same bytes for any request.
+  kind and recency. When the token budget binds, pinned facts come first, then subject matches and
+  their paired later facts, then the remaining rows. At equal relevance the narrower applicable scope
+  takes priority among comparable candidates. A store that fits all caps renders the same bytes
+  for any request. When an entry cap or the total token budget binds, at most a quarter of the
+  supervisor's token budget goes to fallback lines (600 of 2,400 by default). Standing rules,
+  the identity goal, matches, paired later facts, the continuity selection and taken or dated work
+  do not spend that allowance. The complete reference still obeys the hard bound. The soft limit
+  is not a relevance guarantee: some unmatched rows remain, and words shared by unrelated records
+  can change the ranking.
 - **Carried request.** A bare continuation (fewer than three significant words in the text the
   ranker scores, ASCII words of one or two letters aside, such as "ok" or "procedi") is ranked as
   itself whenever it matches something. Only when it matches nothing in the block being ranked does
@@ -634,14 +668,16 @@ single digit unless it is the whole query.
   still matches something there. Any request that matches becomes the carried one. A request with
   words of its own that the store ranked and found matching nothing ends it; a timed-out or failed injection
   leaves it as it was. Session notes and stored memory each apply it to their own block. A session
-  start or resume, branch navigation and an owner or scope change clear it; compaction does not.
+  start or resume, branch navigation and an owner or scope change clear it, including a fallback
+  already copied for a running turn; compaction does not.
 
 A fact stored in several tiers is listed at most once per block. The tiers choose in long-term,
 project, working order and share one record of what they listed; a lower copy is skipped only when an
 upper tier listed it, and its slot goes to the next row. A tier that overflows without choosing the
 fact leaves the lower copy free to list it, so a copy elsewhere never hides a fact. The omission line counts
 a row as not shown only when no tier lists its content. Recall still lists every visible location of
-a fact, and differently worded duplicates are not detected.
+a fact. A single rendered copy also names its narrower locations and marks any expiry as belonging
+only to the working copy. Differently worded duplicates are not detected.
 
 A delegated worker runs one task: its entry cap bounds every row. Its goal (the persona's newest
 objective) and newest invariant come first and take the token budget first, whatever the request;
@@ -663,8 +699,9 @@ records use it: the later fact must share a path, two words or tags of the match
 or tag that at most three records of the store contain. Rows already shown as standing rules are
 skipped. The pairing is lexical: a correction that shares no word with the fact it corrects is not
 found, and an unrelated newer fact that shares a rare word can be. Saving a correction with
-`supersedes` replaces the old fact instead. The reference note tells the model to prefer the newer
-entry and the narrower scope (working, then project, then persona, then shared).
+`supersedes` replaces the old fact instead. The supervisor resolves conflicting defaults by applicable scope first:
+active session, working, durable project, persona, shared. Recency breaks ties within a scope.
+This guides interpretation, not a hard-coded semantic decision or permission to write.
 
 Selected rows are listed by kind and recency, never by match score. Two requests that select the same
 records render the same bytes, which the reference placement above needs. A heuristic (a word list, a
@@ -673,9 +710,7 @@ that a fact is hidden: the offline evaluation showed each of them hiding a relev
 allowed to.
 
 **What this costs.** The standing core and the newest objective sit beside the entry cap for every
-request, and a tier that fits is listed whole, so the block is a few rows larger on a small store
-than a selection by request would make it. On a 16-fact review store every request gets the same 16
-rows (561 estimated tokens); selecting by request showed 7 to 13 rows (333 to 511). In the held-out
+request. A store that fits is listed whole, so small stores cost more than a strict match filter. In the held-out
 evaluation set the block injects 9 unrelated rows where selecting by request injected 6. In return a
 request only orders the rows for the cap; it never hides a fact a heuristic alone would hide. A store
 that fits renders the same bytes for any request, so the reference changes only when memory does.
@@ -846,12 +881,41 @@ the held-out set; each case runs alone, so a request that matches nothing has no
 carry. The repository's `test/memory-evaluation.test.ts` pins these values. These small synthetic sets and their
 labels are inspectable regression evidence, not an external benchmark or a semantic-quality claim.
 
-One live cache run (a single provider and model, Sonnet 5.5 at low effort; 6 pairs of 4 calls per
-arm) measured where the reference is placed, not the current selection. It has not been repeated,
-because it spends on a provider account, and its capture is not kept in the repository. In the two
-pairs whose control arm did not change its injected rows, four repeated calls wrote 1,977 cache-write
-tokens when the reference moved and 422 when it kept its place. Costs used catalog rates, not
-invoices, and a cache hit is never guaranteed.
+### Cache, scope and intent checks · 2026-12-16
+
+A development comparison held Persona at `046d6504`, with Sonnet 5.5 at low effort and
+21 tools. The control was the local Mind candidate **before** the new fallback allowance and
+scope guidance, not the published release. Two synthetic profiles held two project facts and
+either two short or fourteen long unrelated persona facts. Each arm ran five requests per
+profile, with reversed order in the second: ask twice, change subject, replace a fact, ask twice.
+
+| Per ten requests | Control | Candidate |
+|---|---:|---:|
+| Exact values, including replacements | 10 | 10 |
+| Total SDK tokens | 212,191 | 204,701 |
+| Cache-write tokens | 17,714 | 14,802 |
+| Cached share of input | 91.63% | 92.75% |
+| Cached share on six unchanged prefixes | 99.38% | 99.36% |
+| Estimated cost (catalog USD) | 0.06442 | 0.05668 |
+
+Cached share means cache reads divided by ordinary input plus cache reads and writes, not the
+fraction of requests with any hit. The six repeats wrote 767 tokens per arm. Most savings
+came from the crowded profile. Initial cache state differed. The earlier placement-only trial
+on two clean pairs saw 1,977 versus 422 cache-write tokens on four repeats. These are separate
+experiments, not additive discounts, billing claims or guaranteed hits. Raw live traces are not
+distributed; the offline evaluation above does not reproduce inference.
+
+Two temporary repositories shared a profile. No project facts, working notes or backlog items
+crossed repositories. A deliberately misplaced persona fact and objective **did** follow that
+persona. The agent cannot infer the right destination from ownership alone. Both arms made
+the expected choice on six Italian scenarios with English facts (including two requiring a
+question). In a separate strict one-word conflict trial, only 4/10 answers with scope guidance
+were exact; listing alternatives did not count. An authorized move in a guarded synthetic profile
+preserved the other six records and elicited a clarification, but the model skipped the branch
+index when not explicitly prompted to use it. These samples do not warrant automatic
+relocation or a claim that every save will be reviewed.
+
+### Coverage limits
 
 Token diagnostics compare the unchanged UTF-8-bytes/3 estimate to pinned published reference vectors,
 with exact input/token-ID hashes and source provenance. All inputs use the same calculation: no

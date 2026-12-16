@@ -55,7 +55,7 @@ let dir: string;
 before(async () => { dir = await mkdtemp(join(tmpdir(), "ppm-scratch-")); });
 after(async () => { await rm(dir, { recursive: true, force: true }); });
 
-for (const failure of ["reject", "timeout"] as const) test(`a ${failure}ed injection keeps the carried request`, async (t) => {
+for (const failure of ["reject", "timeout"] as const) test(`a ${failure === "timeout" ? "timed-out" : "rejected"} injection keeps the carried request`, async (t) => {
 	const start = Date.UTC(2026, 10, 24, 12);
 	t.mock.timers.enable({ apis: ["Date"], now: start - 2 * 86_400_000 - 3_600_000 });
 	const cwd = join(dir, failure, "project");

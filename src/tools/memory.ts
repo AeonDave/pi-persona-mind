@@ -32,7 +32,7 @@ import { MEMORY_READ_SCOPES } from "../core/memory-read.ts";
 import type { MindService, RememberInput } from "../core/service.ts";
 import type { SessionMemory } from "../session-memory.ts";
 import type { MemoryOptimizer } from "../core/optimize-service.ts";
-import { isOptimizeOperation, MAX_OPTIMIZE_TOTAL_SOURCES, runOptimizeAction } from "./memory-optimize.ts";
+import { inspectBranchSaves, isOptimizeOperation, MAX_OPTIMIZE_TOTAL_SOURCES, runOptimizeAction } from "./memory-optimize.ts";
 import { type OptimizeTarget, isOptimizeTarget, OPTIMIZE_TARGETS, MAX_OPTIMIZE_OPERATIONS } from "../core/optimize.ts";
 import { DEFAULT_STORE_MAX_ENTRIES } from "../core/store.ts";
 import { runMindActivity } from "../extension/activity.ts";
@@ -49,7 +49,7 @@ const OPTIMIZE_MODES = ["inspect", "stage", "apply", "history", "undo"] as const
 
 const MemoryParams = Type.Object({
 	action: Type.Enum(["remember", "recall", "read", "forget", "promote", "optimize", "handoff", "history"], { type: "string",
-		description: "remember · recall · read = full text · forget = by id · promote = short → durable · optimize = consolidate · history = change receipts · handoff = cross-session snapshot",
+		description: "read = full text · promote = short → durable · optimize = consolidate · history = change receipts",
 	}),
 	handoff: Type.Optional(Type.Union([
 		Type.Object({ operation: Type.Literal("save"), goal: Type.String({ minLength: 1, maxLength: 4096 }), completed: Type.Array(Type.String({ minLength: 1, maxLength: 2048 }), { maxItems: 32 }), pending: Type.Array(Type.String({ minLength: 1, maxLength: 2048 }), { maxItems: 32 }), nextStep: Type.String({ minLength: 1, maxLength: 4096 }), references: Type.Array(Type.String({ minLength: 1, maxLength: 2048 }), { maxItems: 32 }) }, { additionalProperties: false }),
@@ -90,7 +90,7 @@ const MemoryParams = Type.Object({
 	id: Type.Optional(Type.String({ maxLength: MAX_MEMORY_ID_CHARS, description: "read/forget/promote: entry id; session:<UUID> = session note" })),
 	mode: Type.Optional(Type.Enum(OPTIMIZE_MODES, { type: "string", description: "optimize (default inspect): stage = immutable proposal; apply = plan; history = before/after receipts; undo = restore a receipt's unchanged facts" })),
 	target: Type.Optional(Type.Enum(OPTIMIZE_TARGETS, { type: "string", description: "optimize: project = working, project-long = durable repo, persona/shared = durable identity/common" })),
-	fingerprint: Type.Optional(Type.String({ minLength: 1, maxLength: 256, description: "optimize stage: fingerprint from the inspection" })),
+	fingerprint: Type.Optional(Type.String({ minLength: 1, maxLength: 256, description: "optimize stage or branch next page: inspection fingerprint" })),
 	operations: Type.Optional(Type.Array(Type.Object({
 		sourceIds: Type.Array(Type.String({ maxLength: MAX_MEMORY_ID_CHARS }), { minItems: 1, maxItems: 16 }),
 		kind: Type.Enum(MEMORY_KINDS, { type: "string" }),
@@ -107,6 +107,11 @@ type MemoryToolParams = Type.Static<typeof MemoryParams>;
 const SESSION_REMEMBER_EXAMPLE = '{ action: "remember", term: "session", kind: "note", text: "Keep this branch focused." }';
 const SHORT_REMEMBER_EXAMPLE = '{ action: "remember", term: "short", kind: "note", text: "The staging environment is read-only today." }';
 const LONG_REMEMBER_EXAMPLE = '{ action: "remember", term: "long", scope: "project", kind: "invariant", text: "This repository requires strict typechecks." }';
+
+function recording(mind: MindService, target: OptimizeTarget) {
+	const { persona, projectRoot } = mind.inspectionScope();
+	return { version: 1, persona, projectRoot, target };
+}
 
 function locationLabel(target: OptimizeTarget): string {
 	if (target === "project-long") return "project/long";
@@ -154,13 +159,13 @@ export function registerMemoryTool(pi: MindToolRegistrar, getMind: GetMind, sess
 		promptSnippet: "memory — persist, recall and consolidate durable facts, project context and session notes",
 		promptGuidelines: [
 			"Cross-session task handoff: action=handoff, operation save/list/read/complete/forget. Explicit, bounded, possibly stale snapshots, never auto-injected; complete needs a resolution; pending items are historical.",
-			"Recall prior decisions when a reference is incomplete: search distinctive words, tags or paths (scope=session for branch notes), read the id for exact wording, recheck stale or conflicting facts.",
+			"Incomplete reference? Recall distinctive words, tags or paths (scope=session for branch notes); read full IDs and recheck stale or conflicting facts.",
 			"Save a fact only if useful later and wanted; skip secrets, declined saves and repo-derived facts. Choose lifetime and scope from meaning; users need not name them. Narrowest fit: session = uncertain or one task (models, strategies, constraints); short = temporary project facts; long = durable. Same repo across personas → project, not shared. Clarify ambiguous wider intent. AUTO saves only a session note; don't duplicate it. Changed fact: recall it, save with supersedes=<old id>; session note: forget it, then save; otherwise both stay. Unfinished work → backlog.",
-			"Consolidate: inspect (read-only), read selected entries in full, check them against the newest evidence, stage rewrites/merges keeping exceptions and provenance, review the before/after plan, apply the exact staged plan only within authorized maintenance.",
+			"Local overrides win: session > working > project > persona > shared, then age. For a memory audit: optimize inspect scope=session lists branch saves. Read related facts across scopes. Judge by intent, keep local overrides, ask if unclear. Verify the destination before any authorized scoped removal. Consolidate: inspect, read full facts, check evidence, stage with exceptions and provenance, review before/after. Apply only as authorized.",
 		],
 		description: [
 			"remember needs term, kind, text. Short project facts expire (default 48h); long needs scope=project|persona|shared. Promote moves an owned short fact to durable project memory by default. Recall searches long + short. Read = full text by id. Forget affects every matching copy unless scoped.",
-			"Relevant facts are also ranked into bounded context each turn. history lists compact receipts: receiptId + target gives before/after detail, nextOffset pages; historical facts are not active memory.",
+			"Ranked context is bounded. History: receiptId + target for before/after, nextOffset pages; history is not active memory.",
 		].join(" "),
 		parameters: MemoryParams,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -214,7 +219,7 @@ const KEYS: Record<string, ReadonlySet<string>> = {
 	read: new Set(["action", "id", "scope"]),
 	forget: new Set(["action", "id", "scope"]),
 	promote: new Set(["action", "id", "scope"]),
-	optimize: new Set(["action", "mode", "target", "query", "max", "offset", "fingerprint", "operations", "planId", "receiptId"]),
+	optimize: new Set(["action", "mode", "scope", "target", "query", "max", "offset", "fingerprint", "operations", "planId", "receiptId"]),
 	handoff: new Set(["action", "handoff"]),
 	history: new Set(["action", "target", "max", "receiptId", "offset"]),
 };
@@ -299,6 +304,13 @@ function validateMemoryParams(value: unknown): string | undefined {
 	if (params.query !== undefined && !str("query", 0, MAX_RECALL_QUERY_CHARS)) return `memory optimize query exceeds ${MAX_RECALL_QUERY_CHARS} characters.`;
 	if (params.max !== undefined && (typeof params.max !== "number" || !Number.isSafeInteger(params.max) || params.max < 1 || params.max > 100)) return "memory optimize max must be an integer from 1 to 100.";
 	if (params.offset !== undefined && (typeof params.offset !== "number" || !Number.isSafeInteger(params.offset) || params.offset < 0 || params.offset > DEFAULT_STORE_MAX_ENTRIES)) return `memory optimize offset must be an integer from 0 to ${DEFAULT_STORE_MAX_ENTRIES}.`;
+	if (has("scope")) {
+		if (mode !== "inspect" || params.scope !== "session" || ["target", "query", "operations", "planId", "receiptId"].some(has)) {
+			return "memory optimize scope=session is a read-only branch inspection. Use only mode=inspect, max, offset and the page fingerprint; for a single store use target without scope.";
+		}
+		if (params.offset ? !str("fingerprint", 1, 256) : has("fingerprint")) return "Branch inspection needs the first page's fingerprint only with a positive offset. Restart at offset 0.";
+		return;
+	}
 	if (mode === "history") {
 		if (["query", "offset", "fingerprint", "operations", "planId", "receiptId"].some(has)) return "memory optimize history only accepts target and max.";
 		return;
@@ -370,7 +382,7 @@ async function runMemoryAction(mind: MindService, params: MemoryToolParams, ctx:
 			...(r.warning ? { warning: r.warning } : {}),
 			scope: destination,
 			// Native receipt metadata, not model-supplied source authority or a new archive.
-			recording: { version: 1, persona: mind.inspectionScope().persona, projectRoot: mind.inspectionScope().projectRoot, target: memoryWriteTarget(input) },
+			recording: recording(mind, memoryWriteTarget(input)),
 			summary: `${destination} · ${r.entry.expiresAt ? "working" : "durable"} ${r.created ? "saved" : "renewed"}${r.warning ? " · history warning; expand for details" : ` — ${compactMemoryText(r.entry.text, 80)}`}`,
 		});
 	}
@@ -468,9 +480,15 @@ async function runMemoryAction(mind: MindService, params: MemoryToolParams, ctx:
 			else hasTarget = false;
 		}
 		const operation = () => runOptimizeAction(optimizer, input);
-		const result = hasTarget
-			? await runMindActivity(getActivity?.(ctx), phase, target, operation, (outcome) => outcome.details.ok === true)
-			: await operation();
+		let result: ToolResult;
+		if (params.scope === "session") {
+			if (!sessionMemory) return say("Session memory unavailable.", { ok: false });
+			result = await inspectBranchSaves(ctx, mind, sessionMemory, input.offset, input.max, input.fingerprint);
+		} else {
+			result = hasTarget
+				? await runMindActivity(getActivity?.(ctx), phase, target, operation, (outcome) => outcome.details.ok === true)
+				: await operation();
+		}
 		let current = false;
 		try { current = (!ownerCurrent || ownerCurrent()) && (!sessionMemory || sessionMemory.isCurrent(ctx)) && getOptimizer(ctx) === optimizer; }
 		catch { current = false; }
@@ -499,6 +517,7 @@ async function runMemoryAction(mind: MindService, params: MemoryToolParams, ctx:
 			ok: true,
 			id: r.entry.id,
 			created: r.created,
+			recording: recording(mind, memoryWriteTarget({ term: "long", scope: target })),
 			...(r.ambiguousSupersedes ? { ambiguousSupersedes: r.ambiguousSupersedes } : {}),
 		});
 	}

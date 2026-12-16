@@ -619,7 +619,23 @@ test("an automatic operation stores the kept record's own bytes: a multi-line, i
 	assert.equal(respaced.changes[0]!.after.text, layout);
 });
 
+test("a single record may shed exact repetition but never lose indentation or separators", () => {
+	const make = "target:\n\tstep";
+	const yaml = "spec:\n  replicas: 3";
+	for (const unit of [make, yaml, "Preserve  aligned columns.", "Keep\r\nthese lines."]) {
+		const repeated = unit + "\n" + unit;
+		const changed = unit.replace(/\t|  |\r/g, "");
+		assert.deepEqual(risksFor([repeated], unit), [], unit);
+		assert.equal(risksFor([repeated], changed).length, 1, unit);
+		assert.equal(risksFor([unit + "\n" + changed], unit).length, 1, "every copy must agree");
+	}
+});
+
 const LAYOUT_CASES: Array<{ name: string; dropped: string; kept: string; merges: boolean }> = [
+	// An embedded byte match and a *different* sentence with folded spaces cannot jointly prove a restatement.
+	{ name: "exact bytes only inside a negation", dropped: "Send  alerts.", kept: "Send alerts. Do not send: Send  alerts.", merges: false },
+	{ name: "exact bytes only inside a longer word", dropped: "Quick check", kept: "Quick checklist. Quick  check.", merges: false },
+	{ name: "a real occurrence after a partial one", dropped: "Quick check", kept: "Quick checklist. Quick check.", merges: true },
 	{ name: "python indentation flattened in the kept record", dropped: "Retry helper:\nfor i in range(3):\n    call()\n    break\nlog()", kept: "Retry helper:\nfor i in range(3):\ncall()\nbreak\nlog()\nUse it in jobs.", merges: false },
 	{ name: "python indentation kept", dropped: "Retry helper:\nfor i in range(3):\n    call()\n    break\nlog()", kept: "Retry helper:\nfor i in range(3):\n    call()\n    break\nlog()\nUse it in jobs.", merges: true },
 	{ name: "YAML nesting flattened in the kept record", dropped: "config:\nspec:\n  replicas: 3\nmetadata:\n  name: api", kept: "config:\nspec:\nreplicas: 3\nmetadata:\nname: api\nApply with kubectl.", merges: false },
@@ -635,6 +651,7 @@ for (const { name, dropped, kept, merges } of LAYOUT_CASES) {
 		const rows = [note(dropped, T0), note(kept, T0 + HOUR)];
 		const pass = passOver(rows, "persona", "dev", [rows[1]!.id]);
 		assert.equal(pass.operations.length, merges ? 1 : 0);
+		assert.equal(restatedPairs(rows).length, merges ? 1 : 0, "the review window uses the same rule");
 		if (merges) assert.deepEqual(consolidationRisks({ entries: rows }, pass.operations), [], "the explicit path's check agrees");
 		else assert.match(consolidationRisks({ entries: rows }, [{ sourceIds: [rows[1]!.id, rows[0]!.id], kind: "note", text: kept }])[0]?.reason ?? "", /does not (?:restate|keep)/, "the explicit path withholds the same drop");
 	});

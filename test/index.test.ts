@@ -1690,6 +1690,26 @@ test("a direct persistence cue is captured once as a session note and does not d
 	await m.handlers.get("session_shutdown")?.({}, ctx);
 });
 
+test("a successful branch inspection does not recover an unrelated store via the status refresh", async (t) => {
+	const agentDir = join(dir, "branch-read-status", "agent");
+	const cwd = join(dir, "branch-read-status", "project");
+	const manager = SessionManager.inMemory(cwd);
+	const ctx = { ...ctxFor(cwd), sessionManager: manager };
+	const m = mockPi({}, () => manager);
+	createExtension(m.pi, { agentDir });
+	await m.handlers.get("session_start")?.({}, ctx);
+	t.after(async () => { await m.handlers.get("session_shutdown")?.({}, ctx); });
+	const { paths } = resolveScope(agentDir, cwd, { persona: null });
+	await mkdir(dirname(paths.backlog), { recursive: true });
+	await writeFile(paths.backlog + ".bak", JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), sequence: 1, entries: [] }));
+	await writeFile(paths.backlog, "corrupt backlog");
+	const input = { action: "optimize", mode: "inspect", scope: "session" };
+	const result = await m.tools.get("memory")!.execute("branch", input, undefined, undefined, ctx);
+	assert.equal(result.details.ok, true);
+	await m.handlers.get("tool_result")?.({ toolName: "memory", input, ...result }, ctx);
+	assert.equal(await readFile(paths.backlog, "utf8"), "corrupt backlog");
+});
+
 test("failed mind tool results are marked as errors; successful writes refresh the status count", async (t) => {
 	const m = mockPi();
 	const status: string[] = [];
@@ -1938,6 +1958,42 @@ test("a persona change noticed at the next request drops the carried request for
 	assert.doesNotMatch(first, /Beta palette/, "the other persona's palette request is not carried over");
 	assert.match(first, /Zephyr relay 8/);
 	assert.equal(await reference("ok"), first);
+});
+
+test("an owner change between requests in one run drops its copied fallback", async (t) => {
+	const start = Date.UTC(2026, 10, 24, 12);
+	t.mock.timers.enable({ apis: ["Date"], now: start - 2 * 86_400_000 });
+	const cwd = join(dir, "carried-midrun-owner", "project");
+	const agentDir = join(dir, "carried-midrun-owner", "agent");
+	const m = mockPi();
+	const ctx = ctxFor(cwd);
+	createExtension(m.pi, { agentDir });
+	await m.handlers.get("session_start")?.({}, ctx);
+	t.after(async () => { await m.handlers.get("session_shutdown")?.({}, ctx); });
+	const event = (prompt: string) => ({ messageType: "user", systemPrompt: "BASE", prompt });
+	const save = async (text: string) => {
+		const result = await m.tools.get("memory")!.execute("save", { action: "remember", term: "long", scope: "persona", kind: "gotcha", text }, undefined, undefined, ctx);
+		assert.equal(result.details.ok, true);
+	};
+	m.setPersona("beta");
+	await m.prepareReference(event("hello"), ctx);
+	await save("Beta palette paintings are exported as CMYK.");
+	t.mock.timers.setTime(start - 2 * 86_400_000 + 3_600_000);
+	for (const text of FILLER_FACTS) await save(text);
+	m.setPersona(null);
+	await m.prepareReference(event("hello"), ctx);
+	await save("Palette paintings use a limited gallery selection.");
+	t.mock.timers.setTime(start);
+	assert.match(await m.prepareReference(event("Review the palette paintings."), ctx) ?? "", /limited gallery selection/);
+	assert.match(await m.prepareReference(event("ok"), ctx) ?? "", /limited gallery selection/);
+	// The owner-changing tool announces the new owner before the next request of this same run.
+	m.setPersona("beta");
+	m.events.emit("pi-persona:memory-owner-changed:v1", { version: 1, provider: "pi-persona", sessionId: ctx.sessionManager.getSessionId(), ready: true, persona: "beta" });
+	const messages = [{ role: "system", content: "BASE", timestamp: 0 }, { role: "user", content: "ok", timestamp: 1 }];
+	const next = await m.handlers.get("context_with_system")?.({ messages }, ctx) as { messages: { customType?: string; content: string }[] } | undefined;
+	const projected = next?.messages.find((message) => message.customType === "pi-persona-mind-reference")?.content ?? "";
+	assert.doesNotMatch(projected, /Beta palette/, "the old owner's subject must not rank the new owner's memory");
+	assert.equal((projected.match(/Zephyr relay/g) ?? []).length, 8);
 });
 
 test("a terse follow-up keeps the last matching request's memory until the branch changes", async (t) => {
