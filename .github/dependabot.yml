@@ -12,3 +12,14 @@ updates:
       pi-host:
         patterns:
           - "@earendil-works/pi-*"
+    ignore:
+      # Match the oldest supported Node runtime.
+      - dependency-name: "@types/node"
+        update-types:
+          - "version-update:semver-major"
+      # Pi pins TypeBox exactly. Move the dev copy with the host, not independently.
+      - dependency-name: "typebox"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+          - "version-update:semver-patch"
