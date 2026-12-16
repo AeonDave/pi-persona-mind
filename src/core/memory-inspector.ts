@@ -62,9 +62,10 @@ export function findMemoryRecordingSource(memory: MemoryEntry, branch: readonly 
 				const resultDetails = record(result.details);
 				const recording = record(resultDetails?.recording);
 				const exactRecording = resultDetails?.ok === true && recording?.version === 1 && recording.target === target && recording.persona === owner.persona && (target === "project" || target === "project-long" ? recording.projectRoot === owner.projectRoot : true);
-				const receiptHead = `Remembered ${memory.id} — ${expectedTerm}-term ${memory.kind} in ${scope} scope`;
+				// Leads mirror the memory tool's receipt: a new record, or a save that only renewed it.
 				const receiptText = output.trim();
-				const receiptTail = receiptText.startsWith(receiptHead) ? receiptText.slice(receiptHead.length) : undefined;
+				const receiptHead = [`Remembered ${memory.id}`, `Already stored under ${memory.id}`].map((lead) => `${lead} — ${expectedTerm}-term ${memory.kind} in ${scope} scope`).find((head) => receiptText.startsWith(head));
+				const receiptTail = receiptHead === undefined ? undefined : receiptText.slice(receiptHead.length);
 				if (exactRecording && receiptTail !== undefined && (receiptTail.startsWith(".") || receiptTail.startsWith(" ("))) {
 					const callText = JSON.stringify({ tool: "memory", toolCallId: call.id, action: params.action, term: params.term, scope, kind: params.kind, text: params.text, tags: params.tags ?? [] });
 					const recordingText = JSON.stringify(recording);

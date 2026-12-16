@@ -90,3 +90,32 @@ test("memory provenance requires exact paired successful call, target, owner and
 	const projectLongResult = { ...result, id: "project-result", message: { ...result.message, toolCallId: "project-call", content: [{ type: "text", text: "Remembered mem1 — long-term note in project scope." }], details: { ok: true, recording: { version: 1, persona: "owner", projectRoot: "C:/elsewhere", target: "project-long" } } } };
 	assert.equal(findMemoryRecordingSource(memory as never, [projectLongCall, projectLongResult], "project-long", owner), undefined);
 });
+
+test("memory provenance links the receipt of a new record and of a save that only renewed it", () => {
+	const memory = { id: "mem1", kind: "note", text: "exact fact", tags: ["alpha"], recordedAt: "2026-01-01T00:00:00.000Z", lastSeenAt: "2026-01-01T00:00:00.000Z" };
+	const assistant = { type: "message", id: "a1", parentId: null, timestamp: "2026-01-01T00:00:00.000Z", message: { role: "assistant", content: "", toolCalls: [{ id: "call1", name: "memory", arguments: { action: "remember", term: "long", scope: "persona", kind: "note", text: "exact fact", tags: ["alpha"] } }] } };
+	const owner = { persona: "owner", projectRoot: "C:/project" };
+	const resultWith = (text: string, created: boolean) => ({ type: "message", id: "r1", parentId: "a1", timestamp: "2026-01-01T00:00:01.000Z", message: { role: "toolResult", toolCallId: "call1", toolName: "memory", isError: false, details: { ok: true, created, recording: { version: 1, persona: "owner", projectRoot: "C:/project", target: "persona" } }, content: [{ type: "text", text }] } });
+	const tail = " (visible to this persona; no automatic expiry).";
+	const renewedTail = tail + " Renewed; nothing new was saved. Reach: persona.";
+	const cases: { name: string; text: string; created: boolean; linked: boolean }[] = [
+		{ name: "new record", text: "Remembered mem1 — long-term note in persona scope" + tail, created: true, linked: true },
+		{ name: "new record, dot tail", text: "Remembered mem1 — long-term note in persona scope.", created: true, linked: true },
+		{ name: "renewal", text: "Already stored under mem1 — long-term note in persona scope" + renewedTail, created: false, linked: true },
+		{ name: "renewal, dot tail", text: "Already stored under mem1 — long-term note in persona scope.", created: false, linked: true },
+		{ name: "renewal, other id", text: "Already stored under mem2 — long-term note in persona scope" + renewedTail, created: false, linked: false },
+		{ name: "renewal, other kind", text: "Already stored under mem1 — long-term fact in persona scope" + renewedTail, created: false, linked: false },
+		{ name: "renewal, other scope", text: "Already stored under mem1 — long-term note in shared scope" + renewedTail, created: false, linked: false },
+		{ name: "renewal, other term", text: "Already stored under mem1 — short-term note in persona scope" + renewedTail, created: false, linked: false },
+		{ name: "renewal, bad tail", text: "Already stored under mem1 — long-term note in persona scope, renewed", created: false, linked: false },
+		{ name: "new record, other id", text: "Remembered mem2 — long-term note in persona scope" + tail, created: true, linked: false },
+		{ name: "unknown lead", text: "Stored mem1 — long-term note in persona scope" + tail, created: true, linked: false },
+	];
+	for (const item of cases) {
+		const source = findMemoryRecordingSource(memory as never, [assistant, resultWith(item.text, item.created)], "persona", owner);
+		if (item.linked) {
+			assert.equal(source?.title, "Recording context (not truth evidence)", item.name);
+			assert.match(source!.body, /toolResult entry r1/, item.name);
+		} else assert.equal(source, undefined, item.name);
+	}
+});
