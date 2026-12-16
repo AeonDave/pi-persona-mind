@@ -119,8 +119,8 @@ export function registerMindCommands(pi: ExtensionAPI, deps: MindCommandDeps): v
 				"/persona-mind optimize inspect [project|project-long|persona|shared] — read-only inspection; shared changes require a manually reviewed workflow.",
 				"/persona-mind optimize show <planId> — inspect exact staged text; /persona-mind optimize apply <planId> commits that plan only",
 				"/persona-mind optimize history [target] — inspect bounded durable before/after receipts; /persona-mind optimize undo <receiptId> [target] restores unchanged affected facts (target defaults to project)",
-				"/persona-mind optimize auto [status|on|off] — inspect or switch automatic review for this session; off cancels pending work",
-				"/mind is an alias. Explicit review bypasses automatic gates but not worker/busy/owner safeguards; it reports bounded coverage and applies only validated CAS plans. Automatic review remains idle-gated.",
+				"/persona-mind optimize auto [status|on|off] — inspect or switch automatic consolidation for this session; off cancels pending work",
+				"/mind is an alias. Explicit review runs whether automatic consolidation is on or off and needs no new save, but keeps worker/busy/owner safeguards; it reports bounded coverage and applies only validated CAS plans. Automatic consolidation uses no model: once the foreground is idle after a save, it drops older records of the same kind and owner that the newly saved record restates in full. Restated records already in the store are left to explicit review.",
 			].join("\n");
 			publish(ctx, deps, "pi-persona-mind help", body, "Command reference is in the expandable card.");
 			return;

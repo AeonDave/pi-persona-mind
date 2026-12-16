@@ -158,7 +158,7 @@ async function scaffold() {
 		preferences: { persist: false }, personas: {}, lastPersona: null, selectionRevision: 0 }), "utf8");
 	// This probe is loaded by the exact same installed host loader. Its package import must resolve
 	// through Pi's own extension loader alias, not this script's Node resolver hook.
-	await writeFile(hostProbeEntry, `import { VERSION, getAgentDir } from "@earendil-works/pi-coding-agent";\nexport default function (pi) {\n  pi.on("session_start", () => {\n    pi.appendEntry("mind-host-identity-probe", { version: VERSION, agentDir: getAgentDir() });\n  });\n}\n`, "utf8");
+	await writeFile(hostProbeEntry, `import { VERSION, getAgentDir } from "@earendil-works/pi-coding-agent";\nexport default function (pi) {\n  globalThis.__piEvents = pi.events;\n  pi.on("session_start", () => {\n    pi.appendEntry("mind-host-identity-probe", { version: VERSION, agentDir: getAgentDir() });\n  });\n}\n`, "utf8");
 }
 
 const providerId = "mind-pi14-qualification";
@@ -396,7 +396,6 @@ try {
 		mustContain(betaPrompt, "persona-mind", "beta native prompt");
 		mustContain(betaPrompt, "Shared convention: the stable local fixture", "beta native prompt");
 		mustOmit(betaPrompt, "Alpha-private convention", "beta native prompt");
-		mustOmit(betaPrompt, "Alpha STM marker", "unrelated older working memory");
 		mustContain(betaPrompt, "copper lantern", "the newest active branch note survives the persona switch");
 
 		// Visibility is not relevance: ask for the two controls without supplying their values.
@@ -517,6 +516,25 @@ try {
 		for (const absent of [changedObjective, "Check the updated fixture instructions.", "Confirm the status of the original fixture."]) {
 			mustOmit(history, absent, "a rejected first start must not remain in the worker transcript");
 		}
+
+		// The Mind review worker is built without a memory owner: a loaded Mind stays inactive inside it.
+		let reviewContext;
+		fauxModel.setResponses([(context) => {
+			reviewContext = context;
+			return faux.fauxAssistantMessage('{"operations":[]}');
+		}]);
+		let admission;
+		globalThis.__piEvents.emit("pi-persona:mind-worker:v1", {
+			version: 1, sessionId: session.sessionManager.getSessionId(), persona: "alpha",
+			task: 'Review these records and return JSON {"operations":[]}: [{"id":"x1","text":"zebra note"}]',
+			respond: (value) => { admission = value; },
+		});
+		assert.equal(admission?.ok, true, `Mind review worker was not admitted: ${admission?.reason}`);
+		const reviewResult = await admission.completion;
+		assert.equal(reviewResult.status, "done", `Mind review worker did not settle: ${reviewResult.error}`);
+		assert.ok(reviewContext, "Missing Mind review worker provider context");
+		assert.ok(systems(reviewContext).length > 0, "Mind review worker request carried no system prompt");
+		mustOmit(JSON.stringify(systems(reviewContext)), "<persona-mind", "Mind review worker system prompt");
 	}
 
 	assert.equal(existsSync(unusedAliasDir), false, "Persona and Mind must keep writes in the selected Pi profile");
@@ -543,6 +561,7 @@ try {
 			selectiveWorkingAndBranchContext: true,
 			liveOwnerWithPersistenceOff: true,
 			delegatedLeanMind: true,
+			reviewWorkerHasNoMemoryBlock: true,
 			delegatedSelectedSkillBody: true,
 			delegatedSavedWorkerContinuation: true,
 			changedSkillAndMemoryRefusedBeforeWorkerRequest: true,

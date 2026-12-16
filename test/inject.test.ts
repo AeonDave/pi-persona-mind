@@ -4,6 +4,7 @@ import { test } from "node:test";
 import { makeBacklog } from "../src/core/backlog.ts";
 import { estimateTokens } from "../src/core/context-budget.ts";
 import { renderMind, renderMindSelection } from "../src/core/inject.ts";
+import { renderMind as renderPrevious } from "./fixtures/pre-normalization-inject.ts";
 import { makeMemory } from "../src/core/memory.ts";
 
 const T0 = Date.parse("2026-07-16T00:00:00.000Z");
@@ -120,18 +121,20 @@ test("a truncation footer names how much was withheld for budget", () => {
 	assert.match(block, /not shown/);
 });
 
-test("objective entries beyond budget report a hidden-count footer", () => {
+test("objective entries beyond budget report a hidden-count footer; the newest goal stands beside the cap", () => {
 	const objs = Array.from({ length: 15 }, (_, i) => makeMemory({ term: "long", kind: "objective", text: `north star ${i}` }, T0 - i * H));
 	const block = renderMind({ persona: "p", ltm: objs, stm: [], backlog: [], now: T0, budget: { ltm: 5, stm: 5, backlog: 5 } });
-	assert.match(block, /\+10 objective/, "silently dropped north-star objectives are accounted for");
+	assert.equal((block.match(/^- /gm) ?? []).length, 6, "five rows take the cap, the newest objective sits beside it");
+	assert.match(block, /\+9 objective/, "silently dropped north-star objectives are accounted for");
 });
 
-test("long-term budget is shared by pinned objectives and ordinary entries", () => {
+test("the entry cap bounds the rows beside the newest goal, and every other row is counted", () => {
 	const objectives = Array.from({ length: 3 }, (_, i) => makeMemory({ term: "long", kind: "objective", text: `objective ${i}` }, T0 - i * H));
 	const rest = Array.from({ length: 3 }, (_, i) => makeMemory({ term: "long", kind: "note", text: `ordinary ${i}` }, T0 - i * H));
 	const block = renderMind({ persona: "p", ltm: [...objectives, ...rest], stm: [], backlog: [], now: T0, budget: { ltm: 2, stm: 5, backlog: 5 } });
-	assert.equal((block.match(/^- /gm) ?? []).length, 2, "ltm budget is not spent twice");
-	assert.match(block, /\+1 objective/);
+	assert.equal((block.match(/^- /gm) ?? []).length, 3, "the goal beside the cap plus the two rows the cap holds");
+	assert.match(block, /objective 0[\s\S]+objective 1[\s\S]+objective 2/, "objectives come before notes in the canonical order");
+	assert.doesNotMatch(block, /\+\d+ objective/);
 	assert.match(block, /\+3 long-term/);
 });
 
@@ -171,7 +174,7 @@ test("multi-line / tag-bracket text is flattened to a single safe line", () => {
 	assert.ok(!/line one\nline two/.test(body), "no raw newline inside an entry line");
 });
 
-test("automatic selection can abstain, preserves standing rules and never promotes unrelated old objectives", () => {
+test("a store that fits is listed whole for any request, an old objective included; a worker never sees the project tier", () => {
 	const old = T0 - 30 * 24 * H;
 	const objective = makeMemory({ term: "long", kind: "objective", text: "Orchid release completed" }, old);
 	const standing = makeMemory({ term: "long", kind: "preference", text: "Show concise summaries" }, old);
@@ -179,47 +182,54 @@ test("automatic selection can abstain, preserves standing rules and never promot
 	const unrelated = makeMemory({ term: "long", kind: "gotcha", text: "Never rotate a canvas" }, old);
 	const project = makeMemory({ term: "long", kind: "invariant", text: "Keep raw receipts" }, old);
 	const input = { persona: "p", ltm: [objective, standing, note, unrelated], projectLtm: [project], stm: [], backlog: [], now: T0 };
-	const block = renderMind({ ...input, query: "Never delete Patagonia" });
-	assert.match(block, /lantern/);
-	assert.match(block, /concise summaries/);
-	assert.match(block, /raw receipts/);
-	assert.doesNotMatch(block, /Orchid|canvas/);
-	assert.match(block, /\+1 objective/);
-	assert.match(renderMind({ ...input, query: "Orchid" }), /Orchid/);
-	assert.match(renderMind(input), /Orchid/, "explicit preview still lists the memory");
+	const preview = renderMind(input);
+	for (const text of ["Orchid", "concise summaries", "lantern", "canvas", "raw receipts"]) assert.ok(preview.includes(text), text);
+	assert.doesNotMatch(preview, /not shown/);
+	for (const query of ["Never delete Patagonia", "Orchid", "write a haiku", "ok", ""]) assert.equal(renderMind({ ...input, query }), preview, query);
 	const worker = renderMind({ ...input, lean: true, query: "Patagonia" });
-	assert.match(worker, /lantern/);
-	assert.doesNotMatch(worker, /Orchid|canvas|raw receipts/);
-	const unmatched = renderMind({ ...input, lean: true, ltm: [objective, note], query: "orchard" });
-	assert.match(unmatched, /lantern/, "a task that matches nothing lists the newest facts, as before");
-	assert.doesNotMatch(unmatched, /Orchid/, "and still does not revive an old objective");
+	for (const text of ["Orchid", "concise summaries", "lantern", "canvas"]) assert.ok(worker.includes(text), text);
+	assert.ok(!worker.includes("raw receipts"));
+	assert.equal(renderMind({ ...input, lean: true, query: "orchard" }), worker, "a worker task that matches nothing lists the same rows");
 });
 
 test("a stray small number or negation is not a subject, but identifiers and exact technical terms are", () => {
 	const old = T0 - 20 * 24 * H;
 	const ltm = ["Distractor 0: historical report.", "Never retry.", "Rollout 2.4.0.", "AI checkpoint.", "Incident 417."].map(text =>
 		makeMemory({ term: "long", kind: "note", text }, old));
-	const render = (query: string) => renderMind({ persona: "p", ltm, query, stm: [], backlog: [], now: T0 });
-	assert.equal(renderMindSelection({ persona: "p", ltm, query: "Never add 0 to the total", stm: [], backlog: [], now: T0 }).topical, false);
-	assert.doesNotMatch(renderMind({ persona: "p", ltm, query: "Never add 0 to the total", fallbackQuery: "Issue 417", stm: [], backlog: [], now: T0 }), /Distractor|retry/);
-	assert.match(render("0"), /Distractor/);
-	assert.match(render("AI"), /checkpoint/);
-	for (const query of ["debug ai AI", "debug AI ai"]) assert.match(render(query), /checkpoint/);
-	assert.match(render("2.4.0"), /Rollout/);
-	assert.match(render("Issue 417"), /Incident/);
+	const topical = (query: string) => renderMindSelection({ persona: "p", ltm, query, stm: [], backlog: [], now: T0 }).topical;
+	assert.equal(topical("Never add 0 to the total"), false);
+	const preview = renderMind({ persona: "p", ltm, stm: [], backlog: [], now: T0 });
+	assert.equal(renderMind({ persona: "p", ltm, query: "Never add 0 to the total", fallbackQuery: "Issue 417", stm: [], backlog: [], now: T0 }), preview, "a request with words of its own does not borrow the carried one, and every fitting row stays");
+	for (const text of ["Distractor", "retry", "Rollout", "AI checkpoint", "Incident"]) assert.ok(preview.includes(text), text);
+	for (const query of ["0", "AI", "debug ai AI", "debug AI ai", "2.4.0", "Issue 417"]) assert.equal(topical(query), true, query);
 });
 
-test("one recent fallback per tier is bounded; matches, due work and omission counts survive", () => {
+test("a tier over its cap keeps matches, due work and today's latest write ahead of unmatched rows, and counts the rest", () => {
 	const older = makeMemory({ term: "short", kind: "note", text: "Unrelated fonts" }, T0 - H);
 	const latest = makeMemory({ term: "short", kind: "note", text: "Next checkpoint" }, T0);
 	const old = makeMemory({ term: "short", kind: "note", text: "Check cacao receipts" }, T0 - 32 * H);
 	const backlog = [makeBacklog({ text: "Paint gallery" }, T0), makeBacklog({ text: "Due notice", dueInSeconds: 0 }, T0)];
-	const block = renderMind({ persona: "p", ltm: [], stm: [older, latest, old], backlog, now: T0, query: "check cacao" });
-	assert.match(block, /cacao receipts/);
-	assert.match(block, /Due notice/);
-	assert.match(block, /Next checkpoint/);
-	assert.doesNotMatch(block, /fonts|gallery/);
-	assert.match(block, /\+1 working, \+1 backlog/);
+	const input = { persona: "p", ltm: [], stm: [older, latest, old], backlog, now: T0, query: "check cacao" };
+	const tight = renderMind({ ...input, budget: { ltm: 8, stm: 2, backlog: 1 } });
+	assert.match(tight, /cacao receipts/);
+	assert.match(tight, /Due notice/);
+	assert.match(tight, /Next checkpoint/);
+	assert.doesNotMatch(tight, /fonts|gallery/);
+	assert.match(tight, /\+1 working, \+1 backlog/);
+	const roomy = renderMind(input);
+	for (const text of ["cacao receipts", "Next checkpoint", "Unrelated fonts", "Due notice", "Paint gallery"]) assert.ok(roomy.includes(text), text);
+	assert.doesNotMatch(roomy, /not shown/);
+});
+
+test("in a supervisor tier over its cap, topic matches take the cap slots before today's latest write", () => {
+	const matchA = makeMemory({ term: "short", kind: "note", text: "Check cacao receipts monthly" }, T0 - 40 * H);
+	const matchB = makeMemory({ term: "short", kind: "note", text: "Cacao receipts live in the blue folder" }, T0 - 50 * H);
+	const latest = makeMemory({ term: "short", kind: "note", text: "Next checkpoint" }, T0);
+	const tight = renderMind({ persona: "p", ltm: [], stm: [matchA, matchB, latest], backlog: [], now: T0, query: "check cacao receipts", budget: { ltm: 8, stm: 2, backlog: 1 } });
+	assert.match(tight, /Check cacao receipts monthly/);
+	assert.match(tight, /Cacao receipts live in the blue folder/);
+	assert.doesNotMatch(tight, /Next checkpoint/, "the continuity row waits when the matches fill the cap");
+	assert.match(tight, /\+1 working/);
 });
 
 test("project durable memory is rendered in its own section and task-relevant facts outrank recent noise", () => {
@@ -278,8 +288,20 @@ test("session fixed blocks share the total limit with the complete memory fence"
 const DAY = 24 * H;
 const fact = (kind: Parameters<typeof makeMemory>[0]["kind"], text: string, ageDays: number, extra: { tags?: string[] } = {}) =>
 	makeMemory({ term: "long", kind, text, ...extra }, T0 - ageDays * DAY);
+/** Unrelated notes newer than the facts a test cares about: with them the default cap of eight is over-full. */
+const FILLERS = Array.from({ length: 9 }, (_, i) => `Zephyr relay ${i} keeps its own fuse table.`);
+/** Rows of every section of a block, by header. */
+function sectionRows(block: string): Record<string, number> {
+	const rows: Record<string, number> = {};
+	let header = "";
+	for (const line of block.split("\n")) {
+		if (line.startsWith("## ")) { header = line.slice(3).replace(/ \(.*\)$/, ""); rows[header] = 0; }
+		else if (line.startsWith("- ") && header) rows[header] = (rows[header] ?? 0) + 1;
+	}
+	return rows;
+}
 
-test("standing rules reach every live request, whatever it says and whichever language it uses", () => {
+test("standing rules reach every live request, and a store that fits renders the same bytes whatever the request says", () => {
 	const backup = fact("invariant", "Never run migrations against production without a backup.", 40);
 	const ltm = [
 		backup,
@@ -295,26 +317,16 @@ test("standing rules reach every live request, whatever it says and whichever la
 		fact("note", "The staging bucket is named quarzo-staging.", 2),
 	];
 	const live = (query: string, fallbackQuery?: string) => renderMind({ persona: "dev", ltm, stm: [], backlog: [], now: T0, query, ...(fallbackQuery === undefined ? {} : { fallbackQuery }) });
-	const standing = ["Never force-push", "Keep raw receipts", "Sign every commit", "Answer in Italian", "Prefer small reviewable", "Commit subjects use"];
-	// A short reply keeps the selection of the request before it: its match and the standing rules.
-	const replies = ["ok", "va bene", ""].map((query) => live(query, "the staging bucket"));
-	for (const block of replies) {
-		for (const kept of [...standing, "quarzo-staging"]) assert.ok(block.includes(kept), kept);
-		// Beyond three invariants, two preferences and one convention a rule needs its subject, like any fact.
-		for (const dropped of ["without a backup", "tabs in Makefiles", "Branch names start", "exporter drops rows"]) assert.ok(!block.includes(dropped), dropped);
-		assert.match(block, /\+4 long-term not shown/);
+	const preview = renderMind({ persona: "dev", ltm, stm: [], backlog: [], now: T0 });
+	// Six rules beside the cap and five other rows inside it: every row, no footer, whatever the request.
+	for (const row of ltm) assert.ok(preview.includes(row.text), row.text);
+	assert.doesNotMatch(preview, /not shown/);
+	const requests = ["ok", "va bene", "", "the staging bucket", "restore the production backup", "the exporter and the staging bucket",
+		"Esegui la migrazione in produzione", "выполни миграцию на продакшене", "写一首关于秋天的诗", "write a haiku about autumn"];
+	for (const query of requests) {
+		assert.equal(live(query), preview, query);
+		assert.equal(live(query, "the staging bucket"), preview, `${query} with a carried request`);
 	}
-	// A request the store cannot read selects nothing: every tier is listed by kind and recency,
-	// rules first, whether or not an earlier request is carried.
-	const unread = ["Esegui la migrazione in produzione", "выполни миграцию на продакшене", "写一首关于秋天的诗"].flatMap((query) => [live(query), live(query, "the staging bucket")]);
-	for (const block of unread) for (const kept of standing) assert.ok(block.includes(kept), kept);
-	const blocks = [...unread, live("ok"), live(""), renderMind({ persona: "dev", ltm, stm: [], backlog: [], now: T0 })];
-	assert.equal(new Set(replies).size, 1);
-	assert.equal(new Set(blocks).size, 1, "a request that selects nothing renders the same bytes as any other");
-	const backupTurn = live("restore the production backup");
-	assert.match(backupTurn, /without a backup/);
-	assert.match(backupTurn, /Sign every commit[\s\S]+Keep raw receipts[\s\S]+Never force-push[\s\S]+without a backup/, "a matched older rule joins the standing ones instead of replacing them");
-	assert.match(live("the exporter and the staging bucket"), /exporter drops rows[\s\S]+quarzo-staging/);
 });
 
 test("shared rules keep their own allowance beside newer persona rules, and the newer and narrower scope is named", () => {
@@ -323,78 +335,112 @@ test("shared rules keep their own allowance beside newer persona rules, and the 
 	const project = [fact("convention", "This repository uses Conventional Commits.", 4), fact("invariant", "Core modules never import the host.", 5), fact("note", "The parser test is flaky on Windows.", 6)];
 	const stm = [makeMemory({ term: "short", kind: "preference", text: "Today the user wants terse answers.", ttlHours: 48 }, T0 - 30 * H)];
 	const block = renderMind({ persona: "dev", ltm: [...own, ...shared], shared: new Set(shared), projectLtm: project, stm, backlog: [], now: T0, query: "fix the flaky parser test" });
-	for (const kept of ["Secrets never go into memory", "Never push directly to main", "Never deploy on Friday", "Prefer small focused diffs", "Conventional Commits", "never import the host", "terse answers"]) assert.ok(block.includes(kept), kept);
-	assert.ok(!block.includes("Name fixtures"), "one convention per owner group stands without a topic");
+	for (const kept of ["Secrets never go into memory", "Never push directly to main", "Never deploy on Friday", "Prefer small focused diffs", "Name fixtures", "Conventional Commits", "never import the host", "terse answers"]) assert.ok(block.includes(kept), kept);
 	assert.match(block, /\[shared\] \[convention\] Never push directly/);
 	assert.match(block, /prefer the newer one and the narrower scope: working, then project, then persona, then shared/);
+	// Beside a cap of one, a newer persona rule still cannot evict the shared ones.
+	const tight = renderMind({ persona: "dev", ltm: [...own, ...shared, fact("note", "Extra detail one.", 1), fact("note", "Extra detail two.", 1)], shared: new Set(shared), stm: [], backlog: [], now: T0, query: "write a haiku", budget: { ltm: 1, stm: 5, backlog: 6 } });
+	for (const kept of ["Secrets never go into memory", "Never push directly to main", "Never deploy on Friday", "Prefer small focused diffs"]) assert.ok(tight.includes(kept), kept);
 });
 
 test("the rendered order does not follow the query, so an unchanged selection is byte-identical", () => {
-	const ltm = [fact("note", "Alpha gateway caches tokens in Redis.", 9), fact("note", "Beta gateway streams events through Kafka.", 4), fact("gotcha", "Gamma gateway rejects empty batches.", 6)];
+	const ltm = [fact("note", "Alpha gateway caches tokens in Redis.", 9), fact("note", "Beta gateway streams events through Kafka.", 4), fact("gotcha", "Gamma gateway rejects empty batches.", 6), fact("note", "Delta gateway drops stale sessions.", 30)];
+	// A fourth record on "gateway" keeps the word from pairing facts: no request adds a later fact here.
 	const backlog = [makeBacklog({ text: "Document the Kafka gateway." }, T0 - 2 * H), makeBacklog({ text: "Profile the Redis gateway." }, T0 - H)];
-	const render = (query: string) => renderMind({ persona: "dev", ltm, stm: [], backlog, now: T0, query });
+	const render = (query: string, ltmCap = 8) => renderMind({ persona: "dev", ltm, stm: [], backlog, now: T0, query, budget: { ltm: ltmCap, stm: 5, backlog: 6 } });
 	const first = render("alpha redis, then the beta kafka gateway and the gamma batches");
-	assert.equal(render("gamma batches! kafka beta; redis alpha"), first);
-	assert.equal(render("Kafka Kafka Kafka beta — and redis alpha, gamma batches"), first);
+	for (const query of ["gamma batches! kafka beta; redis alpha", "Kafka Kafka Kafka beta — and redis alpha, gamma batches", "alpha redis", "write a haiku", ""]) assert.equal(render(query), first, query);
 	assert.match(first, /Gamma gateway[\s\S]+Beta gateway[\s\S]+Alpha gateway/, "kind, then recency");
 	assert.match(first, /Document the Kafka gateway[\s\S]+Profile the Redis gateway/, "backlog keeps its stored order");
-	assert.notEqual(render("alpha redis"), first, "a different selection is a different block");
+	// Over a cap the selection differs, the order never does.
+	assert.match(render("alpha redis", 2), /Gamma gateway[\s\S]+Alpha gateway/);
+	assert.doesNotMatch(render("alpha redis", 2), /Beta gateway/);
+	assert.match(render("beta kafka", 2), /Gamma gateway[\s\S]+Beta gateway/);
 });
 
-test("a request that matches nothing keeps the last matching request's selection, and says it did not match", () => {
-	const ltm = [fact("gotcha", "The gateway cache must be flushed after a schema change.", 20), fact("note", "The billing export runs at midnight.", 20)];
-	const input = { persona: "dev", ltm, stm: [], backlog: [], now: T0 };
+test("a bare continuation keeps the last matching request's ranking; a request with words of its own does not", () => {
+	const gateway = fact("note", "The gateway cache must be flushed after a schema change.", 20);
+	const billing = fact("note", "The billing export runs at midnight.", 20);
+	const fillers = FILLERS.map((text) => fact("note", text, 1));
+	const small = { persona: "dev", ltm: [gateway, billing], stm: [], backlog: [], now: T0 };
+	// Both facts fit: the request cannot change a byte, and topical still reports a match of its own.
+	const whole = renderMind(small);
+	assert.ok(whole.includes("gateway cache") && whole.includes("billing export"));
+	for (const query of ["fix the gateway cache", "ok", "continue", "check the billing export", "Почему страница входа ломается после авторизации?", "write a haiku"]) {
+		assert.equal(renderMind({ ...small, query, fallbackQuery: "fix the gateway cache" }), whole, query);
+		assert.equal(renderMind({ ...small, query, lean: true }), whole, `${query} (worker)`);
+	}
+	assert.equal(renderMindSelection({ ...small, query: "fix the gateway cache" }).topical, true);
+	assert.equal(renderMindSelection({ ...small, query: "ok", fallbackQuery: "fix the gateway cache" }).topical, false, "only a request that matches by itself may replace the carried one");
+	// Over the cap the ranking decides which facts take the slots.
+	const input = { persona: "dev", ltm: [gateway, billing, ...fillers], stm: [], backlog: [], now: T0 };
 	const matched = renderMindSelection({ ...input, query: "fix the gateway cache" });
 	assert.equal(matched.topical, true);
 	assert.match(matched.text, /gateway cache must be flushed/);
+	assert.doesNotMatch(matched.text, /billing export/);
 	const unselected = renderMind(input);
-	assert.match(unselected, /gateway cache[\s\S]+billing export/);
-	for (const terse of ["ok", "procedi", "давай дальше", "continue"]) {
-		assert.equal(renderMind({ ...input, query: terse }), unselected, "with nothing to select by, every tier is listed as in the preview");
+	assert.doesNotMatch(unselected, /gateway cache|billing export/, "nothing to select by: every tier by kind and recency");
+	assert.equal((unselected.match(/^- /gm) ?? []).length, 8);
+	assert.equal((matched.text.match(/^- /gm) ?? []).length, 8, "with no later fact in the store, a request moves a row into the cap and never adds one");
+	for (const terse of ["ok", "procedi", "давай дальше", "continue", "write a haiku"]) {
+		assert.equal(renderMind({ ...input, query: terse }), unselected, `${terse} with nothing carried`);
 		const carried = renderMindSelection({ ...input, query: terse, fallbackQuery: "fix the gateway cache" });
 		assert.equal(carried.text, matched.text, terse);
-		assert.equal(carried.topical, false, "only a request that matches by itself may replace the carried one");
+		assert.equal(carried.topical, false);
 	}
-	// A request in a language the store cannot read is not a follow-up to the carried one.
-	for (const foreign of ["Perché la pagina di accesso si rompe dopo l'autenticazione?", "Почему страница входа ломается после авторизации?", "为什么登录页面在认证之后崩溃"]) {
-		const other = renderMindSelection({ ...input, query: foreign, fallbackQuery: "fix the gateway cache" });
-		assert.equal(other.text, unselected, foreign);
+	// A request with words of its own that matches nothing is a new task: the canonical listing, nothing carried.
+	for (const own of ["and what happens to those leftovers tomorrow?", "Perché la pagina di accesso si rompe dopo l'autenticazione?", "Почему страница входа ломается после авторизации?", "为什么登录页面在认证之后崩溃"]) {
+		const other = renderMindSelection({ ...input, query: own, fallbackQuery: "fix the gateway cache" });
+		assert.equal(other.text, unselected, own);
 		assert.equal(other.topical, false);
 	}
-	// One shared word is enough to read a request as a follow-up in the store's language.
-	assert.equal(renderMind({ ...input, query: "and what happens after that?", fallbackQuery: "fix the gateway cache" }), matched.text);
 	const moved = renderMindSelection({ ...input, query: "check the billing export", fallbackQuery: "fix the gateway cache" });
 	assert.equal(moved.topical, true);
 	assert.match(moved.text, /billing export/);
 	assert.ok(!moved.text.includes("gateway cache"), "a request with its own subject is not widened by the previous one");
 	assert.equal(renderMind({ ...input, query: "ok", fallbackQuery: "write a haiku" }), unselected, "a carried request that matches nothing selects nothing");
-	// A delegated worker's task that matches nothing gets the same listing, within its cap.
-	assert.match(renderMind({ ...input, lean: true, query: "write a haiku" }), /gateway cache[\s\S]+billing export/);
+	// A delegated worker's cap bounds every row and a task of its own gets the same listing.
+	const worker = renderMind({ ...input, lean: true, query: "write a haiku" });
+	assert.equal(worker, renderMind({ ...input, lean: true, query: "" }));
+	assert.equal(worker, renderMind({ ...input, lean: true, query: "ok" }));
+	assert.match(renderMind({ ...input, lean: true, query: "fix the gateway cache" }), /gateway cache must be flushed/);
 });
 
-test("a matched fact brings the later fact that may correct it, from any tier, and nothing older or unrelated", () => {
+test("a matched fact brings the later fact that may correct it, from any tier, beside the cap, and nothing older or unrelated", () => {
 	const stale = fact("note", "The dev server listens on port 8080.", 180);
 	const correction = fact("note", "Local HTTP port moved to 9090 after the proxy change.", 3);
 	const pilot = fact("note", "During the pilot the port was 7070.", 700);
 	const lint = fact("note", "Linting uses the flat ESLint configuration.", 1);
 	const input = { persona: "dev", ltm: [stale, pilot], projectLtm: [correction, lint], stm: [], backlog: [], now: T0 };
-	const block = renderMind({ ...input, query: "restart the dev server" });
+	const request = "restart the dev server";
+	// Everything fits: nothing is hidden, whatever the request.
+	const whole = renderMind({ ...input, query: request });
+	for (const text of ["8080", "9090", "7070", "ESLint"]) assert.ok(whole.includes(text), text);
+	assert.equal(renderMind({ ...input, query: "write a haiku" }), whole);
+	// One slot per tier: the match takes the persona slot; the later fact sits beside the project cap and the cap slot stays with the next row.
+	const caps = { ltm: 1, projectLtm: 1, stm: 5, backlog: 6 };
+	const block = renderMind({ ...input, query: request, budget: caps });
 	assert.match(block, /port 8080\. \(6mo\)[\s\S]+moved to 9090 after the proxy change\. \(3d\)/);
 	assert.ok(!block.includes("7070"), "an older fact on the same subject is not a correction");
-	assert.ok(!block.includes("ESLint"), "a newer fact on another subject is not one either");
-	assert.ok(!renderMind({ ...input, query: "write a haiku", fallbackQuery: "the flat ESLint configuration" }).includes("9090"), "no match on its subject, no correction");
+	assert.ok(block.includes("ESLint"), "the cap slot goes to the next row, not to the correction");
+	assert.equal(block.match(/^- /gm)?.length, 3, "one match, one cap row and the correction beside the cap");
+	const olderOnly = renderMind({ ...input, ltm: [stale], projectLtm: [pilot, lint], query: request, budget: caps });
+	assert.ok(!olderOnly.includes("7070"), "with no newer fact on the subject, an older one is not listed beside the cap");
+	assert.equal(olderOnly.match(/^- /gm)?.length, 2);
+	const without = renderMind({ ...input, projectLtm: [lint], query: request, budget: caps });
+	assert.ok(without.includes("ESLint") && !without.includes("9090"), "removing the correction leaves the same cap row");
+	assert.ok(!renderMind({ ...input, query: "write a haiku", fallbackQuery: "the flat ESLint configuration", budget: caps }).includes("9090"), "no match on its subject, no correction");
 	// Bounded: one later fact per matched fact, two in total, however many exist.
 	const many = Array.from({ length: 3 }, (_, i) => fact("note", `Port note ${i}: it listens on another port now.`, 2));
-	const filler = Array.from({ length: 6 }, (_, i) => fact("note", `Quartz orchard ${i}${i} blooms late.`, 400));
-	const roomy = { ltm: 8, projectLtm: 12, stm: 5, backlog: 6 };
-	assert.equal((renderMind({ ...input, projectLtm: [...many, lint, ...filler], query: "restart the dev server", budget: roomy }).match(/Port note/g) ?? []).length, 1);
+	const filler = Array.from({ length: 6 }, (_, i) => fact("note", `Quartz orchard ${i}${i} blooms late.`, 1));
+	assert.equal((renderMind({ ...input, projectLtm: [...many, lint, ...filler], query: request, budget: { ltm: 8, projectLtm: 5, stm: 5, backlog: 6 } }).match(/Port note/g) ?? []).length, 1);
 	const matched = [fact("note", "The alpha service listens on socket 8080.", 90), fact("note", "The beta queue uses broker kafka-1.", 90), fact("note", "The gamma cache lives on host redis-a.", 90)];
 	const later = [fact("note", "The socket moved to 9090.", 2), fact("note", "The broker was replaced by kafka-2.", 2), fact("note", "The host was renamed redis-b.", 2)];
-	const three = renderMind({ persona: "dev", ltm: matched, projectLtm: later, stm: [], backlog: [], now: T0, query: "alpha service, beta queue and gamma cache", budget: roomy });
+	const three = renderMind({ persona: "dev", ltm: matched, projectLtm: [...later, ...filler], stm: [], backlog: [], now: T0, query: "alpha service, beta queue and gamma cache", budget: { ltm: 8, projectLtm: 5, stm: 5, backlog: 6 } });
 	assert.equal((three.match(/moved to 9090|replaced by kafka-2|renamed redis-b/g) ?? []).length, 2);
 });
 
-test("standing rules and later facts keep their own allowance: they never take a slot from the request's matches", () => {
+test("standing rules sit beside the entry cap and never take a slot from the request's matches", () => {
 	const rules = [fact("invariant", "Keep public API changes in the changelog.", 10), fact("invariant", "All tests must run offline.", 14), fact("invariant", "Never commit generated files.", 28)];
 	const billing = [
 		fact("rationale", "The billing exporter avoids streaming because the bank rejects partial files.", 35),
@@ -419,26 +465,38 @@ test("standing rules and later facts keep their own allowance: they never take a
 	assert.ok(!renderMind({ persona: "dev", ltm: own, stm: [], backlog: [], now: T0, query: "ok", budget: { ltm: 0, stm: 5, backlog: 6 } }).includes("Never print secrets"));
 });
 
-test("a later fact survives the entry cap, is not displaced by a rule already shown, and needs more than a common word", () => {
+test("a later fact sits beside the cap, is not displaced by a rule already shown, and needs more than a common word", () => {
 	const stale = fact("note", "The dev server listens on port 8080.", 180);
 	const correction = fact("note", "Local HTTP port moved to 9090 after the proxy change.", 3);
 	const others = [fact("gotcha", "The dev server needs NODE_ENV=development.", 90), fact("note", "The dev server reloads on save.", 120), fact("note", "The dev server proxies /api to staging.", 150)];
-	const render = (projectLtm: ReturnType<typeof fact>[], query = "restart the dev server") => renderMind({ persona: "dev", ltm: [], projectLtm, stm: [], backlog: [], now: T0, query });
+	const unrelatedNew = fact("note", "Linting uses the flat ESLint configuration.", 1);
+	const render = (projectLtm: ReturnType<typeof fact>[], query = "restart the dev server", projectCap = 4) =>
+		renderMind({ persona: "dev", ltm: [], projectLtm, stm: [], backlog: [], now: T0, query, budget: { ltm: 8, projectLtm: projectCap, stm: 5, backlog: 6 } });
+	// Four matches fill the cap: the later fact is still listed beside it and nothing is counted as hidden.
 	const full = render([stale, correction, ...others]);
-	assert.match(full, /moved to 9090/, "four matches fill the cap and the later fact still arrives");
+	assert.match(full, /moved to 9090/);
 	assert.match(full, /port 8080/);
-	// A standing rule on the same subject is shown anyway; it must not use up the probe.
+	assert.doesNotMatch(full, /not shown/);
+	// With a slot left, the matches take the cap and the next row fills what remains; the later fact adds its own row.
+	const spare = render([stale, correction, unrelatedNew, ...others.slice(0, 2)]);
+	assert.match(spare, /moved to 9090/);
+	assert.ok(spare.includes("ESLint"));
+	assert.equal(spare.match(/^- /gm)?.length, 5, "three matches and the next row in the cap, the later fact beside it");
+	// A standing rule on the same subject sits beside the cap; it must not use up the probe.
 	const rule = fact("invariant", "Anything that listens on a port must bind to localhost only.", 10);
-	const withRule = render([stale, rule, correction]);
+	const withRule = render([stale, rule, correction, unrelatedNew], undefined, 2);
 	assert.match(withRule, /bind to localhost only[\s\S]+moved to 9090[\s\S]+port 8080/);
+	assert.ok(withRule.includes("ESLint"), "the cap slot the correction no longer needs goes to the next row");
 	// One shared word is a subject only while few records use it.
 	const warmup = fact("note", "The staging service is ready only after a two minute warmup.", 90);
-	const unrelated = fact("note", "Gateway cache TTL is 30 seconds; flush it after config edits.", 2);
+	const unrelated = fact("note", "Gateway cache TTL is 30 seconds; flush it after config edits.", 1);
 	const prose = [fact("note", "Rotate keys after each incident.", 300), fact("note", "Tag the build after the smoke run.", 300)];
-	assert.ok(!render([warmup, unrelated, ...prose], "is the staging service up?").includes("Gateway cache"), "a word four records use pairs nothing");
+	assert.ok(!render([warmup, unrelated, ...prose], "is the staging service up?", 1).includes("Gateway cache"), "a word four records use pairs nothing");
 	// Two shared words do, however common each one is.
 	const moved = fact("note", "The staging warmup now takes five minutes after a deploy.", 2);
-	assert.match(render([warmup, moved, unrelated, ...prose], "is the staging service up?"), /five minutes after a deploy/);
+	const pair = render([warmup, moved, unrelated, ...prose], "is the staging service up?", 2);
+	assert.match(pair, /five minutes after a deploy/);
+	assert.ok(!pair.includes("Gateway cache"));
 });
 
 test("a delegated worker's block stays within its entry cap: matches first, then standing rules", () => {
@@ -478,12 +536,25 @@ test("a correction is shown beside the stale fact even when most of the store sh
 	}
 });
 
-test("a word-ending match never selects a fact or replaces the carried request", () => {
-	const ltm = [fact("gotcha", "The gateway cache must be flushed after a schema change.", 20), fact("note", "Prompt mode stays nudge-only.", 20), fact("note", "Important: never push to main.", 20)];
-	const carried = renderMindSelection({ persona: "dev", ltm, stm: [], backlog: [], now: T0, query: "which is the best model here?", fallbackQuery: "fix the gateway cache" });
+test("a word-ending match is no topic match and never replaces the carried request, yet ranks after the matches and before the unmatched rows", () => {
+	const gateway = fact("gotcha", "The gateway cache must be flushed after a schema change.", 20);
+	const ltm = [gateway, fact("note", "Prompt mode stays nudge-only.", 20), fact("note", "Important: never push to main.", 20)];
+	const input = { persona: "dev", ltm, stm: [], backlog: [], now: T0 };
+	const carried = renderMindSelection({ ...input, query: "which is the best model here?", fallbackQuery: "fix the gateway cache" });
 	assert.equal(carried.topical, false);
-	assert.match(carried.text, /gateway cache must be flushed/);
-	assert.ok(!carried.text.includes("Prompt mode") && !carried.text.includes("Important:"));
+	assert.equal(carried.text, renderMind(input), "a store that fits is listed whole");
+	// Over the cap: the exact match first, then the word-ending bridge, then the newer unmatched rows.
+	const crowded = { ...input, ltm: [...ltm, ...FILLERS.map((text) => fact("note", text, 1))] };
+	const render = (query: string, ltmCap: number) => renderMindSelection({ ...crowded, query, budget: { ltm: ltmCap, stm: 5, backlog: 6 } });
+	const both = render("gateway cache model", 2);
+	assert.equal(both.topical, true);
+	assert.match(both.text, /gateway cache must be flushed/);
+	assert.match(both.text, /Prompt mode/, "a stem-only match and an exact match in one request are both shown");
+	assert.doesNotMatch(both.text, /Zephyr/);
+	const stem = render("which is the best model here?", 1);
+	assert.equal(stem.topical, false);
+	assert.match(stem.text, /Prompt mode/, "a bridged word outranks the canonical order");
+	assert.doesNotMatch(stem.text, /Important:/);
 });
 
 test("a store focused on one subject still answers a request about that subject", () => {
@@ -497,19 +568,370 @@ test("a store focused on one subject still answers a request about that subject"
 	assert.match(narrowed, /Never publish secrets/);
 });
 
-test("a working fact about to expire and a goal restated recently stay visible off-topic; an old goal does not", () => {
+test("a working fact about to expire takes the slot an idle one would, and an objective is the goal however old it is", () => {
 	const dying = makeMemory({ term: "short", kind: "note", text: "Production database is read-only.", ttlHours: 48 }, T0 - 45 * H);
 	const idle = makeMemory({ term: "short", kind: "note", text: "Auth refactor lives on branch x.", ttlHours: 48 }, T0 - 30 * H);
 	const goal = (ageDays: number) => fact("objective", "Ship the quarzo importer.", ageDays);
 	const haiku = fact("note", "Haiku drafts live in the poems folder.", 50);
-	const render = (ageDays: number, query: string) => renderMind({ persona: "dev", ltm: [goal(ageDays), haiku], stm: [dying, idle], backlog: [], now: T0, query });
-	const recent = render(13, "write a haiku");
-	assert.match(recent, /## Objective \(dev\)\n- Ship the quarzo importer/);
-	assert.match(recent, /⚠️ verify/);
-	assert.match(recent, /Production database is read-only/);
-	assert.ok(!recent.includes("Auth refactor"), "an idle working fact from yesterday still needs its subject");
-	const old = render(15, "write a haiku");
-	assert.ok(!old.includes("quarzo importer"));
-	assert.match(old, /\+1 objective/);
-	assert.match(render(15, "continue the quarzo importer"), /Ship the quarzo importer/);
+	const render = (ageDays: number, query: string, stmCap = 5) => renderMind({ persona: "dev", ltm: [goal(ageDays), haiku], stm: [dying, idle], backlog: [], now: T0, query, budget: { ltm: 8, stm: stmCap, backlog: 6 } });
+	const fits = render(13, "write a haiku");
+	assert.match(fits, /## Objective \(dev\)\n- Ship the quarzo importer/);
+	assert.match(fits, /⚠️ verify/);
+	assert.match(fits, /Production database is read-only/);
+	assert.match(fits, /Auth refactor/, "an idle working fact shows while the cap holds it");
+	assert.doesNotMatch(fits, /not shown/);
+	const one = render(13, "write a haiku", 1);
+	assert.match(one, /Production database is read-only/, "the fact about to expire takes the only slot");
+	assert.ok(!one.includes("Auth refactor"));
+	assert.match(one, /\+1 working/);
+	for (const age of [15, 400]) for (const query of ["write a haiku", "continue the quarzo importer"]) {
+		assert.match(render(age, query, 1), /## Objective \(dev\)\n- Ship the quarzo importer/, `${age} days, ${query}`);
+		assert.doesNotMatch(render(age, query), /\+\d+ objective/);
+	}
+});
+
+test("under the caps every request renders the same bytes, and the block lists every row the previous release listed", () => {
+	const ltm = [
+		fact("objective", "Ship the quarzo importer.", 20), fact("invariant", "Never force-push to main.", 30), fact("invariant", "Sign every commit.", 10),
+		fact("preference", "Answer in Italian.", 60), fact("convention", "Commit subjects use the imperative mood.", 15),
+		fact("gotcha", "The gateway cache must be flushed after a schema change.", 20), fact("note", "The billing export runs at midnight.", 20),
+	];
+	const projectLtm = [fact("invariant", "Core modules never import the host.", 5), fact("note", "The parser test is flaky on Windows.", 6)];
+	const stm = [makeMemory({ term: "short", kind: "note", text: "Auth refactor lives on branch x.", ttlHours: 48 }, T0 - 3 * H), makeMemory({ term: "short", kind: "note", text: "Production database is read-only.", ttlHours: 48 }, T0 - 45 * H)];
+	const backlog = [{ ...makeBacklog({ text: "Document the Kafka gateway." }, T0 - 2 * H), state: "taken" as const }, makeBacklog({ text: "Profile the Redis gateway." }, T0 - H)];
+	const input = { persona: "dev", ltm, projectLtm, stm, backlog, now: T0 };
+	const preview = renderMind(input);
+	const stored = [...ltm, ...projectLtm, ...stm].map((entry) => entry.text).concat(backlog.map((item) => item.text));
+	for (const text of stored) assert.ok(preview.includes(text), text);
+	assert.doesNotMatch(preview, /not shown/);
+	const requests: Array<{ query?: string; fallbackQuery?: string }> = [
+		{ query: "fix the gateway cache" }, { query: "which parser should the importer use today?" }, { query: "Perché la pagina di accesso si rompe dopo l'autenticazione?" },
+		{ query: "Почему страница входа ломается после авторизации?" }, { query: "ok", fallbackQuery: "fix the gateway cache" }, { query: "procedi", fallbackQuery: "the kafka gateway" }, { query: "" }, {},
+	];
+	for (const request of requests) assert.equal(renderMind({ ...input, ...request }), preview, JSON.stringify(request));
+	// The previous release's rows, compared by what they say: a working fact's age suffix is now its deadline.
+	const said = (line: string): string => line.replace(/ \([^()]*\)$/, "");
+	const previous = renderPrevious(input).split("\n").filter((line) => line.startsWith("- ")).map(said);
+	assert.ok(previous.length >= stored.length);
+	const now = new Set(preview.split("\n").map(said));
+	for (const line of previous) assert.ok(now.has(line), `previous row kept: ${line}`);
+});
+
+test("a request changes how many rows a tier offers only by later facts (at most two); it otherwise only decides which rows take the cap slots", () => {
+	const note = (text: string, age: number) => fact("note", text, age);
+	const ltm = [
+		fact("objective", "Ship the quarzo importer.", 20),
+		...Array.from({ length: 4 }, (_, i) => fact("invariant", `Own invariant ${i}: never skip step ${i}${i}.`, 10 + i)),
+		...Array.from({ length: 3 }, (_, i) => fact("preference", `Own preference ${i}: prefer style ${i}${i}.`, 20 + i)),
+		...Array.from({ length: 2 }, (_, i) => fact("convention", `Own convention ${i}: name files after rule ${i}${i}.`, 30 + i)),
+		note("The quarzo gateway drops empty batches.", 100),
+		...Array.from({ length: 14 }, (_, i) => note(`Crowd ${i} sits in the identity tier and mentions pelican ${i}${i}.`, 2 + i / 10)),
+	];
+	const projectLtm = [
+		fact("invariant", "Core modules never import the host.", 5), fact("convention", "This repository uses Conventional Commits.", 6),
+		note("Kafka brokers rebalance on every deploy.", 120), ...Array.from({ length: 9 }, (_, i) => note(`Project crowd ${i} mentions heron ${i}${i}.`, 3 + i / 10)),
+	];
+	const stm = [makeMemory({ term: "short", kind: "note", text: "Cacao receipts are pending review.", ttlHours: 48 }, T0 - 30 * H), ...Array.from({ length: 8 }, (_, i) => makeMemory({ term: "short", kind: "note", text: `Working crowd ${i} mentions egret ${i}${i}.`, ttlHours: 48 }, T0 - (2 + i) * H))];
+	const backlog = Array.from({ length: 8 }, (_, i) => makeBacklog({ text: i === 7 ? "Profile the saffron exporter." : `Backlog crowd ${i} mentions osprey ${i}${i}.` }, T0 - i * H));
+	const input = { persona: "dev", ltm, projectLtm, stm, backlog, now: T0, budget: { ltm: 8, projectLtm: 4, stm: 5, backlog: 6, tokens: 1_000_000 } };
+	const requests: Array<{ query?: string; fallbackQuery?: string; topic?: string }> = [
+		{ query: "why does the quarzo gateway drop batches?", topic: "quarzo gateway drops" }, { query: "do the kafka brokers rebalance?", topic: "Kafka brokers rebalance" },
+		{ query: "check the cacao receipts", topic: "Cacao receipts" }, { query: "profile the saffron exporter", topic: "saffron exporter" },
+		{ query: "what should we cook tonight, honestly?" }, { query: "Perché la pagina di accesso si rompe dopo l'autenticazione?" },
+		{ query: "ok", fallbackQuery: "check the cacao receipts", topic: "Cacao receipts" }, { query: "" }, {},
+	];
+	const rows = (request: (typeof requests)[number], extra: object = {}) => renderMind({ ...input, ...extra, ...(request.query === undefined ? {} : { query: request.query }), ...(request.fallbackQuery === undefined ? {} : { fallbackQuery: request.fallbackQuery }) });
+	const total = (block: string, ...names: string[]): number => names.reduce((sum, name) => sum + (sectionRows(block)[name] ?? 0), 0);
+	const reference = rows({});
+	// Beside each cap: the goal, six rules per group in the identity tier and two in the project tier.
+	assert.equal(total(reference, "Objective", "Long-term"), 1 + 6 + 8);
+	assert.equal(total(reference, "Durable project context"), 2 + 4);
+	assert.equal(total(reference, "Working context"), 5);
+	assert.equal(total(reference, "Backlog"), 6);
+	for (const request of requests) {
+		const block = rows(request);
+		assert.deepEqual(sectionRows(block), sectionRows(reference), JSON.stringify(request));
+		for (const rule of ["Ship the quarzo importer", "Own invariant 0", "Own invariant 1", "Own invariant 2", "Own preference 0", "Own preference 1", "Own convention 0", "Core modules never import", "Conventional Commits"]) assert.ok(block.includes(rule), `${rule}: ${JSON.stringify(request)}`);
+		if (request.topic) assert.ok(block.includes(request.topic), `the match is shown while slots remain: ${request.topic}`);
+		const worker = rows(request, { lean: true });
+		assert.ok(total(worker, "Objective", "Long-term") <= 8, "the cap bounds every row of a worker");
+		assert.deepEqual(sectionRows(worker), sectionRows(rows({}, { lean: true })), `worker: ${JSON.stringify(request)}`);
+		assert.ok(worker.includes("Ship the quarzo importer") && worker.includes("Own invariant 0"), "a worker's goal and newest invariant come first");
+	}
+});
+
+test("one incidental exact word hides nothing that a request without it shows", () => {
+	const ltm = [fact("note", "Next checkpoint is parser green.", 5), fact("gotcha", "The parser test is flaky on Windows.", 6), fact("note", "The billing export runs at midnight.", 7)];
+	const input = { persona: "dev", ltm, stm: [], backlog: [], now: T0 };
+	const preview = renderMind(input);
+	for (const text of ltm.map((entry) => entry.text)) assert.ok(preview.includes(text), text);
+	for (const query of ["What should I do next?", "write a unit test for the importer", "what is the plan for tonight?"]) assert.equal(renderMind({ ...input, query }), preview, query);
+	assert.equal(renderMindSelection({ ...input, query: "What should I do next?" }).topical, true, "the incidental word does count as a match of its own");
+});
+
+test("an objective last seen 20 days ago is the goal for the supervisor and for a worker, however full the tier", () => {
+	const goal = fact("objective", "Ship the quarzo importer.", 20);
+	const ltm = [goal, ...FILLERS.map((text, i) => fact("note", text, 1 + i / 100))];
+	const input = { persona: "dev", ltm, stm: [], backlog: [], now: T0 };
+	for (const query of ["write a haiku", "continue the quarzo importer", "ok", ""]) {
+		for (const lean of [false, true]) {
+			const block = renderMind({ ...input, query, ...(lean ? { lean } : {}) });
+			assert.match(block, /## Objective \(dev\)\n- Ship the quarzo importer/, `${query} lean=${lean}`);
+			assert.ok(sectionRows(block)["Long-term"]! <= 8);
+		}
+	}
+});
+
+test("a backlog request offers as many open items as any other, taken, due and on-topic items first, stored order kept", () => {
+	const items = [
+		...Array.from({ length: 5 }, (_, i) => makeBacklog({ text: `Backlog crowd ${i} mentions osprey ${i}${i}.` }, T0 - i * H)),
+		{ ...makeBacklog({ text: "Taken task mentions plover." }, T0 - 5 * H), state: "taken" as const },
+		makeBacklog({ text: "Profile the saffron exporter." }, T0 - 6 * H),
+		makeBacklog({ text: "Due notice mentions kestrel.", dueInSeconds: 0 }, T0 - 7 * H),
+		makeBacklog({ text: "Backlog crowd 8 mentions osprey 88." }, T0 - 8 * H),
+	];
+	const render = (query: string) => renderMind({ persona: "dev", ltm: [], stm: [], backlog: items, now: T0, query });
+	const listed = (block: string) => (block.match(/^- \[[^\]]+\] \(\w+\) .*$/gm) ?? []).map((line) => line.replace(/^- \[[^\]]+\] \(\w+\) /, ""));
+	const idle = render("write a haiku");
+	const topical = render("profile the saffron exporter");
+	assert.equal(listed(idle).length, 6);
+	assert.equal(listed(topical).length, 6);
+	assert.deepEqual(listed(idle), ["Taken task mentions plover.", "Due notice mentions kestrel.", ...items.slice(0, 4).map((item) => item.text)].sort((a, b) => items.findIndex((i) => i.text === a) - items.findIndex((i) => i.text === b)));
+	assert.ok(listed(topical).includes("Profile the saffron exporter."));
+	for (const block of [idle, topical]) {
+		assert.ok(listed(block).includes("Taken task mentions plover.") && listed(block).includes("Due notice mentions kestrel."));
+		const positions = listed(block).map((text) => items.findIndex((item) => item.text === text));
+		assert.deepEqual(positions, [...positions].sort((a, b) => a - b), "stored order");
+	}
+	const few = items.slice(0, 3);
+	assert.equal(renderMind({ persona: "dev", ltm: [], stm: [], backlog: few, now: T0, query: "osprey" }), renderMind({ persona: "dev", ltm: [], stm: [], backlog: few, now: T0, query: "write a haiku" }));
+});
+
+
+test("a later fact sits beside the cap and never takes a match's slot, even when the matches alone exceed it", () => {
+	const best = fact("note", "The dev server listens on port 8080.", 90);
+	const weaker = fact("note", "Server logs rotate nightly.", 60);
+	const later = fact("note", "Local HTTP port moved to 9090 after the proxy change.", 2);
+	const render = (cap: number) => renderMind({ persona: "dev", ltm: [], projectLtm: [weaker, best, later], stm: [], backlog: [], now: T0, query: "restart the dev server", budget: { ltm: 8, projectLtm: cap, stm: 5, backlog: 6 } });
+	const block = render(2);
+	assert.match(block, /port 8080\./);
+	assert.match(block, /Server logs rotate/, "the weaker match keeps its slot");
+	assert.match(block, /moved to 9090/, "the correction of the best match is listed beside the cap");
+	assert.equal(block.match(/^- /gm)?.length, 3);
+	assert.doesNotMatch(block, /not shown/);
+	assert.equal(render(3), block, "a third slot changes nothing: every row was already listed");
+});
+
+test("a later fact in another tier than its match sits beside that tier's cap and weaker matches keep its slots", () => {
+	const stale = fact("note", "The dev server listens on port 8080.", 90);
+	const later = fact("note", "Local HTTP port moved to 9090 after the proxy change.", 2);
+	const weak = [fact("note", "Server logs rotate nightly.", 60), fact("note", "Server monitoring runs on Grafana.", 61)];
+	const block = renderMind({ persona: "dev", ltm: [stale], projectLtm: [...weak, later], stm: [], backlog: [], now: T0, query: "restart the dev server", budget: { ltm: 8, projectLtm: 1, stm: 5, backlog: 6 } });
+	assert.match(block, /port 8080\./);
+	assert.match(block, /moved to 9090/);
+	assert.ok(block.includes("Server logs rotate") && !block.includes("Grafana"), "the best weak match takes the one cap slot");
+	assert.match(block, /\+1 durable project not shown/);
+});
+
+test("a fact stored in two tiers is listed once in a block whose tiers all fit, whatever the request", () => {
+	const shared = { kind: "note", text: "Quarzo uses UTC." } as const;
+	const persona = makeMemory({ ...shared, term: "long" }, T0 - 3 * DAY);
+	const copy = { ...persona, id: "project-copy" };
+	const other = makeMemory({ kind: "note", term: "long", text: "Billing runs on Fridays." }, T0 - DAY);
+	const input = { persona: "dev", ltm: [persona], projectLtm: [copy, other], stm: [], backlog: [], now: T0 };
+	const requests = ["Quarzo", "billing", "write a haiku", "ok", ""];
+	const blocks = requests.map((query) => renderMind({ ...input, query }));
+	assert.equal(new Set(blocks).size, 1, "five requests, one block");
+	assert.equal((blocks[0]!.match(/Quarzo uses UTC/g) ?? []).length, 1);
+	assert.ok(blocks[0]!.includes("Billing runs on Fridays"));
+	assert.ok(!blocks[0]!.includes("not shown"));
+});
+
+test("a copy is listed by the lower tier when the upper tier does not show it, and the footer counts only rows no tier lists", () => {
+	const twin = fact("note", "Quarzo uses UTC.", 5);
+	const copy = { ...twin, id: "project-copy" };
+	const pick = fact("note", "Quarzo deploys on Fridays.", 4);
+	const idle = fact("note", "Zephyr relay keeps its own fuse table.", 3);
+	const render = (query: string, ltmCap: number) => renderMind({ persona: "dev", ltm: [pick, twin, idle], projectLtm: [copy], stm: [], backlog: [], now: T0, query, budget: { ltm: ltmCap, projectLtm: 2, stm: 5, backlog: 6 } });
+	// The persona tier is full of a better match: the project copy carries the fact, and only the idle row is unlisted.
+	const full = render("Quarzo deploys Fridays", 1);
+	assert.equal((full.match(/Quarzo uses UTC/g) ?? []).length, 1);
+	assert.match(full, /## Durable project context\n- \[note\] Quarzo uses UTC/);
+	assert.match(full, /\+1 long-term not shown/, "only the idle row is unlisted; the twin the project tier lists is not counted");
+});
+
+test("an upper tier that lists a fact leaves its copy's slot to the next row", () => {
+	const twin = fact("note", "Quarzo uses UTC.", 5);
+	const copy = { ...twin, id: "project-copy" };
+	const next = fact("note", "Quarzo deploys on Fridays.", 6);
+	const block = renderMind({ persona: "dev", ltm: [twin], projectLtm: [copy, next], stm: [], backlog: [], now: T0, query: "Quarzo", budget: { ltm: 1, projectLtm: 1, stm: 5, backlog: 6 } });
+	assert.equal((block.match(/Quarzo uses UTC/g) ?? []).length, 1);
+	assert.match(block, /## Durable project context\n- \[note\] Quarzo deploys on Fridays/);
+	assert.ok(!block.includes("not shown"), "the copy the project tier skipped is listed, not hidden");
+});
+
+test("a match stored in two tiers takes one later fact, and the next match still gets its own", () => {
+	const alpha = fact("note", "The alpha service listens on socket 8080.", 90);
+	const beta = fact("note", "The beta queue uses broker kafka-1.", 90);
+	const alphaLater = fact("note", "The socket moved to 9090.", 3);
+	const alphaLater2 = fact("note", "The socket was rebound to 7070.", 2);
+	const betaLater = fact("note", "The broker was replaced by kafka-2.", 3);
+	const filler = Array.from({ length: 6 }, (_, i) => fact("note", `Quartz orchard ${i}${i} blooms late.`, 1));
+	const block = renderMind({ persona: "dev", ltm: [alpha], projectLtm: [{ ...alpha, id: "copy" }, beta, alphaLater, alphaLater2, betaLater, ...filler], stm: [], backlog: [], now: T0, query: "alpha service and beta queue", budget: { ltm: 8, projectLtm: 4, stm: 5, backlog: 6 } });
+	const laters: string[] = block.match(/moved to 9090|rebound to 7070|replaced by kafka-2/g) ?? [];
+	assert.ok(!(laters.includes("moved to 9090") && laters.includes("rebound to 7070")), "one later fact for the duplicated match");
+	assert.ok(laters.includes("replaced by kafka-2"), "the second match's later fact is paired");
+});
+
+const sampleEvery30Minutes = (from: number, hours: number, render: (now: number) => string): number[] => {
+	const changes: number[] = [];
+	let previous = render(from);
+	for (let at = from + 30 * 60_000; at <= from + hours * H; at += 30 * 60_000) {
+		const text = render(at);
+		if (text !== previous) changes.push(at);
+		previous = text;
+	}
+	return changes;
+};
+
+test("over 48 hours a fixed store and request change the block only at UTC midnight, however late in the day each fact was recorded", () => {
+	const recorded = Date.parse("2026-07-10T00:00:00.000Z");
+	const at = (hour: number, minute: number) => recorded + hour * H + minute * 60_000;
+	const ltm = [
+		makeMemory({ term: "long", kind: "note", text: "Quarzo uses UTC." }, at(1, 5)),
+		makeMemory({ term: "long", kind: "gotcha", text: "Billing runs on Fridays." }, at(13, 0)),
+		makeMemory({ term: "long", kind: "preference", text: "Answer in Italian." }, at(23, 50)),
+	];
+	const start = Date.parse("2026-07-16T12:00:00.000Z");
+	const changes = sampleEvery30Minutes(start, 48, (now) => renderMind({ persona: "dev", ltm, stm: [], backlog: [], now, query: "Quarzo" }));
+	assert.deepEqual(changes.map((time) => new Date(time).toISOString()), ["2026-07-17T00:00:00.000Z", "2026-07-18T00:00:00.000Z"]);
+});
+
+test("the working-memory near-expiry warning is the only other change a store makes as the clock moves", () => {
+	const note = makeMemory({ term: "short", kind: "note", text: "Prod db is read-only.", ttlHours: 30 }, T0);
+	const changes = sampleEvery30Minutes(T0, 29, (now) => renderMind({ persona: "dev", ltm: [], stm: [note], backlog: [], now }));
+	assert.deepEqual(changes.map((time) => (time - T0) / H), [24], "one change, six hours before the deadline");
+});
+
+test("a tier's latest write counts as from today until 00:00 UTC, whatever its time of day", () => {
+	const old = [fact("gotcha", "Docker builds hang on Windows.", 30), fact("gotcha", "Fixtures use UTC dates.", 20), fact("gotcha", "Snapshots need regenerating.", 10)];
+	const wrote = Date.parse("2026-07-16T23:50:00.000Z");
+	const latest = makeMemory({ term: "long", kind: "note", text: "Deploy window moved to Friday." }, wrote);
+	const render = (now: number) => renderMind({ persona: "dev", ltm: [...old, latest], stm: [], backlog: [], now, query: "ok", budget: { ltm: 3, stm: 5, backlog: 6 } });
+	assert.ok(render(Date.parse("2026-07-16T23:59:00.000Z")).includes("Deploy window moved"));
+	assert.ok(!render(Date.parse("2026-07-17T00:00:00.000Z")).includes("Deploy window moved"));
+});
+
+const KINDS = ["objective", "invariant", "preference", "convention", "rationale", "gotcha", "note"] as const;
+const VOCAB = ["gateway", "cache", "parser", "deploy", "billing", "export", "kafka", "redis", "schema", "lockfile", "tokenizer", "webhook", "release", "branch", "fixture", "docker", "windows", "migration", "timeout", "proxy", "port", "server"];
+
+/** Seeded stores of unique rows (no content stored in two tiers) and a request taken from one of them. */
+function generatedStores(seed: number, count: number, limits: { ltm: number; project: number; stm: number; backlog: number }) {
+	let state = seed;
+	const random = () => (state = (state * 1103515245 + 12345) % 2147483648) / 2147483648;
+	const below = (n: number) => Math.floor(random() * n);
+	const pick = <T,>(items: readonly T[]): T => items[below(items.length)]!;
+	let unique = 0;
+	const text = () => `${pick(VOCAB)} ${pick(VOCAB)} ${pick(VOCAB)} item${unique++}`;
+	return Array.from({ length: count }, () => {
+		const ltm = Array.from({ length: below(limits.ltm + 1) }, () => fact(pick(KINDS), text(), below(40)));
+		const projectLtm = Array.from({ length: below(limits.project + 1) }, () => fact(pick(KINDS), text(), below(40)));
+		const stm = Array.from({ length: below(limits.stm + 1) }, () => makeMemory({ term: "short", kind: pick(["note", "gotcha"] as const), text: text(), ttlHours: 48 }, T0 - below(20) * H));
+		const backlog = Array.from({ length: below(limits.backlog + 1) }, () => makeBacklog({ text: text() }, T0 - H));
+		const all = [...ltm, ...projectLtm, ...stm];
+		const query = all.length ? pick(all).text.split(" ").slice(0, 2).join(" ") : "ok";
+		const budget = { ltm: 1 + below(8), projectLtm: 1 + below(4), stm: 1 + below(5), backlog: 1 + below(6), tokens: 1_000_000 };
+		return { ltm, projectLtm, stm, backlog, query, budget };
+	});
+}
+
+const NOTHING = "zzqx qqzx";
+
+test("when a tier's rows all fit its cap, five different requests render the same bytes and list every row", () => {
+	for (const store of generatedStores(21, 300, { ltm: 7, project: 3, stm: 4, backlog: 5 })) {
+		const input = { persona: "dev", ltm: store.ltm, projectLtm: store.projectLtm, stm: store.stm, backlog: store.backlog, now: T0, budget: { ltm: 8, projectLtm: 4, stm: 5, backlog: 6, tokens: 1_000_000 } };
+		const blocks = [store.query, NOTHING, "ok", "write a haiku", ""].map((query) => renderMind({ ...input, query }));
+		assert.equal(new Set(blocks).size, 1, store.query);
+		for (const entry of [...store.ltm, ...store.projectLtm, ...store.stm]) assert.ok(blocks[0]!.includes(entry.text), entry.text);
+		assert.ok(!blocks[0]!.includes("not shown"));
+	}
+});
+
+test("over the caps a matching request adds at most the later-fact allowance and never offers a tier fewer rows than a request that matches nothing", () => {
+	let added = 0;
+	for (const store of generatedStores(11, 400, { ltm: 20, project: 10, stm: 8, backlog: 8 })) {
+		const input = { persona: "dev", ltm: store.ltm, projectLtm: store.projectLtm, stm: store.stm, backlog: store.backlog, now: T0, budget: store.budget };
+		const matching = sectionRows(renderMind({ ...input, query: store.query }));
+		const none = sectionRows(renderMind({ ...input, query: NOTHING }));
+		let extra = 0;
+		for (const group of [["Objective", "Long-term"], ["Durable project context"], ["Working context"], ["Backlog"]]) {
+			const delta = group.reduce((sum, name) => sum + (matching[name] ?? 0) - (none[name] ?? 0), 0);
+			assert.ok(delta >= 0, `${group[0]} offers no fewer rows: ${store.query}`);
+			extra += delta;
+		}
+		assert.ok(extra <= 2, `at most two later facts: ${store.query} added ${extra}`);
+		added += extra;
+	}
+	assert.ok(added > 0, "the generator reaches the later-fact path");
+});
+
+test("a delegated worker's cap bounds every row of a generated store, whatever the request", () => {
+	for (const store of generatedStores(12, 300, { ltm: 20, project: 0, stm: 0, backlog: 0 })) {
+		const input = { persona: "dev", ltm: store.ltm, stm: [], backlog: [], now: T0, lean: true, budget: { ltm: store.budget.ltm, stm: 5, backlog: 6, tokens: 1_000_000 } };
+		const block = renderMind({ ...input, query: store.query });
+		assert.ok((block.match(/^- /gm) ?? []).length <= store.budget.ltm, `cap ${store.budget.ltm}: ${store.query}`);
+	}
+});
+
+test("a later fact is listed beside the cap when four matches fill it, and both corrections are listed when two matches have one", () => {
+	const note = (text: string, age: number) => fact("note", text, age);
+	const project = [
+		note("billing export runs on port 8080 nightly", 10), note("billing retries use exponential backoff", 9),
+		note("billing invoices are rounded half up", 8), note("billing currency is EUR for all tenants", 7),
+		note("export port moved to 9090 nightly", 1), note("unrelated lint config lives in root", 2),
+	];
+	const budget = { ltm: 8, projectLtm: 4, stm: 5, backlog: 6, tokens: 1_000_000 };
+	const one = renderMind({ persona: "dev", ltm: [], projectLtm: project, stm: [], backlog: [], now: T0, query: "billing", budget });
+	for (const text of ["port 8080", "exponential backoff", "half up", "EUR", "moved to 9090"]) assert.ok(one.includes(text), text);
+	assert.equal(sectionRows(one)["Durable project context"], 5, "four matches in the cap, the correction beside it");
+	assert.match(one, /\+1 durable project not shown/);
+	const two = [
+		note("billing invoices export runs on port 8080 nightly", 10), note("billing invoices retries use exponential backoff capped at 5", 9),
+		note("billing currency is EUR for all tenants", 8), note("billing tax rounding is half up", 7),
+		note("export port moved to 9090 nightly", 1), note("retries now use linear backoff capped at 3", 1), note("unrelated lint config lives in root", 2),
+	];
+	const both = renderMind({ persona: "dev", ltm: [], projectLtm: two, stm: [], backlog: [], now: T0, query: "billing invoices", budget });
+	for (const text of ["port 8080", "exponential backoff capped at 5", "EUR", "half up", "moved to 9090", "linear backoff capped at 3"]) assert.ok(both.includes(text), text);
+	assert.equal(sectionRows(both)["Durable project context"], 6);
+});
+
+test("a delegated worker lists a later fact inside its cap, after the matches", () => {
+	const note = (text: string, age: number) => fact("note", text, age);
+	const ltm = [note("billing export runs on port 8080 nightly", 10), note("export port moved to 9090 nightly", 1), note("unrelated lint config lives in root", 2)];
+	const render = (cap: number) => renderMind({ persona: "dev", ltm, stm: [], backlog: [], now: T0, lean: true, query: "billing", budget: { ltm: cap, stm: 5, backlog: 6, tokens: 1_000_000 } });
+	assert.deepEqual([render(1).includes("port 8080"), render(1).includes("9090"), render(1).includes("lint")], [true, false, false]);
+	const two = render(2);
+	assert.ok(two.includes("port 8080") && two.includes("9090") && !two.includes("lint"), "the correction follows its match, ahead of the next row");
+	assert.equal(sectionRows(two)["Long-term"], 2);
+});
+
+test("the same-subject rule pairs a later fact by a path, two words or a tag, or by one word that few records hold", () => {
+	const pool = [
+		fact("note", "The staging service is ready after a warmup.", 90), fact("note", "Gateway cache TTL is 30 seconds.", 90),
+		fact("note", "Lint runs before every commit ci.", 90), fact("note", "Docs live in docs/guide/intro.md.", 90),
+	];
+	const paired = (matchWord: string, later: string, laterTags: string[] = [], extra: ReturnType<typeof fact>[] = []) => {
+		const block = renderMind({ persona: "dev", ltm: [], projectLtm: [...pool, fact("note", later, 1, { tags: laterTags }), ...extra], stm: [], backlog: [], now: T0, query: matchWord, budget: { ltm: 8, projectLtm: 1, stm: 5, backlog: 6, tokens: 1_000_000 } });
+		return block.includes(later);
+	};
+	for (const { name, query, later, tags, expected } of [
+		{ name: "one rare word pairs", query: "is the staging ready", later: "Warmup takes five minutes now.", tags: [], expected: true },
+		{ name: "two shared words pair", query: "is the staging service up", later: "The staging service restarts nightly now.", tags: [], expected: true },
+		{ name: "a shared path pairs", query: "docs guide intro", later: "Rules for docs/guide/intro.md changed.", tags: [], expected: true },
+		{ name: "a shared tag counts like a word", query: "lint runs", later: "Quarterly offsite is in Rome.", tags: ["ci"], expected: true },
+		{ name: "unrelated text pairs nothing", query: "is the staging ready", later: "Quarterly offsite is in Rome.", tags: [], expected: false },
+	]) assert.equal(paired(query, later, tags), expected, name);
+	// A word that four or more records hold is not one subject.
+	const prose = [fact("note", "Rotate keys after each incident.", 300), fact("note", "Tag the build after the smoke run.", 300)];
+	assert.equal(paired("is the staging ready after warmup", "Retry after midnight.", [], prose), false, "a word four records share pairs nothing");
 });

@@ -8,6 +8,7 @@ import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { createExtension } from "../src/index.ts";
 import { resolveScope } from "../src/core/scope.ts";
+import { SESSION_NOTE_ENTRY_TYPE } from "../src/core/session-memory.ts";
 import { MindService } from "../src/core/service.ts";
 import { runtimeHarness } from "./setup/pi-runtime.ts";
 
@@ -414,3 +415,110 @@ test("removing history and a queued annotation during a tool loop preserves the 
     }
   } finally { await h?.dispose(); await rm(root, { recursive: true, force: true }); }
 });
+
+const CUE_HINT = /possible preference candidate/i;
+const referenceText = (request: Message[]): string => JSON.stringify(request.find(isReference));
+const preamble = (request: Message[]): string => JSON.stringify(request.filter((message) => message.role !== "user" && message.role !== "assistant" && message.role !== "toolResult"));
+
+/** A native session on a store that fits its caps; `ask` runs one prompt and returns that request's messages. */
+async function cachedSession(prefix: string, facts: readonly string[], create: ExtensionFactory = createExtension) {
+  const root = await mkdtemp(join(tmpdir(), prefix));
+  const h = await runtimeHarness(root, create);
+  try {
+    await h.bind();
+    const mind = new MindService(resolveScope(h.agentDir, h.cwd, { persona: null }));
+    for (const text of facts) assert.ok((await mind.remember({ term: "long", scope: "project", kind: "note", text })).ok);
+    const ask = async (prompt: string): Promise<Message[]> => {
+      let request: Message[] = [];
+      h.faux.setResponses([(context) => { request = structuredClone(context.messages); return fauxAssistantMessage("Acknowledged."); }]);
+      await h.session.prompt(prompt);
+      return request;
+    };
+    return { h, mind, ask, close: async () => { await h.dispose(); await rm(root, { recursive: true, force: true }); } };
+  } catch (error) { await h.dispose(); await rm(root, { recursive: true, force: true }); throw error; }
+}
+const FACTS = ["Glacier origin is indigo.", "Staging deploys require a CDN purge.", "Use pnpm for every workspace script."];
+
+test("on a store that fits its caps, matching, unmatched and foreign-language requests keep the system prompt, the reference and every earlier byte", async () => {
+  const s = await cachedSession("mind-stable-cache-", FACTS);
+  try {
+    const requests: Message[][] = [];
+    for (const prompt of ["Glacier summary", "What is the weather in Oslo?", "Riassumi la storia del ghiaccio glaciale", "Glacier risks", "ok", "Deploy staging with pnpm"]) {
+      requests.push(await s.ask(prompt));
+    }
+    const [first] = requests;
+    assert.ok(first);
+    for (const [index, request] of requests.entries()) {
+      assert.equal(request.filter(isReference).length, 1, `request ${index} carries exactly one reference`);
+      assert.equal(preamble(request), preamble(first), `request ${index}: system prompt and tools are byte-identical`);
+      assert.equal(referenceText(request), referenceText(first), `request ${index}: reference text is unchanged`);
+      assert.equal(request.findIndex(isReference), first.findIndex(isReference), `request ${index}: reference position is unchanged`);
+      const next = requests[index + 1];
+      if (!next) continue;
+      const newest = request.map((message, at) => (message.role === "user" && !isReference(message) ? at : -1)).reduce((a, b) => Math.max(a, b), -1);
+      assert.deepEqual(next.slice(0, newest), request.slice(0, newest), `request ${index}: everything before its newest user message is the next request's prefix`);
+    }
+    for (const fact of FACTS) assert.match(referenceText(first), new RegExp(fact.split(" ")[0]!));
+  } finally { await s.close(); }
+});
+
+test("a persistence cue's hint reaches the model for that turn only, outside the reference, the query, the notes and a delegated worker", async (t) => {
+  const build = t.mock.method(MindService.prototype, "buildInjection");
+  const s = await cachedSession("mind-cue-cache-", FACTS);
+  try {
+    const before = await s.ask("Glacier summary");
+    const cue = await s.ask("I prefer tabs over spaces.");
+    const after = await s.ask("Glacier risks");
+    assert.match(JSON.stringify(cue), CUE_HINT, "the hint reaches the model on the cue turn");
+    assert.doesNotMatch(JSON.stringify(cue.filter(isReference)), CUE_HINT, "the hint is not part of the reference");
+    assert.equal(referenceText(cue), referenceText(before), "the cue turn keeps the previous reference text");
+    assert.equal(cue.findIndex(isReference), before.findIndex(isReference), "and its position");
+    assert.equal(referenceText(after), referenceText(before), "the turn after the cue keeps it too");
+    assert.deepEqual(after.slice(0, cue.length - 1), cue.slice(0, cue.length - 1), "the prefix up to the cue turn's trigger is carried unchanged");
+    assert.equal(s.h.session.sessionManager.getBranch().filter((entry) => entry.type === "custom" && entry.customType === SESSION_NOTE_ENTRY_TYPE).length, 0, "a soft cue writes no session note");
+    assert.ok(build.mock.calls.length >= 3);
+    for (const call of build.mock.calls) assert.doesNotMatch(JSON.stringify(call.arguments), CUE_HINT, "the hint is never a retrieval query");
+  } finally { await s.close(); }
+
+  const previous = process.env.PI_PERSONA_CHILD;
+  process.env.PI_PERSONA_CHILD = "1";
+  let worker: Awaited<ReturnType<typeof cachedSession>>;
+  try { worker = await cachedSession("mind-cue-worker-", FACTS, (pi) => createExtension(pi)); }
+  finally { if (previous === undefined) delete process.env.PI_PERSONA_CHILD; else process.env.PI_PERSONA_CHILD = previous; }
+  try {
+    const request = await worker.ask("I prefer tabs over spaces.");
+    assert.doesNotMatch(JSON.stringify(request), CUE_HINT, "a delegated worker never sees the hint");
+    assert.doesNotMatch(JSON.stringify(request), /⟢ pi-persona-mind/);
+  } finally { await worker.close(); }
+});
+
+for (const change of ["durable memory save", "strong cue captured as a session note"] as const) {
+  test(`a ${change} changes the reference text once and the following requests are stable again`, async () => {
+    const s = await cachedSession("mind-save-cache-", FACTS);
+    try {
+      const steady = [await s.ask("Glacier summary"), await s.ask("Glacier risks")];
+      assert.equal(referenceText(steady[1]!), referenceText(steady[0]!));
+      let changed: Message[];
+      if (change === "durable memory save") {
+        assert.ok((await s.mind.remember({ term: "long", scope: "project", kind: "note", text: "Rollback drills happen on Thursdays." })).ok);
+        changed = await s.ask("Glacier details");
+        assert.match(referenceText(changed), /Rollback drills/);
+      } else {
+        changed = await s.ask("From now on, run the linter before every commit.");
+        assert.match(referenceText(changed), /run the linter before every commit/);
+        assert.match(JSON.stringify(changed), /retained as/, "the receipt reaches the model on the cue turn");
+        assert.doesNotMatch(referenceText(changed), /retained as/, "outside the reference");
+      }
+      assert.notEqual(referenceText(changed), referenceText(steady[1]!), "the new row changes the reference once");
+      assert.equal(changed.filter(isReference).length, 1);
+      const settled = [await s.ask("Glacier correction"), await s.ask("ok"), await s.ask("Deploy staging")];
+      for (const request of settled) {
+        assert.equal(request.filter(isReference).length, 1);
+        assert.equal(referenceText(request), referenceText(changed), "later requests keep the changed reference text");
+        assert.equal(request.findIndex(isReference), changed.findIndex(isReference), "and its position");
+        if (change !== "durable memory save") assert.equal(JSON.stringify(request).split("retained as").length - 1, 1, "the receipt stays once, as the cue turn's own input");
+      }
+      assert.deepEqual(settled[0]!.slice(0, changed.length - 1), changed.slice(0, changed.length - 1), "the changed request's prefix is carried");
+    } finally { await s.close(); }
+  });
+}

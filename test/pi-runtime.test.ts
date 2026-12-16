@@ -128,13 +128,16 @@ test("real Pi: AUTO capture is a session note and does not cross into a new sess
     assert.ok(h.session.getAllTools().some((tool) => tool.name === "memory"));
     assert.ok(h.session.getAllTools().some((tool) => tool.name === "backlog"));
     let injected = "";
+    let request = "";
     h.faux.setResponses([(context) => {
       injected = JSON.stringify(context.messages.filter((message) => message.role === "user" && JSON.stringify(message.content).includes("[Mind reference data")));
+      request = JSON.stringify(context.messages);
       return fauxAssistantMessage("Captured.");
     }]);
     await h.session.prompt("Remember that I prefer small, reviewable changes.", { source: "interactive" });
     assert.match(injected, /small, reviewable changes/);
-    assert.match(injected, /persona-mind/);
+    assert.doesNotMatch(injected, /persona-mind/, "the receipt is not part of the reference");
+    assert.match(request, /pi-persona-mind \u2014 .*session/, "the receipt reaches the model in the notice message");
     const session = h.session;
     const recall = await session.extensionRunner!.createToolContext("native-recall", undefined)
       .executeTool("memory", { action: "recall", query: "reviewable", scope: "session" });

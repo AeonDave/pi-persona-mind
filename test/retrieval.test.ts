@@ -3,7 +3,7 @@ import { test } from "node:test";
 
 import { renderMind } from "../src/core/inject.ts";
 import { makeMemory, recall } from "../src/core/memory.ts";
-import { lexicalWords, rankMemoryEntries, rankRetrievalEntries } from "../src/core/retrieval.ts";
+import { bareContinuation, rankMemoryEntries, rankRetrievalEntries } from "../src/core/retrieval.ts";
 
 const NOW = Date.parse("2026-10-25T00:00:00.000Z");
 const HOUR = 3_600_000;
@@ -323,10 +323,13 @@ test("a word ending refines the order of a recall and never selects a fact for a
 	assert.deepEqual([exact!.entry.text, exact!.hasTopic, inflected!.hasTopic], ["Миграции выполняются ночью.", true, false], "the written form outranks its inflection");
 });
 
+/** The words the public ranker finds in a text: a one-record store queried with that text. */
+const wordsOf = (text: string): string[] | undefined => rankRetrievalEntries([{ text }], text)[0]?.textTerms;
+
 test("a word written with combining marks is one token, not consonant fragments that match unrelated facts", () => {
-	assert.deepEqual(lexicalWords("डेटाबेस माइग्रेशन सर्वर"), ["डेटाबेस", "माइग्रेशन", "सर्वर"]);
-	assert.deepEqual(lexicalWords("الملف مُحدَّث"), ["الملف", "مُحدَّث"]);
-	assert.deepEqual(lexicalWords("קוֹבֶץ חדש"), ["קוֹבֶץ", "חדש"]);
+	assert.deepEqual(wordsOf("डेटाबेस माइग्रेशन सर्वर"), ["डेटाबेस", "माइग्रेशन", "सर्वर"]);
+	assert.deepEqual(wordsOf("الملف مُحدَّث"), ["الملف", "مُحدَّث"]);
+	assert.deepEqual(wordsOf("קוֹבֶץ חדש"), ["קוֹבֶץ", "חדש"]);
 	const rank = (query: string, text: string) => rankRetrievalEntries([{ text }], query)[0]!;
 	assert.deepEqual([rank("डेटाबेस माइग्रेशन", "सर्वर रात में चलता है।").score, rank("डेटाबेस माइग्रेशन", "सर्वर रात में चलता है।").hasTopic], [0, false]);
 	assert.equal(rank("डेटाबेस माइग्रेशन", "डेटाबेस रात में चलता है।").hasTopic, true);
@@ -372,8 +375,8 @@ test("a word most of the store repeats ranks below a rarer one and still selects
 	// Scripts written without spaces keep the split at combining marks, so part of a clause can match.
 	const thai = [{ text: "ฐานข้อมูลใช้พอร์ต 5432 บนเครื่องพัฒนา", tags: [] as string[] }, { text: "The release script publishes from dist.", tags: [] as string[] }];
 	assert.deepEqual(topical(thai, "ฐานข้อมูล"), [thai[0]]);
-	assert.deepEqual(lexicalWords("ฐานข้อมูลใช้พอร์ต 5432"), ["ฐานข", "อม", "ลใช", "พอร", "ต", "5432"]);
-	assert.deepEqual(lexicalWords("माइग्रेशन चलाने से पहले"), ["माइग्रेशन", "चलाने", "से", "पहले"], "a spaced script keeps its marks inside the word");
+	assert.deepEqual(wordsOf("ฐานข้อมูลใช้พอร์ต 5432"), ["ฐานข", "อม", "ลใช", "พอร", "ต", "5432"]);
+	assert.deepEqual(wordsOf("माइग्रेशन चलाने से पहले"), ["माइग्रेशन", "चलाने", "से", "पहले"], "a spaced script keeps its marks inside the word");
 	// A function-word list never hides a subject: "su" and "ai" are also commands and acronyms.
 	const unix = [{ text: "su is disabled in the sandbox image; use sudo -u instead.", tags: [] as string[] }, { text: "Local models are off by default.", tags: ["ai", "llm"] }, { text: "Reviews need two approvals.", tags: [] as string[] }];
 	assert.deepEqual(topical(unix, "why does su fail here?"), [unix[0]]);
@@ -386,4 +389,14 @@ test("a negation, a lone digit or a function word selects nothing through a tag 
 	assert.equal(row("fix item 2 in the list", "Release checklist.", ["phase-2"]).hasTopic, false);
 	assert.equal(row("la regola del repo", "Usa sempre pnpm.", ["regola-del-repo"]).hasTopic, true, "the tag's own subject word still counts");
 	assert.equal(row("force push rules", "Force pushes are refused on main.", ["no-force-push"]).hasTopic, true);
+});
+
+test("only a request of fewer than three significant words is a bare continuation, measured on the text the ranker scores", () => {
+	for (const query of ["ok", "procedi", "давай дальше", "fix typo", "grazie mille", "write a haiku", "", "go on, do it", "继续", "ok ok ok ok"]) assert.equal(bareContinuation(query), true, query);
+	for (const query of ["What should I do next?", "which is the best model here?", "fix the gateway cache", "Почему страница входа ломается?", "alpha beta gamma"]) assert.equal(bareContinuation(query), false, query);
+	// Words beyond the ranker's head and tail windows are not read, by the ranker or by this test.
+	const gap = " ".repeat(4_000);
+	assert.equal(bareContinuation(`ok${gap}alpha beta gamma delta${gap}ok`), true);
+	assert.equal(bareContinuation(`alpha beta gamma${gap}ok`), false);
+	assert.equal(bareContinuation(`ok${gap}alpha beta gamma`), false);
 });

@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { makeMemory, type MemoryEntry } from "../src/core/memory.ts";
 import { optimizeCandidates, planConsolidation, type OptimizeInspection, type OptimizeTarget } from "../src/core/optimize.ts";
-import { AUTO_OPTIMIZE_MAX_PROMPT_CHARS, AUTO_OPTIMIZE_SYSTEM_PROMPT, buildAutoPrompt, consolidationRisks, inspectAutoReviewPage, restatedPairs, parseAutoProposal, selectAutoInput, selectAutoInputPage } from "../src/core/auto-optimize.ts";
+import { AUTO_OPTIMIZE_MAX_PROMPT_CHARS, AUTO_PASS_MAX_SAVED, AUTO_OPTIMIZE_SYSTEM_PROMPT, buildAutoPrompt, consolidationRisks, inspectAutoReviewPage, restatedOperations, restatedPairs, parseAutoProposal, selectAutoInputPage } from "../src/core/auto-optimize.ts";
 
 const NOW = Date.parse("2026-10-25T10:00:00.000Z");
+const selectAutoInput = (...args: Parameters<typeof selectAutoInputPage>) => selectAutoInputPage(...args).input;
 
 test("auto selection is restricted to owned project rows, active persona LTM, and never shared LTM", () => {
 	const ownA = short("the production deployment target is the blue region", "alpha");
@@ -47,6 +48,18 @@ test("rotating selection eventually visits every eligible row in a page while pi
 		assert.ok(input.entries.some((entry) => entry.id === rows[0]!.id), "the newest eligible fact stays admitted on every pass");
 	}
 	assert.deepEqual(visited, new Set(rows.map((entry) => entry.id)));
+});
+
+test("the explicit window pages newest first, 100 rows at a time, and never offers shared or foreign rows", () => {
+	const rows = Array.from({ length: 130 }, (_, i) => projectLong(`qx${i}aa qx${i}bb qx${i}cc qx${i}dd`, "alpha", NOW - i * 1_000));
+	const first = inspectAutoReviewPage(rows, "fp", "project-long", "alpha", NOW, { offset: 0, withinPage: 0 });
+	assert.equal(first.newest?.id, rows[0]!.id);
+	assert.deepEqual(first.inspection.entries.map((entry) => entry.id), rows.slice(0, 100).map((entry) => entry.id), "the first page is the newest hundred");
+	assert.ok(first.nextBefore, "older rows remain");
+	const next = inspectAutoReviewPage(rows, "fp", "project-long", "alpha", NOW, { offset: 100, withinPage: 0, before: first.nextBefore! });
+	assert.deepEqual(next.inspection.entries.map((entry) => entry.id), rows.slice(100).map((entry) => entry.id), "the next page continues after the previous oldest row");
+	const foreign = inspectAutoReviewPage([...rows, long("unowned persona fact")], "fp", "persona", "beta", NOW, { offset: 0, withinPage: 0 });
+	assert.deepEqual(foreign.inspection.entries.map((entry) => entry.text), ["unowned persona fact"], "another persona's rows are never offered");
 });
 
 test("one short record is ineligible, while a full long note can qualify alone", () => {
@@ -179,7 +192,6 @@ test("the newest eligible record is reserved before older lexical pairs fill the
 	const withFresh = selectAutoInput(inspect("project", [fresh, ...oldRows], oldCandidates), "alpha");
 	assert.ok(withFresh);
 	assert.ok(withFresh.entries.some((entry) => entry.id === fresh.id));
-	assert.notEqual(withFresh.digest, oldOnly.digest, "a new-memory trigger changes the selected semantic digest");
 });
 
 test("a newest record's candidate partner is considered before older pairs", () => {
@@ -227,26 +239,6 @@ test("records exceeding the input character budget are omitted whole, never clip
 	assert.ok(JSON.stringify(input.entries).length <= 24_000);
 });
 
-test("semantic suppression digest ignores volatile touch/expiry fields but changes with memory content", () => {
-	const a = short("deploy through the primary region", "alpha");
-	const b = short("deploy through the production region", "alpha");
-	const first = selectAutoInput(inspect("project", [a, b]), "alpha");
-	assert.ok(first);
-	const touched = structuredClone([a, b]);
-	for (const entry of touched) {
-		entry.lastSeenAt = new Date(NOW + 5_000).toISOString();
-		entry.expiresAt = new Date(NOW + 60_000).toISOString();
-	}
-	const sameMeaning = selectAutoInput(inspect("project", touched), "alpha");
-	assert.ok(sameMeaning);
-	assert.equal(sameMeaning.digest, first.digest);
-	const changed = structuredClone(touched);
-	changed[0]!.text = "deploy through the secondary region";
-	const newMeaning = selectAutoInput(inspect("project", changed), "alpha");
-	assert.ok(newMeaning);
-	assert.notEqual(newMeaning.digest, first.digest);
-});
-
 test("task prompt bounds the full records and states the conservative read-only JSON policy", () => {
 	const a = short("Store this as a project fact", "alpha");
 	const b = short("Store this as another project fact", "alpha");
@@ -261,13 +253,9 @@ test("task prompt bounds the full records and states the conservative read-only 
 	assert.match(AUTO_OPTIMIZE_SYSTEM_PROMPT, /You have no tools/);
 	assert.ok(prompt.startsWith(`${AUTO_OPTIMIZE_SYSTEM_PROMPT}\n`), "the fixed reviewer policy is included in the actual task sent to the worker");
 	assert.match(AUTO_OPTIMIZE_SYSTEM_PROMPT, /drops records a later record already restates in full[\s\S]+latest lastSeenAt, copied exactly[\s\S]+in any language/);
-	assert.match(prompt, /at least two supplied source IDs/);
-	assert.match(prompt, /Leave contradictions separate/);
-	assert.match(prompt, /the host discards any other/);
-	const explicit = buildAutoPrompt(input, "explicit");
-	assert.match(explicit, /shows it to the user as a suggestion/);
-	assert.match(explicit, /Do not correct, retire or adjudicate facts/);
-	assert.doesNotMatch(explicit, /at least two supplied source IDs/);
+	assert.match(prompt, /shows it to the user as a suggestion/);
+	assert.match(prompt, /Do not correct, retire or adjudicate facts/);
+	assert.doesNotMatch(prompt, /at least two supplied source IDs/);
 	assert.ok(prompt.includes(JSON.stringify(input.entries)), "the serialized source records are included whole");
 });
 
@@ -287,7 +275,6 @@ test("strict proposal parser accepts an empty result and an exact bounded operat
 	const parsed = parseAutoProposal(JSON.stringify({ operations: [{ sourceIds: [a.id, b.id], kind: "note", text: "Deployment uses the blue region." }] }), input);
 	assert.ok(parsed.ok);
 	assert.deepEqual(parsed.operations, [{ sourceIds: [a.id, b.id], kind: "note", text: "Deployment uses the blue region." }]);
-	assert.equal(parseAutoProposal('{"operations":[]}', { ...input, digest: "f".repeat(64) }).ok, false, "the suppression digest is bound to the selected semantic records");
 });
 
 test("strict proposal parser rejects wrappers, extra keys, unknown or mixed-kind IDs, overlap, and excessive bounds", () => {
@@ -314,108 +301,6 @@ test("strict proposal parser rejects wrappers, extra keys, unknown or mixed-kind
 		`${" ".repeat(48_001)}`,
 	];
 	for (const output of invalid) assert.equal(parseAutoProposal(output, input).ok, false, output.slice(0, 100));
-});
-
-test("first window carries the older related pair within its bounds, leaving rotation untouched", () => {
-	const { rows, pair } = oldPairStore();
-	const first = inspectAutoReviewPage(rows, "fp", "project-long", "alpha", NOW, { offset: 0, withinPage: 0 });
-	assert.deepEqual(first.olderPair?.map((entry) => entry.id).sort(), pair.map((entry) => entry.id).sort());
-	const withPair = selectAutoInputPage(first.inspection, "alpha", 0, { ...(first.newest ? { newest: first.newest } : {}), ...(first.olderPair ? { olderPair: first.olderPair } : {}) });
-	const without = selectAutoInputPage(first.inspection, "alpha", 0, first.newest ? { newest: first.newest } : undefined);
-	assert.ok(withPair.input && without.input);
-	const ids = withPair.input.entries.map((entry) => entry.id);
-	assert.equal(ids[0], first.newest?.id, "the newest fact stays first");
-	assert.deepEqual(ids.slice(-2).sort(), pair.map((entry) => entry.id).sort());
-	assert.ok(ids.length <= 12 && JSON.stringify(withPair.input.entries).length <= 24_000);
-	assert.deepEqual(withPair.order, without.order, "the frozen page order never contains the sampled pair");
-	assert.equal(withPair.nextRotation, without.nextRotation - 2, "the cursor advances only past records the normal window consumed");
-	assert.deepEqual(ids.slice(0, ids.length - 2), without.input.entries.slice(0, ids.length - 2).map((entry) => entry.id), "the normal window keeps its order and only yields its tail");
-	const resumed = inspectAutoReviewPage(rows, "fp", "project-long", "alpha", NOW, { offset: 0, withinPage: withPair.nextRotation, order: withPair.order, ...(first.nextBefore ? { nextBefore: first.nextBefore } : {}) });
-	assert.equal(resumed.olderPair, undefined, "only the first window of the first page samples old rows");
-	const older = inspectAutoReviewPage(rows, "fp", "project-long", "alpha", NOW, { offset: 100, withinPage: 0, ...(first.nextBefore ? { before: first.nextBefore } : {}) });
-	assert.equal(older.olderPair, undefined);
-	const ignored = selectAutoInputPage(first.inspection, "alpha", withPair.nextRotation, { ...(first.newest ? { newest: first.newest } : {}), order: withPair.order, ...(first.olderPair ? { olderPair: first.olderPair } : {}) });
-	assert.ok(!ignored.input?.entries.some((entry) => pair.some((old) => old.id === entry.id)), "a resumed window ignores the pair even when handed one");
-});
-
-test("the older pair yields to the newest fact and the byte bound, and is revalidated by the selector", () => {
-	const big = (word: string, extra = "") => `${`${word} alpha beta gamma delta `.repeat(300)}`.slice(0, 7_800) + extra;
-	const newest = projectLong(big("newest"), "alpha", NOW + 500);
-	const fresh = Array.from({ length: 100 }, (_, i) => projectLong(`fresh record ${i} keeps a distinct deployment note`, "alpha", NOW - i));
-	const pair = [projectLong(big("oldpair", "."), "alpha", NOW - 10_001), projectLong(big("oldpair", ". Epsilon note."), "alpha", NOW - 10_000)];
-	const snap = inspectAutoReviewPage([newest, ...fresh, ...pair], "fp", "project-long", "alpha", NOW, { offset: 0, withinPage: 0 });
-	assert.equal(snap.olderPair?.length, 2, "the pair is individually admissible");
-	const page = selectAutoInputPage(snap.inspection, "alpha", 0, { newest, ...(snap.olderPair ? { olderPair: snap.olderPair } : {}) });
-	assert.ok(page.input);
-	assert.equal(page.input.entries[0]?.id, newest.id, "the newest fact is never displaced");
-	assert.ok(!page.input.entries.some((entry) => pair.some((old) => old.id === entry.id)), "newest + pair would exceed 24k characters, so the pair yields");
-	assert.deepEqual(page.input, selectAutoInputPage(snap.inspection, "alpha", 0, { newest }).input);
-	assert.ok(JSON.stringify(page.input.entries).length <= 24_000);
-
-	const { rows, pair: small } = oldPairStore();
-	const ok = inspectAutoReviewPage(rows, "fp", "project-long", "alpha", NOW, { offset: 0, withinPage: 0 });
-	const onPage = ok.inspection.entries[1]!;
-	const foreign = { ...small[0]!, persona: "beta" };
-	const mixed = { ...small[1]!, kind: "gotcha" as const };
-	for (const bad of [[onPage, ok.inspection.entries[2]!], [foreign, small[1]!], [small[0]!, mixed], [small[0]!, small[0]!]] as const) {
-		const input = selectAutoInputPage(ok.inspection, "alpha", 0, { ...(ok.newest ? { newest: ok.newest } : {}), olderPair: bad }).input;
-		assert.ok(input && input.entries.every((entry) => !small.some((old) => old.id === entry.id) && entry.id !== foreign.id), "a tampered pair is dropped");
-		assert.equal(new Set(input.entries.map((entry) => entry.id)).size, input.entries.length);
-	}
-});
-
-test("a re-registered ancient record becomes newest and is never also sampled as an older pair member", () => {
-	const { rows, pair } = oldPairStore();
-	const third = makeMemory({ term: "long", kind: "convention", text: "Keep the glacier logs.", persona: "alpha" }, NOW - 1_000_002);
-	const reseen = { ...pair[0]!, lastSeenAt: new Date(NOW + 5_000).toISOString() };
-	const store = [reseen, pair[1]!, third, ...rows.filter((row) => !pair.some((old) => old.id === row.id))];
-	const snap = inspectAutoReviewPage(store, "fp", "project-long", "alpha", NOW, { offset: 0, withinPage: 0 });
-	assert.equal(snap.newest?.id, reseen.id);
-	assert.ok(!snap.inspection.entries.some((entry) => entry.id === reseen.id), "the re-seen record is beyond the first page by recordedAt");
-	assert.deepEqual(snap.olderPair?.map((entry) => entry.id).sort(), [pair[1]!.id, third.id].sort(), "the sample is formed without the newest, keeping the remaining related pair");
-	const input = selectAutoInputPage(snap.inspection, "alpha", 0, { newest: snap.newest!, ...(snap.olderPair ? { olderPair: snap.olderPair } : {}) }).input;
-	assert.ok(input);
-	const ids = input.entries.map((entry) => entry.id);
-	assert.equal(new Set(ids).size, ids.length, "no duplicated id in the window");
-	assert.equal(ids[0], reseen.id);
-	assert.deepEqual(ids.slice(-2).sort(), [pair[1]!.id, third.id].sort());
-	assert.ok(ids.length <= 12 && JSON.stringify(input.entries).length <= 24_000);
-	// A pair handed to the selector that contains the newest is dropped at consumption.
-	const stale = selectAutoInputPage(snap.inspection, "alpha", 0, { newest: snap.newest!, olderPair: [reseen, pair[1]!] }).input;
-	assert.ok(stale);
-	assert.equal(new Set(stale.entries.map((entry) => entry.id)).size, stale.entries.length);
-	assert.ok(!stale.entries.some((entry) => entry.id === pair[1]!.id), "the whole stale pair yields");
-});
-
-test("the older pair never splits the first compatible normal pair under the byte bound", () => {
-	const big = (word: string, extra = "", size = 7_000) => `${`${word} alpha beta gamma delta `.repeat(400)}`.slice(0, size) + extra;
-	const newest = projectLong("fresh newest deployment note", "alpha", NOW + 500);
-	const a = projectLong(big("normal"), "alpha", NOW - 1);
-	const b = projectLong(big("normal", " zeta"), "alpha", NOW - 2);
-	const fresh = Array.from({ length: 97 }, (_, i) => projectLong(`qx${i}aa qx${i}bb qx${i}cc qx${i}dd`, "alpha", NOW - 1_000 - i * 1_000));
-	const pair = [projectLong(big("oldpair", ".", 5_000), "alpha", NOW - 1_000_001), projectLong(big("oldpair", ". Epsilon note.", 5_000), "alpha", NOW - 1_000_000)];
-	const snap = inspectAutoReviewPage([newest, a, b, ...fresh, ...pair], "fp", "project-long", "alpha", NOW, { offset: 0, withinPage: 0 });
-	assert.equal(snap.olderPair?.length, 2);
-	const review = { newest: snap.newest!, ...(snap.olderPair ? { olderPair: snap.olderPair } : {}) };
-	const without = selectAutoInputPage(snap.inspection, "alpha", 0, { newest: snap.newest! }).input;
-	assert.ok(without);
-	assert.deepEqual(without.entries.slice(0, 3).map((entry) => entry.id), [newest.id, a.id, b.id], "the normal window opens with its compatible pair");
-	const page = selectAutoInputPage(snap.inspection, "alpha", 0, review);
-	assert.ok(page.input);
-	const ids = page.input.entries.map((entry) => entry.id);
-	assert.ok(ids.includes(a.id) && ids.includes(b.id), "the reserve yields rather than splitting the normal pair");
-	assert.ok(!ids.some((id) => pair.some((old) => old.id === id)));
-	assert.deepEqual(page.input, without);
-	assert.equal(page.nextRotation, selectAutoInputPage(snap.inspection, "alpha", 0, { newest: snap.newest! }).nextRotation);
-});
-
-test("older pair sampling never admits foreign or unrelated old rows", () => {
-	const fresh = Array.from({ length: 101 }, (_, i) => projectLong(`fresh record ${i} keeps a distinct deployment note`, "alpha", NOW - i));
-	const foreignPair = ["Same release receipts must be retained.", "Same release receipts must be retained. Keep them longer."].map((text, i) => projectLong(text, "beta", NOW - 20_000 - i));
-	const unrelated = ["amber falcon", "quartz orchard"].map((text, i) => projectLong(text, "alpha", NOW - 30_000 - i));
-	const snap = inspectAutoReviewPage([...fresh, ...foreignPair, ...unrelated], "fp", "project-long", "alpha", NOW, { offset: 0, withinPage: 0 });
-	assert.equal(snap.olderPair, undefined);
-	assert.deepEqual(snap.inspection.entries.map((entry) => entry.id), inspectAutoReviewPage(fresh, "fp", "project-long", "alpha", NOW, { offset: 0, withinPage: 0 }).inspection.entries.map((entry) => entry.id), "pagination is identical with or without old rows");
 });
 
 const risksFor = (sources: readonly string[], proposal: string) => {
@@ -552,8 +437,7 @@ test("consolidation drops a record that another one restates in full, in any scr
 		[["Не деплой на staging без ревью.", "Не деплой на staging без ревью. Сохраняй квитанции."], "Не деплой на staging без ревью. Сохраняй квитанции."],
 		[["缓存必须在生产环境保留。", "缓存必须在生产环境保留。每周审计。"], "缓存必须在生产环境保留。每周审计。"],
 		[["لا تنشر يوم الجمعة.", "راجع السجل. لا تنشر يوم الجمعة."], "راجع السجل. لا تنشر يوم الجمعة."],
-		// Only spacing, line breaks and a sentence's final period are presentation.
-		[["The Aurora report lists the test summary.", "The  Aurora report\tlists the test summary. It must include the exact release version."], "The Aurora report lists the test summary. It must include the exact release version."],
+		// Only a sentence's final period is presentation; spacing and line breaks are text.
 		[["Use pnpm 9 for installs", "Use pnpm 9 for installs. Pin Node 22.19.0."], "Use pnpm 9 for installs. Pin Node 22.19.0."],
 		[["Open a pull request.", "Never push to main.\nOpen a pull request."], "Never push to main.\nOpen a pull request."],
 		[["Run `npm test` first", "Tag v1.2.3 after that; Run `npm test` first."], "Tag v1.2.3 after that; Run `npm test` first."],
@@ -628,7 +512,7 @@ test("consolidation reports each rewording operation and leaves a safe one appli
 	assert.match(risks[0]!.reason, /does not restate/);
 });
 
-test("only compatible records of which one restates the other are worth a model call", () => {
+test("only compatible records of which one restates the other are a pair the host can verify", () => {
 	const pairs = (texts: readonly string[]) => restatedPairs(riskInput(texts).entries).length;
 	assert.equal(pairs(["Amber falcon migrates south.", "Quartz orchard blooms late."]), 0);
 	assert.equal(pairs(["Retain the glacier release receipts.", "Retain the glacier release receipts and logs."]), 0, "similar words are a human advisory, not a merge the host can verify");
@@ -649,18 +533,11 @@ test("a restated pair shares the first review window however far apart and dissi
 });
 
 function riskInput(texts: readonly string[]): Parameters<typeof consolidationRisks>[0] {
-	return { target: "persona", fingerprint: "fp", digest: "0".repeat(64), entries: texts.map((text, i) => long(text, NOW + i)) };
+	return { entries: texts.map((text, i) => long(text, NOW + i)) };
 }
 
 function riskOp(input: Parameters<typeof consolidationRisks>[0], text: string): Parameters<typeof consolidationRisks>[1][number] {
 	return { sourceIds: input.entries.map((entry) => entry.id), kind: "note", text };
-}
-
-function oldPairStore(): { rows: MemoryEntry[]; pair: MemoryEntry[] } {
-	const fresh = Array.from({ length: 135 }, (_, i) => projectLong(`qx${i}aa qx${i}bb qx${i}cc qx${i}dd`, "alpha", NOW - i * 1_000));
-	const pair = ["Retain the glacier release receipts.", "Retain the glacier release receipts. Keep the glacier logs."]
-		.map((text, i) => makeMemory({ term: "long", kind: "convention", text, persona: "alpha" }, NOW - 1_000_000 + i));
-	return { rows: [...pair, ...fresh], pair };
 }
 
 function inspect(target: OptimizeTarget, entries: MemoryEntry[], candidates = optimizeCandidates(entries)): OptimizeInspection {
@@ -679,13 +556,298 @@ function projectLong(text: string, persona: string, when = NOW): MemoryEntry {
 	return makeMemory({ term: "long", kind: "note", text, persona }, when);
 }
 
-test("the sampled older pair follows the store snapshot instead of repeating one pair every session", () => {
-	const fresh = Array.from({ length: 135 }, (_, i) => projectLong(`qx${i}aa qx${i}bb qx${i}cc qx${i}dd`, "alpha", NOW - i * 1_000));
-	const pairs = ["glacier", "harbor", "meadow"].map((word, i) => [`Retain the ${word} receipts.`, `Retain the ${word} receipts. Keep the ${word} logs.`]
-		.map((text, j) => makeMemory({ term: "long", kind: "convention", text, persona: "alpha" }, NOW - 1_000_000 - i * 10 + j)));
-	const rows = [...pairs.flat(), ...fresh];
-	const sample = (fingerprint: string) => inspectAutoReviewPage(rows, fingerprint, "project-long", "alpha", NOW, { offset: 0, withinPage: 0 }).olderPair?.map((entry) => entry.id).sort().join("+");
-	assert.equal(sample("fp-1"), sample("fp-1"), "one snapshot always samples the same pair");
-	const seen = new Set(Array.from({ length: 24 }, (_, i) => sample(`fp-${i}`)));
-	assert.deepEqual([...seen].sort(), pairs.map((pair) => pair.map((entry) => entry.id).sort().join("+")).sort(), "later snapshots reach every old pair");
+
+// The automatic pass: no model, one strict snapshot, only records just saved are kept, only the shape `consolidationRisks` accepts.
+const HOUR = 3_600_000;
+const T0 = Date.parse("2026-11-01T00:00:00Z");
+const NOW_AUTO = T0 + 999 * HOUR;
+
+/** Operations of one pass over `entries` when `saved` were just created (default: every record), checked against the plan rules that apply them. */
+function passOver(entries: MemoryEntry[], target: "project" | "project-long" | "persona" = "persona", persona = "dev", saved: readonly string[] = entries.map((entry) => entry.id)) {
+	const { operations, withheld } = restatedOperations(entries, target, persona, NOW_AUTO, saved);
+	const plan = operations.length ? planConsolidation(entries, operations, target, persona, NOW_AUTO) : undefined;
+	return { operations, withheld, plan };
+}
+const note = (text: string, when: number, extra: { persona?: string } = {}) => makeMemory({ term: "long", kind: "note", text, persona: "dev", ...extra }, when);
+
+test("the review's corpus: seven restated pairs and a chain, each later record saved, give 8 operations, 9 dropped records, 17 entries become 8", () => {
+	const rows: MemoryEntry[] = [];
+	let k = 0;
+	const add = (text: string) => { const row = note(text, T0 + k++ * HOUR); rows.push(row); return row; };
+	const saved: string[] = [];
+	for (let p = 0; p < 7; p++) { add(`Fact ${p} says alpha${p}.`); saved.push(add(`Fact ${p} says alpha${p}. Clause beta${p}.`).id); }
+	add("Chain one."); add("Chain one. Chain two."); saved.push(add("Chain one. Chain two. Chain three.").id);
+	assert.equal(restatedPairs(rows).length, 10);
+	const pass = passOver(rows, "persona", "dev", saved);
+	assert.equal(pass.operations.length, AUTO_PASS_MAX_SAVED);
+	assert.equal(pass.operations.reduce((sum, op) => sum + op.sourceIds.length - 1, 0), 9);
+	assert.equal(consolidationRisks({ entries: rows }, pass.operations).length, 0);
+	assert.ok(pass.plan?.ok);
+	assert.equal(pass.plan.entries.length, 8);
+	const chain = pass.operations.find((op) => op.text === "Chain one. Chain two. Chain three.");
+	assert.equal(chain?.sourceIds.length, 3, "a record restated by a restated record is dropped into the latest one");
+});
+
+test("only a saved record can be the kept one: restated records no save touched are left alone", () => {
+	const older = note("Never deploy on Friday.", T0);
+	const newer = note("Never deploy on Friday. Tag every build.", T0 + HOUR);
+	const unrelated = note("Quartz orchard blooms late.", T0 + 2 * HOUR);
+	assert.deepEqual(passOver([older, newer, unrelated], "persona", "dev", [unrelated.id]).operations, [], "an unrelated save consolidates nothing");
+	assert.deepEqual(passOver([older, newer, unrelated], "persona", "dev", [older.id]).operations, [], "the older record of a pair, saved, drops nothing");
+	assert.deepEqual(passOver([older, newer, unrelated], "persona", "dev", []).operations, []);
+	assert.deepEqual(passOver([older, newer, unrelated], "persona", "dev", ["f".repeat(12)]).operations, [], "an unknown id is ignored");
+	assert.deepEqual(passOver([older, newer, unrelated], "persona", "dev", [newer.id]).operations.map((op) => op.sourceIds), [[newer.id, older.id]]);
+});
+
+test("an automatic operation stores the kept record's own bytes: a multi-line, indented record keeps its layout", () => {
+	const layout = "Release steps:\n  - build the package\n  - tag the commit\n\tnpm run release -- --tag latest\nDone when the registry lists it.";
+	const older = makeMemory({ term: "long", kind: "convention", text: "Release steps: - build the package - tag the commit", persona: "dev" }, T0);
+	const keptRow = makeMemory({ term: "long", kind: "convention", text: layout, persona: "dev" }, T0 + HOUR);
+	const droppedRow = makeMemory({ term: "long", kind: "convention", text: "- tag the commit\n- build the package", persona: "dev" }, T0 + 2 * HOUR);
+	const pass = passOver([older, keptRow, droppedRow]);
+	assert.equal(pass.operations.length, 0, "a flattened copy that is not restated adjacent in order is not dropped");
+	const dropped = makeMemory({ term: "long", kind: "convention", text: "Release steps:\n  - build the package\n  - tag the commit", persona: "dev" }, T0);
+	const withDropped = passOver([dropped, keptRow], "persona", "dev", [keptRow.id]);
+	assert.equal(withDropped.operations.length, 1);
+	assert.equal(withDropped.operations[0]!.text, layout, "the operation carries the kept record's bytes");
+	assert.ok(withDropped.plan?.ok);
+	assert.equal(withDropped.plan.entries.find((entry) => entry.text.startsWith("Release steps:"))?.text, layout, "stored byte for byte");
+	assert.deepEqual(withDropped.plan.entries.map((entry) => entry.lastSeenAt), [keptRow.lastSeenAt], "the kept record's own dates stand");
+	// The same holds on the explicit paths: a respaced replacement never replaces the record's original bytes.
+	const respaced = planConsolidation([dropped, keptRow], [{ sourceIds: [dropped.id, keptRow.id], kind: "convention", text: layout.replace(/\s+/g, " ") }], "persona", "dev", NOW_AUTO);
+	assert.ok(respaced.ok);
+	assert.equal(respaced.changes[0]!.after.text, layout);
+});
+
+const LAYOUT_CASES: Array<{ name: string; dropped: string; kept: string; merges: boolean }> = [
+	{ name: "python indentation flattened in the kept record", dropped: "Retry helper:\nfor i in range(3):\n    call()\n    break\nlog()", kept: "Retry helper:\nfor i in range(3):\ncall()\nbreak\nlog()\nUse it in jobs.", merges: false },
+	{ name: "python indentation kept", dropped: "Retry helper:\nfor i in range(3):\n    call()\n    break\nlog()", kept: "Retry helper:\nfor i in range(3):\n    call()\n    break\nlog()\nUse it in jobs.", merges: true },
+	{ name: "YAML nesting flattened in the kept record", dropped: "config:\nspec:\n  replicas: 3\nmetadata:\n  name: api", kept: "config:\nspec:\nreplicas: 3\nmetadata:\nname: api\nApply with kubectl.", merges: false },
+	{ name: "a Makefile tab lost in the kept record", dropped: "make:\n\tcc -o app main.c", kept: "make:\ncc -o app main.c\nRun make.", merges: false },
+	{ name: "a Makefile tab kept", dropped: "make:\n\tcc -o app main.c", kept: "make:\n\tcc -o app main.c\nRun make.", merges: true },
+	{ name: "a line break the kept record folds into one line", dropped: "A one.\nB two.", kept: "A one. B two.", merges: false },
+	{ name: "CRLF against LF is not the same bytes", dropped: "Step one\r\nStep two", kept: "Step one\nStep two\nStep three", merges: false },
+	{ name: "a code fence kept whole", dropped: "```\nnpm ci\n```", kept: "```\nnpm ci\n```\nThen test.", merges: true },
+	{ name: "a one-line record broken over lines in the kept record", dropped: "Use npm; never yarn", kept: "Use npm;\nnever yarn\nok", merges: false },
+];
+for (const { name, dropped, kept, merges } of LAYOUT_CASES) {
+	test(`layout: ${name} ${merges ? "merges" : "is withheld"}`, () => {
+		const rows = [note(dropped, T0), note(kept, T0 + HOUR)];
+		const pass = passOver(rows, "persona", "dev", [rows[1]!.id]);
+		assert.equal(pass.operations.length, merges ? 1 : 0);
+		if (merges) assert.deepEqual(consolidationRisks({ entries: rows }, pass.operations), [], "the explicit path's check agrees");
+		else assert.match(consolidationRisks({ entries: rows }, [{ sourceIds: [rows[1]!.id, rows[0]!.id], kind: "note", text: kept }])[0]?.reason ?? "", /does not (?:restate|keep)/, "the explicit path withholds the same drop");
+	});
+}
+
+const BYTE_DIFFERENCES: Array<[string, string, string]> = [
+	["a double space", "Never deploy  on Friday.", "Never deploy on Friday. Tag every build."],
+	["two spaces after a period", "Tag every build.  Never deploy on Friday.", "Tag every build. Never deploy on Friday."],
+	["a non-breaking space", "Never deploy on\u00a0Friday.", "Never deploy on Friday. Tag every build."],
+	["an ideographic space", "Never deploy on\u3000Friday.", "Never deploy on Friday. Tag every build."],
+	["a tab", "Never deploy\ton Friday.", "Never deploy on Friday. Tag every build."],
+	["a line separator", "Never deploy on\u2028Friday.", "Never deploy on Friday. Tag every build."],
+	["a lone carriage return", "Never deploy on\rFriday.", "Never deploy on Friday. Tag every build."],
+	["aligned columns", "name   value", "name value\nOther row."],
+	["a multi-line record that does not start a line of the kept record", "foo:\n  bar", "x:\n  foo:\n  bar"],
+];
+for (const [name, dropped, kept] of BYTE_DIFFERENCES) {
+	test(`the dropped record's exact text must occur verbatim in the kept one: ${name} blocks the drop on both paths`, () => {
+		const rows = [note(dropped, T0), note(kept, T0 + HOUR)];
+		assert.deepEqual(passOver(rows, "persona", "dev", [rows[1]!.id]).operations, [], "the automatic pass leaves it");
+		assert.equal(consolidationRisks({ entries: rows }, [{ sourceIds: [rows[1]!.id, rows[0]!.id], kind: "note", text: kept }]).length, 1, "the explicit check withholds it");
+	});
+}
+
+test("a record is restated by sentences in order and adjacent, however repetitive the text", () => {
+	const restates = (outer: string, inner: string) => consolidationRisks(riskInput([inner, outer]), [riskOp(riskInput([inner, outer]), outer)]).length === 0;
+	assert.equal(restates("Aa. Aa. Bb.", "Aa. Bb."), true);
+	assert.equal(restates("Aa. Bb. Aa. Bb. Cc.", "Aa. Bb. Cc."), true);
+	assert.equal(restates("Aa. Aa. Aa. Bb.", "Aa. Aa. Bb."), true);
+	assert.equal(restates("Aa. Bb. Aa.", "Bb. Bb."), false);
+	assert.equal(restates("Aa. Bb. Cc.", "Aa. Cc."), false, "adjacent, not a subsequence");
+	assert.equal(restates("Aa. Bb. Cc.", "Cc. Bb."), false, "in order");
+	assert.equal(restates("Aa.", "Aa. Bb."), false, "longer than the outer text");
+});
+
+test("a dropped working fact that outlives the kept one is not consolidated, the reverse is", () => {
+	const short720 = makeMemory({ term: "short", kind: "note", text: "Staging uses the blue database.", persona: "dev", ttlHours: 720 }, T0);
+	const short48 = makeMemory({ term: "short", kind: "note", text: "Staging uses the blue database. Refresh it on Mondays.", persona: "dev", ttlHours: 48 }, T0 + HOUR);
+	const auto = (entries: MemoryEntry[], saved: MemoryEntry) => restatedOperations(entries, "project", "dev", T0 + 3 * HOUR, [saved.id]);
+	assert.equal(restatedPairs([short720, short48]).length, 0);
+	assert.equal(auto([short720, short48], short48).operations.length, 0);
+	assert.deepEqual(auto([short720, short48], short48).withheld, ["a record it quotes outlives it"]);
+	const risk = consolidationRisks({ entries: [short720, short48] }, [{ sourceIds: [short720.id, short48.id], kind: "note", text: short48.text }]);
+	assert.match(risk[0]?.reason ?? "", /a dropped record outlives the kept one/);
+	const kept720 = makeMemory({ term: "short", kind: "note", text: short48.text, persona: "dev", ttlHours: 720 }, T0 + HOUR);
+	const dropped48 = makeMemory({ term: "short", kind: "note", text: short720.text, persona: "dev", ttlHours: 48 }, T0);
+	assert.equal(auto([dropped48, kept720], kept720).operations.length, 1, "a dropped record that expires no later than the kept one is consolidated");
+	const noExpiry = { ...short720 }; delete noExpiry.expiresAt;
+	assert.equal(consolidationRisks({ entries: [noExpiry, short48] }, [{ sourceIds: [noExpiry.id, short48.id], kind: "note", text: short48.text }]).length, 1, "a dropped record that never expires outlives a kept one that does");
+	// A later record that outlives both folds both.
+	const outliving = makeMemory({ term: "short", kind: "note", text: "Staging uses the blue database. Refresh it on Mondays. Owner is ops.", persona: "dev", ttlHours: 720 }, T0 + 2 * HOUR);
+	const folded = auto([short720, short48, outliving], outliving).operations;
+	assert.deepEqual(folded.map((op) => [op.sourceIds[0], op.sourceIds.length]), [[outliving.id, 3]]);
+});
+
+test("the automatic pass never mixes owners or kinds", () => {
+	const restated = (persona?: string, kind: "note" | "convention" = "note") => [
+		makeMemory({ term: "long", kind, text: "Never deploy on Friday.", ...(persona ? { persona } : {}) }, T0),
+		makeMemory({ term: "long", kind: "note", text: "Never deploy on Friday. Tag every build.", ...(persona ? { persona } : {}) }, T0 + HOUR),
+	];
+	const [foreignOld, foreignNew] = restated("beta");
+	const [ownOld] = restated("alpha");
+	assert.equal(passOver([foreignOld!, ownOld!, foreignNew!], "project-long", "alpha").operations.length, 0, "another persona's later record never absorbs an owned one");
+	assert.equal(passOver([ownOld!, foreignNew!], "project-long", "alpha").operations.length, 0);
+	const [unownedOld] = restated();
+	const [, ownedNew] = restated("dev");
+	assert.equal(passOver([unownedOld!, ownedNew!], "persona", "dev").operations.length, 0, "an unowned and an owned persona record are never one operation");
+	assert.equal(passOver(restated("dev"), "persona", "dev").operations.length, 1);
+	const [oldNote, newNote] = restated("dev"); const kindMix = { ...newNote!, kind: "convention" as const };
+	assert.equal(passOver([oldNote!, kindMix], "persona", "dev").operations.length, 0, "kinds never mix");
+});
+
+test("two restated records are consolidated however far apart the store holds them, when the later one was just saved", () => {
+	const fillers = Array.from({ length: 150 }, (_, i) => makeMemory({ term: "long", kind: "note", text: `qx${i}aa qx${i}bb qx${i}cc`, persona: "dev" }, T0 + (10 + i) * HOUR));
+	const early = makeMemory({ term: "long", kind: "note", text: "Never deploy on Friday.", persona: "dev" }, T0);
+	const late = makeMemory({ term: "long", kind: "note", text: "Never deploy on Friday. Tag every build.", persona: "dev" }, T0 + 400 * HOUR);
+	const pass = passOver([early, ...fillers, late], "persona", "dev", [late.id]);
+	assert.deepEqual(pass.operations.map((op) => op.sourceIds), [[late.id, early.id]]);
+	assert.equal(pass.plan?.ok && pass.plan.entries.length, fillers.length + 1);
+});
+
+test("a pass keeps at most eight saved records, the latest stated, and a refused group spares the others", () => {
+	const rows: MemoryEntry[] = [];
+	const saved: string[] = [];
+	for (let p = 0; p < 9; p++) {
+		rows.push(note(`Group ${p} fact.`, T0 + 2 * p * HOUR));
+		const later = note(`Group ${p} fact. Group ${p} detail.`, T0 + (2 * p + 1) * HOUR);
+		rows.push(later); saved.push(later.id);
+	}
+	const pass = passOver(rows, "persona", "dev", saved);
+	assert.equal(pass.operations.length, AUTO_PASS_MAX_SAVED, "nine saved records, eight kept");
+	assert.deepEqual(pass.operations.map((op) => op.sourceIds[0]), saved.slice(1).reverse(), "the latest stated first; the oldest save is left alone");
+	// Two tag sets that together exceed the tag bound refuse one group, never the whole pass.
+	const tags = (from: number) => Array.from({ length: 40 }, (_, i) => `tag-${from + i}`);
+	const heavy = [
+		makeMemory({ term: "long", kind: "note", text: "Heavy fact.", tags: tags(0), persona: "dev" }, T0),
+		makeMemory({ term: "long", kind: "note", text: "Heavy fact. Heavy detail.", tags: tags(100), persona: "dev" }, T0 + HOUR),
+		...rows.slice(0, 2),
+	];
+	const mixed = passOver(heavy, "persona", "dev", [heavy[1]!.id, heavy[3]!.id]);
+	assert.deepEqual(mixed.operations.map((op) => op.sourceIds.length), [2], "only the group the plan rules accept is applied");
+});
+
+test("a saved record is compared with at most 64 older records that hold its first sentence", () => {
+	const kept = note("Alpha one. Beta two.", T0 + 1000 * HOUR);
+	const decoys = (count: number) => Array.from({ length: count }, (_, i) => note(`Alpha one. Gamma three ${i}.`, T0 + (500 + i) * HOUR));
+	const restated = note("Alpha one.", T0);
+	const none = passOver([restated, ...decoys(64), kept], "persona", "dev", [kept.id]);
+	assert.deepEqual(none.operations, [], "the 65th candidate is never looked at");
+	assert.deepEqual(none.withheld, ["over 64 candidates, the rest not compared"]);
+	const within = passOver([restated, ...decoys(63), kept], "persona", "dev", [kept.id]);
+	assert.deepEqual(within.operations.map((op) => op.sourceIds), [[kept.id, restated.id]], "the control: the 64th is");
+	assert.deepEqual(within.withheld, []);
+});
+
+test("a saved record whose text is not its own trimmed bytes keeps nothing", () => {
+	const older = note("Use npm.", T0);
+	const kept = note("Use npm. Run ci.", T0 + HOUR);
+	const untrimmed = { ...kept, text: "Use npm. Run ci.  " };
+	assert.deepEqual(passOver([older, untrimmed], "persona", "dev", [untrimmed.id]).operations, [], "makeMemory would trim the stored bytes");
+	assert.equal(passOver([older, kept], "persona", "dev", [kept.id]).operations.length, 1, "the control: the trimmed record is kept");
+});
+
+test("a saved record stored under an id its content does not give keeps nothing: the plan would rename it", () => {
+	const older = note("Use pnpm.", T0);
+	const kept = { ...note("Use pnpm. Pin 9.", T0 + HOUR), id: "legacyid0001" };
+	const pass = passOver([older, kept], "persona", "dev", [kept.id]);
+	assert.deepEqual(pass.operations, [], "nothing is dropped into a record whose id the plan would change");
+	assert.deepEqual(pass.withheld, ["its id would change"]);
+	const canonical = note("Use pnpm. Pin 9.", T0 + HOUR);
+	assert.equal(passOver([older, canonical], "persona", "dev", [canonical.id]).operations.length, 1, "the control: the same record under its own id is kept");
+});
+
+test("one pass puts at most its byte budget of before and after images in a plan; later restated records stay in place", () => {
+	const sentences = Array.from({ length: 600 }, (_, i) => `第${i}条规则保持发布流程确定并经过审计。`);
+	const longest = sentences.findIndex((_, n) => sentences.slice(0, n + 1).join("\n").length > 8192);
+	const rows = Array.from({ length: 16 }, (_, k) => note(sentences.slice(0, longest - 16 + k).join("\n"), T0 + k * HOUR));
+	const pass = passOver(rows, "persona", "dev", [rows.at(-1)!.id]);
+	assert.equal(pass.operations.length, 1);
+	assert.ok(pass.plan?.ok);
+	const bytes = Buffer.byteLength(JSON.stringify(pass.plan.changes, null, 2), "utf8");
+	assert.ok(bytes <= 128 * 1024, `${bytes} bytes`);
+	assert.ok(pass.operations[0]!.sourceIds.length >= 2 && pass.operations[0]!.sourceIds.length < 16, "some records dropped, the rest left for explicit review");
+	assert.ok(pass.withheld.includes("receipt budget spent"), "the status can say why records stayed");
+});
+
+test("gate: over generated stores, every automatic operation keeps a saved record and removes only what it restates in full", () => {
+	let seed = 20_261_101;
+	const random = () => { seed = (seed + 0x6D2B79F5) >>> 0; let t = seed; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296; };
+	const pick = <T,>(items: readonly T[]): T => items[Math.floor(random() * items.length)]!;
+	// Contradictions, case changes, a prefix of a longer sentence, shared sentences, near-duplicates and plain facts.
+	const pool = ["Use npm", "Use pnpm", "use npm", "Use npm and yarn", "Never deploy on Friday", "Tag every build", "Keep logs 30 days", "Keep logs 30 days now", "Keep logs 14 days", "Prefer tabs", "Prefer spaces", "Use npm 9"];
+	let operations = 0; let storesWithOperations = 0;
+	for (let run = 0; run < 240; run++) {
+		const target = pick(["project", "project-long", "persona"] as const);
+		const meta = new Map<string, string[]>();
+		const entries: MemoryEntry[] = [];
+		for (let i = 0, count = 3 + Math.floor(random() * 28); i < count; i++) {
+			const sentences = Array.from({ length: 1 + Math.floor(random() * 4) }, () => pick(pool));
+			const persona = target === "persona" ? pick([undefined, "dev", "dev", "other"]) : pick(["dev", "dev", "other"]);
+			const kind = pick(["note", "note", "convention"] as const);
+			const tags = ["a", "b", "c"].slice(0, Math.floor(random() * 4));
+			const when = T0 + 900 * HOUR - Math.floor(random() * 40) * HOUR;
+			const entry = makeMemory({ term: target === "project" ? "short" : "long", kind, text: `${sentences.join(". ")}.`, tags, ...(persona ? { persona } : {}), ...(target === "project" ? { ttlHours: pick([48, 720]) } : {}) }, when);
+			if (entries.some((other) => other.id === entry.id)) continue;
+			meta.set(entry.id, sentences);
+			entries.push(entry);
+		}
+		const now = T0 + 901 * HOUR;
+		const saved = entries.filter(() => random() < 0.4).map((entry) => entry.id);
+		const savedSet = new Set(saved);
+		const { operations: ops } = restatedOperations(entries, target, "dev", now, saved);
+		assert.ok(ops.length <= AUTO_PASS_MAX_SAVED);
+		if (ops.length) storesWithOperations++;
+		const byId = new Map(entries.map((entry) => [entry.id, entry]));
+		const contiguous = (outer: readonly string[], inner: readonly string[]) => outer.some((_, at) => inner.every((s, offset) => outer[at + offset] === s));
+		const used = new Set<string>();
+		for (const operation of ops) {
+			operations++;
+			const [keptId, ...droppedIds] = operation.sourceIds;
+			const kept = byId.get(keptId!)!;
+			assert.ok(savedSet.has(kept.id), "only a record just saved is kept");
+			assert.equal(operation.text, kept.text, "the kept record's own bytes");
+			assert.deepEqual(consolidationRisks({ entries }, [operation]), [], "the host's wording check accepts it");
+			assert.ok(droppedIds.length >= 1);
+			for (const id of operation.sourceIds) { assert.ok(!used.has(id), "operations are disjoint"); used.add(id); }
+			for (const id of droppedIds) {
+				const dropped = byId.get(id)!;
+				assert.equal(dropped.kind, kept.kind);
+				assert.equal(dropped.persona, kept.persona);
+				assert.ok(target !== "persona" ? dropped.persona === "dev" : dropped.persona === undefined || dropped.persona === "dev", "owned or unowned persona rows only");
+				assert.ok(Date.parse(dropped.lastSeenAt) <= Date.parse(kept.lastSeenAt), "nothing stated later is dropped");
+				if (kept.expiresAt) assert.ok(dropped.expiresAt && Date.parse(dropped.expiresAt) <= Date.parse(kept.expiresAt), "no dropped record outlives the kept one");
+				assert.ok(contiguous(meta.get(kept.id)!, meta.get(dropped.id)!), `${meta.get(dropped.id)} is not restated in full by ${meta.get(kept.id)}`);
+				assert.ok(dropped.tags.every((tag) => kept.tags.includes(tag)), "a dropped record adds no tag to the kept one");
+				assert.ok(kept.text.includes(dropped.text), "the kept record holds the dropped record's exact text");
+			}
+		}
+		if (ops.length) {
+			const plan = planConsolidation(entries, ops, target, "dev", now);
+			assert.ok(plan.ok, plan.ok ? "" : plan.reason);
+			assert.ok(Buffer.byteLength(JSON.stringify(plan.changes, null, 2), "utf8") <= 128 * 1024, "the receipt images stay within the pass budget");
+			const droppedAll = new Set(ops.flatMap((op) => op.sourceIds.slice(1)));
+			const keptAll = new Set(ops.map((op) => op.sourceIds[0]));
+			const survivors = entries.filter((entry) => !droppedAll.has(entry.id));
+			assert.equal(plan.entries.length, survivors.length, "exactly the dropped records are gone");
+			for (const entry of survivors) if (!keptAll.has(entry.id)) assert.ok(plan.entries.some((e) => e.id === entry.id), "an untouched record is untouched");
+			for (const operation of ops) {
+					const after: MemoryEntry | undefined = plan.changes.find((change) => change.before[0]!.id === operation.sourceIds[0])?.after;
+					assert.equal(after?.text, operation.text, "stored byte for byte");
+					assert.equal(after?.id, operation.sourceIds[0], "the id the save returned still names it");
+				}
+		}
+	}
+	assert.ok(operations > 60 && storesWithOperations > 40, `the generator must exercise the gate (${operations} operations in ${storesWithOperations} stores)`);
 });

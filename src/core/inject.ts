@@ -3,7 +3,7 @@
 import type { BacklogEntry } from "./backlog.ts";
 import { DEFAULT_MEMORY_CONTEXT_TOKENS, estimateTokens, fitContextItems, type ContextBudgetCandidate } from "./context-budget.ts";
 import { ageLabel, compactMemoryText, type MemoryEntry, MAX_MEMORY_TEXT_CHARS, memoryContentKey, memoryExcerpt, nearExpiry } from "./memory.ts";
-import { lexicalWords, rankMemoryEntries, rankRetrievalEntries, sharesNoWord, type RetrievalRank, type RetrievalSource } from "./retrieval.ts";
+import { bareContinuation, rankMemoryEntries, rankRetrievalEntries, selectionOrder, type RetrievalRank } from "./retrieval.ts";
 import { scanContent } from "./scanner.ts";
 
 const NOTE =
@@ -54,7 +54,7 @@ export interface RenderMindInput {
 	projectLtm?: readonly MemoryEntry[];
 	/** Current task text used only for deterministic lexical/path-aware ranking. */
 	query?: string;
-	/** The last request whose query matched a stored subject; used only when this one matches nothing. */
+	/** The last request whose query matched a stored subject; ranks only a bare continuation that matches nothing. */
 	fallbackQuery?: string;
 	/** Complete context blocks already selected under the same total token target. */
 	fixedBlocks?: readonly string[];
@@ -115,23 +115,19 @@ function backlogUrgency(entry: BacklogEntry, now: number): number {
 	return state * 3 + due;
 }
 
-/** Cross-task rules admitted without a topic match: per owner group, newest first. */
+/** Cross-task rules beside the entry cap: per owner group, newest first. */
 const STANDING_SLOTS: Partial<Record<MemoryEntry["kind"], number>> = { invariant: 3, preference: 2, convention: 1 };
-/** A goal nobody has restated for two weeks needs a topic match again. */
-const OBJECTIVE_STANDING_MS = 14 * 86_400_000;
 /** Later facts admitted beside the matches they may correct, and how many matches are probed for one. */
 const MAX_LATER_FACTS = 2;
 const MAX_LATER_PROBES = 4;
-/** A single shared word pairs two facts only while at most this many records of the store use it. */
-const MAX_SUBJECT_SPREAD = 3;
 
 interface TierPick {
-	/** Admission order. The entry cap counts every row except those in `free`. */
+	/** Admission order: the rows beside the cap first, then the rows competing for its slots. */
 	ordered: MemoryEntry[];
 	/** First claim on the shared token budget. */
 	pinned: Set<MemoryEntry>;
-	/** Rows with their own allowance beside the cap: the standing core, a recent goal, later facts. */
-	free?: Set<MemoryEntry>;
+	/** Rows beside the entry cap. Only the later facts depend on the request. */
+	free: Set<MemoryEntry>;
 }
 
 interface StandingCore { invariants: MemoryEntry[]; rules: MemoryEntry[] }
@@ -152,96 +148,106 @@ function standingCore(groups: readonly (readonly MemoryEntry[])[]): StandingCore
 }
 
 /**
- * Selection for one tier when the request, or the one carried from before, matched a subject. The
- * standing core does not depend on the query, and neither it nor a recently restated goal nor the
- * later facts of the matches (see laterFacts) take a slot from the topic matches: the entry cap
- * bounds the matches, then a working fact about to expire and the tier's latest write from today.
- * The token budget stays the ceiling for all of them. Reads never move that clock. Everything else
- * stays available through recall.
+ * One policy for every request, matching or not. The rows beside the cap (the standing core and, in
+ * the persona tier, the newest objective) do not depend on the request; the later facts of the
+ * request's matches (see laterFacts) join them, so a request adds at most MAX_LATER_FACTS rows and
+ * never takes a slot from a match. The request otherwise only decides which rows take the entry-cap
+ * slots: its topic matches by score, then a working fact about to expire and the tier's latest write
+ * from today (the current UTC date, see ageLabel), then every other row in rank order. A tier whose
+ * rows all fit is therefore listed whole for any request. A delegated worker runs one task: its cap
+ * bounds every row, its goal and newest invariant first, then its matches and their later facts.
+ * The token budget stays the ceiling for all of them. Reads never move a fact's clock. Everything
+ * else stays available through recall.
  */
-function pickForTask(rows: readonly RetrievalRank<MemoryEntry>[], core: StandingCore, now: number, later: ReadonlyMap<MemoryEntry, number>, goal: MemoryEntry | undefined, capped: boolean): TierPick {
+function pickTier(rows: readonly RetrievalRank<MemoryEntry>[], core: StandingCore, goal: MemoryEntry | undefined, later: ReadonlyMap<MemoryEntry, number>, now: number, lean: boolean): TierPick {
 	const offTopic = rows.filter((row) => !row.hasTopic).map((row) => row.entry);
-	const expiring = offTopic.filter((entry) => nearExpiry(entry, now, NEAR_EXPIRY_MS));
 	let recent: MemoryEntry | undefined;
 	for (const entry of offTopic) {
 		if (ageLabel(entry.lastSeenAt, now) === "today" && (!recent || timestamp(entry.lastSeenAt) > timestamp(recent.lastSeenAt))) recent = entry;
 	}
-	const topical = rows.filter((row) => row.hasTopic).map((row) => row.entry);
+	const continuity = [...offTopic.filter((entry) => nearExpiry(entry, now, NEAR_EXPIRY_MS)), ...(recent ? [recent] : [])];
 	const corrections = rows.map((row) => row.entry).filter((entry) => later.has(entry));
-	if (capped) {
-		// A delegated worker runs one task: its matches come first and the cap bounds every row.
-		const first = new Set<MemoryEntry>([...core.invariants.slice(0, MAX_PINNED_INVARIANTS), ...(goal ? [goal] : [])]);
-		return { ordered: [...new Set([...first, ...topical, ...corrections, ...core.invariants, ...core.rules, ...expiring, ...(recent ? [recent] : [])])], pinned: first };
+	if (lean) {
+		const pinned = new Set([...core.invariants.slice(0, MAX_PINNED_INVARIANTS), ...(goal ? [goal] : [])]);
+		return { ordered: selectionOrder(rows, pinned, [...corrections, ...core.invariants, ...core.rules, ...continuity]), pinned, free: new Set() };
 	}
-	const pinned = new Set<MemoryEntry>([...core.invariants, ...(goal ? [goal] : [])]);
-	const free = new Set<MemoryEntry>([...pinned, ...corrections, ...core.rules]);
-	return { ordered: [...new Set([...free, ...topical, ...expiring, ...(recent ? [recent] : [])])], pinned, free };
+	const pinned = new Set([...core.invariants, ...(goal ? [goal] : [])]);
+	const free = new Set([...pinned, ...core.rules, ...corrections]);
+	return { ordered: selectionOrder(rows, free, continuity), pinned, free };
+}
+
+/** A single shared word makes one subject only while at most this many records of the pool use it. */
+const MAX_SUBJECT_SPREAD = 3;
+
+/**
+ * The best-ranked record of `pool` that `accept` admits and that is on the subject of `text`: a topic
+ * match that shares a path or two of its words or tags, or else one that at most three records of the
+ * pool share. The pool includes the record `text` belongs to, so it counts toward that spread.
+ * Lexical and advisory: it pairs facts for the model to compare and never hides, ranks out or retires one.
+ */
+function sameSubject(pool: readonly MemoryEntry[], text: string, accept: (entry: MemoryEntry) => boolean): MemoryEntry | undefined {
+	const ranked = rankMemoryEntries(pool, text);
+	const spread = new Map<string, number>();
+	for (const row of ranked) for (const term of new Set([...row.textTerms, ...row.tagTerms])) spread.set(term, (spread.get(term) ?? 0) + 1);
+	return ranked.find((row) => {
+		if (!row.hasTopic || !accept(row.entry)) return false;
+		const terms = new Set([...row.textTerms, ...row.tagTerms]);
+		return row.pathMatches.length > 0 || terms.size >= 2 || [...terms].some((term) => spread.get(term)! <= MAX_SUBJECT_SPREAD);
+	})?.entry;
 }
 
 /**
  * A fact that matches the task may have been corrected since, in words the prompt does not use and
  * in another tier ("the dev server listens on port 8080" against "dev server port moved to 9090").
- * For the best matches, the same ranker looks for a newer fact on the matched fact's own subject
- * and admits the best one, with the match's claim on the budget. A shared word is a subject only
- * when few records use it: the later fact must share two of the matched fact's words, a tag, a
- * path, or one word that at most three records of the whole store contain. Rows already shown are
- * skipped, so a standing rule cannot use up the probe. Shown side by side, the reference note's
- * "prefer the newer one" can then apply. This pairs facts by wording; a correction in other words
- * needs `supersedes`.
+ * For the best matches (`matches` is in score order), the same ranker looks for a newer fact on the
+ * matched fact's own subject (see sameSubject) and admits the best one beside the cap, with the
+ * match's claim on the budget. Rows already shown are skipped, so a standing rule cannot use up the
+ * probe. Shown side by side, the reference note's "prefer the newer one" can then apply. This pairs
+ * facts by wording; a correction in other words needs `supersedes`.
  */
 function laterFacts(matches: readonly RetrievalRank<MemoryEntry>[], all: readonly MemoryEntry[], shown: ReadonlySet<MemoryEntry>): Map<MemoryEntry, number> {
 	const matched = new Set(matches.map((row) => row.entry));
+	// A fact stored in two tiers is one match and one later fact, not two.
+	const used = new Set<string>();
+	const probes: RetrievalRank<MemoryEntry>[] = [];
+	for (const row of matches) {
+		if (probes.length >= MAX_LATER_PROBES) break;
+		const key = memoryContentKey(row.entry);
+		if (used.has(key)) continue;
+		used.add(key);
+		probes.push(row);
+	}
 	const later = new Map<MemoryEntry, number>();
-	for (const { entry, score } of [...matches].sort((a, b) => b.score - a.score).slice(0, MAX_LATER_PROBES)) {
+	for (const { entry, score } of probes) {
 		if (later.size >= MAX_LATER_FACTS) break;
 		const since = timestamp(entry.lastSeenAt);
-		const ranked = rankMemoryEntries(all, entry.text);
-		const spread = new Map<string, number>();
-		for (const row of ranked) for (const term of new Set([...row.textTerms, ...row.tagTerms])) spread.set(term, (spread.get(term) ?? 0) + 1);
-		const sameSubject = (row: RetrievalRank<MemoryEntry>): boolean => {
-			const terms = new Set([...row.textTerms, ...row.tagTerms]);
-			return row.pathMatches.length > 0 || terms.size >= 2 || [...terms].some((term) => spread.get(term)! <= MAX_SUBJECT_SPREAD);
-		};
-		const hit = ranked.find((row) => row.hasTopic && !matched.has(row.entry) && !shown.has(row.entry) && !later.has(row.entry) &&
-			timestamp(row.entry.lastSeenAt) > since && sameSubject(row));
-		if (hit) later.set(hit.entry, score);
+		const hit = sameSubject(all, entry.text, (other) => !matched.has(other) && !shown.has(other) && timestamp(other.lastSeenAt) > since && !used.has(memoryContentKey(other)));
+		if (!hit) continue;
+		later.set(hit, score);
+		used.add(memoryContentKey(hit));
 	}
 	return later;
 }
 
 /**
- * Lexical matching cannot read a request written in another language than the stored facts, and a
- * request that matched nothing may be exactly that. One with three or more words (ASCII words of
- * one or two letters aside), none of which occurs in any stored fact, is read as such: it gets the
- * unselected block, not the context of an earlier request. A wrong guess costs tokens, never a fact.
+ * The rows beside the cap, then the others in order until the cap is full. `seen` holds the content
+ * of every row listed so far, in any tier: a fact is listed once, and a copy is skipped only for one
+ * already listed, its slot going to the next row.
  */
-function unreadable(query: string, entries: readonly RetrievalSource[]): boolean {
-	const asked = new Set(lexicalWords(query.slice(0, 2_048)).map((word) => word.toLowerCase()).filter((word) => word.length > 2 || !/^[\x00-\x7f]*$/.test(word)));
-	return asked.size >= 3 && sharesNoWord(asked, entries);
-}
-
-/** Only selected facts occupy a slot. A higher tier with zero capacity cannot hide a local copy. */
-function chooseTier(ordered: readonly MemoryEntry[], limit: number, seen: Set<string>, pinned?: ReadonlySet<MemoryEntry>, free?: ReadonlySet<MemoryEntry>): MemoryEntry[] {
+function chooseTier({ ordered, free }: TierPick, limit: number, seen: Set<string>): MemoryEntry[] {
 	if (limit < 1) return [];
-	const selected = new Set<MemoryEntry>();
+	const selected: MemoryEntry[] = [];
 	let counted = 0;
-	const admit = (entry: MemoryEntry): void => {
-		const key = memoryContentKey(entry);
-		if (seen.has(key)) return;
-		seen.add(key);
-		selected.add(entry);
-		if (!free?.has(entry)) counted++;
-	};
-	if (free?.size) for (const entry of ordered) if (free.has(entry)) admit(entry);
-	if (pinned?.size) for (const entry of ordered) {
-		if (counted >= limit) break;
-		if (pinned.has(entry) && !free?.has(entry)) admit(entry);
-	}
 	for (const entry of ordered) {
-		if (counted >= limit) break;
-		if (!pinned?.has(entry) && !free?.has(entry)) admit(entry);
+		const exempt = free.has(entry);
+		if (!exempt && counted >= limit) continue;
+		const key = memoryContentKey(entry);
+		if (seen.has(key)) continue;
+		seen.add(key);
+		selected.push(entry);
+		if (!exempt) counted++;
 	}
-	return ordered.filter((entry) => selected.has(entry));
+	return selected;
 }
 
 function selectedItems(items: readonly InjectionItem[], section: Section): InjectionItem[] {
@@ -260,11 +266,13 @@ function labelHidden(hidden: Readonly<Record<Section, number>>): string[] {
 }
 
 /**
- * Build a complete `<persona-mind>` reference block. A live request that matches a stored subject
- * selects by it (see pickForTask). A preview without a query lists every tier by kind and recency,
- * and so does a request that matches nothing with no earlier request to carry. Selected rows
- * render in an order that does not depend on the query, so an unchanged selection is byte-identical.
- * Token fitting is whole-item only and measures the final wrapper/footer through context-budget.ts.
+ * Build a complete `<persona-mind>` reference block. Every request takes one path, the preview
+ * included (see pickTier): the request decides which rows take the entry-cap slots, and changes how
+ * many a tier offers only by the later facts of its matches (at most MAX_LATER_FACTS rows) and when
+ * a fact stored in two tiers is listed by the upper one, so the lower one offers a row fewer.
+ * Selected rows render by kind and recency and backlog items in stored order, so a store whose rows
+ * all fit renders the same bytes for any request. Token fitting is whole-item only and measures the
+ * final wrapper/footer through context-budget.ts.
  */
 export function renderMind(input: RenderMindInput): string {
 	return renderMindSelection(input).text;
@@ -273,102 +281,73 @@ export function renderMind(input: RenderMindInput): string {
 /** `topical` reports whether the request's own query matched a stored subject. */
 export function renderMindSelection(input: RenderMindInput): { text: string; topical: boolean } {
 	const budget = input.budget ?? DEFAULT_BUDGET;
-	const query = input.query ?? "";
 	const ltm = [...input.ltm];
 	const projectLtm = input.lean ? [] : [...(input.projectLtm ?? [])];
 	const stm = input.lean ? [] : [...input.stm];
 	const backlog = input.lean ? [] : [...input.backlog];
 
-	const preview = input.query === undefined;
-	// Rank once per query, then apply the same eligibility rule within each authorized tier.
+	const query = input.query ?? "";
+	// Rank once per query, then apply the same policy within each authorized tier.
 	const rank = (text: string) => ({
 		durable: rankMemoryEntries([...ltm, ...projectLtm], text),
 		working: rankMemoryEntries(stm, text),
-		backlog: preview ? [] : rankRetrievalEntries(backlog, text),
+		backlog: rankRetrievalEntries(backlog, text),
 	});
 	const matches = (ranks: ReturnType<typeof rank>): boolean => [...ranks.durable, ...ranks.working, ...ranks.backlog].some((row) => row.hasTopic);
 	let ranks = rank(query);
-	const topical = !preview && matches(ranks);
-	// A prompt that selects nothing ("ok", "procedi") keeps the selection of the last request that
-	// did, instead of dropping the task's context.
-	let selective = topical;
-	if (!preview && !topical && input.fallbackQuery !== undefined && input.fallbackQuery !== query &&
-		!unreadable(query, [...ltm, ...projectLtm, ...stm, ...backlog])) {
+	const topical = matches(ranks);
+	// A bare continuation ("ok", "procedi") keeps the ranking of the last request that matched, so the
+	// task's rows keep their slots. A request with words of its own is ranked by them alone.
+	if (!topical && input.fallbackQuery !== undefined && input.fallbackQuery !== query && bareContinuation(query)) {
 		const carried = rank(input.fallbackQuery);
-		if (matches(carried)) { ranks = carried; selective = true; }
+		if (matches(carried)) ranks = carried;
 	}
-	// With nothing to select by, selecting would hide every fact that is not a rule: list each tier
-	// by kind and recency instead, as the preview does. The text is then the same for every such request.
-	const fill = !selective;
-	if (fill && !preview) ranks = { ...rank(""), backlog: [] };
-	const { durable, working, backlog: backlogRanks } = ranks;
+	const { durable, working } = ranks;
 	const identity = new Set(ltm);
+	const shortTerm = new Set(stm);
+	const common = input.shared ?? new Set<MemoryEntry>();
 	// Kind, then recency: the order of an empty query, and of every rendered section.
 	const canonical = [...rankMemoryEntries([...ltm, ...projectLtm], ""), ...rankMemoryEntries(stm, "")].map((row) => row.entry);
 	const position = new Map(canonical.map((entry, index) => [entry, index]));
-	const durableLtm = durable.filter((row) => identity.has(row.entry));
-	const durableProject = durable.filter((row) => !identity.has(row.entry));
-
-	let ltmPick: TierPick;
-	let projectPick: TierPick;
-	let stmPick: TierPick;
-	let later: ReadonlyMap<MemoryEntry, number> = new Map();
-	if (fill) {
-		// A request that selected nothing still does not revive a goal nobody restated for two weeks.
-		const rankedLtm = durableLtm.map((row) => row.entry).filter((entry) => preview || entry.kind !== "objective" || input.now - timestamp(entry.lastSeenAt) <= OBJECTIVE_STANDING_MS);
-		const objective = rankedLtm.find((entry) => entry.kind === "objective");
-		const invariants = durable.filter(({ entry }) => entry.kind === "invariant")
-			.slice(0, MAX_PINNED_INVARIANTS).map(({ entry }) => entry);
-		ltmPick = { ordered: rankedLtm, pinned: new Set([...(objective ? [objective] : []), ...invariants.filter((entry) => identity.has(entry))]) };
-		projectPick = { ordered: durableProject.map((row) => row.entry), pinned: new Set(invariants.filter((entry) => !identity.has(entry))) };
-		stmPick = { ordered: working.map((row) => row.entry), pinned: new Set() };
-	} else {
-		const shortTerm = new Set(stm);
-		const common = input.shared ?? new Set<MemoryEntry>();
-		// Shared rules keep their own allowance: a newer persona rule cannot evict them.
-		const own = canonical.filter((entry) => identity.has(entry) && !common.has(entry));
-		const shared = canonical.filter((entry) => identity.has(entry) && common.has(entry));
-		const goal = canonical.find((entry) => identity.has(entry) && entry.kind === "objective" && input.now - timestamp(entry.lastSeenAt) <= OBJECTIVE_STANDING_MS);
-		const cores = [standingCore([own, shared]), standingCore([canonical.filter((entry) => !identity.has(entry) && !shortTerm.has(entry))]), standingCore([canonical.filter((entry) => shortTerm.has(entry))])] as const;
-		const shown = new Set<MemoryEntry>([...cores.flatMap((core) => [...core.invariants, ...core.rules]), ...(goal ? [goal] : [])]);
-		later = laterFacts([...durable, ...working].filter((row) => row.hasTopic), canonical, shown);
-		const capped = input.lean === true;
-		ltmPick = pickForTask(durableLtm, cores[0], input.now, later, goal, capped);
-		projectPick = pickForTask(durableProject, cores[1], input.now, later, undefined, capped);
-		stmPick = pickForTask(ranks.working, cores[2], input.now, later, undefined, capped);
-	}
-	const backlogOrder = new Map(backlog.map((entry, index) => [entry, index]));
-	const rankedBacklog = !fill
-		? backlogRanks.filter(row => row.entry.state === "taken" || row.entry.dueAtEpochMs !== undefined || row.hasTopic).sort((a, b) => {
-			const urgency = backlogUrgency(a.entry, input.now) - backlogUrgency(b.entry, input.now);
-			return urgency || b.score - a.score || (backlogOrder.get(a.entry) ?? 0) - (backlogOrder.get(b.entry) ?? 0);
-		}).map((ranked) => ranked.entry)
-		: backlog;
-	const seen = new Set<string>();
+	// Shared rules keep their own allowance: a newer persona rule cannot evict them.
+	const own = canonical.filter((entry) => identity.has(entry) && !common.has(entry));
+	const shared = canonical.filter((entry) => identity.has(entry) && common.has(entry));
+	const goal = canonical.find((entry) => identity.has(entry) && entry.kind === "objective");
+	const cores = [standingCore([own, shared]), standingCore([canonical.filter((entry) => !identity.has(entry) && !shortTerm.has(entry))]), standingCore([canonical.filter((entry) => shortTerm.has(entry))])] as const;
+	const shown = new Set<MemoryEntry>([...cores.flatMap((core) => [...core.invariants, ...core.rules]), ...(goal ? [goal] : [])]);
+	const later = laterFacts([...durable, ...working].filter((row) => row.hasTopic).sort((a, b) => b.score - a.score), canonical, shown);
+	const lean = input.lean === true;
+	const ltmPick = pickTier(durable.filter((row) => identity.has(row.entry)), cores[0], goal, later, input.now, lean);
+	const projectPick = pickTier(durable.filter((row) => !identity.has(row.entry)), cores[1], undefined, later, input.now, lean);
+	const stmPick = pickTier(working, cores[2], undefined, later, input.now, lean);
 	const stable = (entries: MemoryEntry[]): MemoryEntry[] => entries.sort((a, b) => (position.get(a) ?? 0) - (position.get(b) ?? 0));
-	const selectedLtm = stable(chooseTier(ltmPick.ordered, cleanLimit(budget.ltm, DEFAULT_BUDGET.ltm), seen, ltmPick.pinned, ltmPick.free));
-	const selectedProject = stable(chooseTier(projectPick.ordered, cleanLimit(budget.projectLtm, DEFAULT_PROJECT_BUDGET), seen, projectPick.pinned, projectPick.free));
-	const selectedStm = stable(chooseTier(stmPick.ordered, cleanLimit(budget.stm, DEFAULT_BUDGET.stm), seen, stmPick.pinned, stmPick.free));
-	const selectedBacklog = rankedBacklog.slice(0, cleanLimit(budget.backlog, DEFAULT_BUDGET.backlog));
-	// The cap chooses by relevance; the rendered order does not depend on the query.
-	if (!fill) selectedBacklog.sort((a, b) => backlogUrgency(a, input.now) - backlogUrgency(b, input.now) || (backlogOrder.get(a) ?? 0) - (backlogOrder.get(b) ?? 0));
-	const pinnedLtm = ltmPick.pinned;
-	const pinnedProject = projectPick.pinned;
+	// Tiers choose in this order, sharing one record of listed content (see chooseTier).
+	const listed = new Set<string>();
+	const selectedLtm = stable(chooseTier(ltmPick, cleanLimit(budget.ltm, DEFAULT_BUDGET.ltm), listed));
+	const selectedProject = stable(chooseTier(projectPick, cleanLimit(budget.projectLtm, DEFAULT_PROJECT_BUDGET), listed));
+	const selectedStm = stable(chooseTier(stmPick, cleanLimit(budget.stm, DEFAULT_BUDGET.stm), listed));
+	// Taken, due and on-topic items take the backlog cap first; the block lists them in stored order.
+	const backlogOrder = new Map(backlog.map((entry, index) => [entry, index]));
+	const urgent = ranks.backlog.filter((row) => row.entry.state === "taken" || row.entry.dueAtEpochMs !== undefined || row.hasTopic).sort((a, b) =>
+		backlogUrgency(a.entry, input.now) - backlogUrgency(b.entry, input.now) || b.score - a.score || (backlogOrder.get(a.entry) ?? 0) - (backlogOrder.get(b.entry) ?? 0));
+	const selectedBacklog = [...new Set([...urgent.map((row) => row.entry), ...backlog])].slice(0, cleanLimit(budget.backlog, DEFAULT_BUDGET.backlog))
+		.sort((a, b) => (backlogOrder.get(a) ?? 0) - (backlogOrder.get(b) ?? 0));
 
 	const scoreByEntry = new Map<MemoryEntry | BacklogEntry, number>();
-	for (const { entry, score } of [...durable, ...working, ...backlogRanks]) scoreByEntry.set(entry, score);
+	for (const { entry, score } of [...durable, ...working, ...ranks.backlog]) scoreByEntry.set(entry, score);
 	// A later fact fits the token budget beside the match it may correct, never after it.
 	for (const [entry, score] of later) scoreByEntry.set(entry, Math.max(scoreByEntry.get(entry) ?? 0, score));
 	const pool: InjectionItem[] = [];
 	const hiddenBeforeTokenFit: Record<Section, number> = { objective: 0, ltm: 0, projectLtm: 0, stm: 0, backlog: 0 };
 	let order = 0;
 
+	// A row counts as not shown only when no tier lists its content.
 	const addMemoryTier = (entries: readonly MemoryEntry[], selected: readonly MemoryEntry[], section: "ltm" | "projectLtm" | "stm", pins: ReadonlySet<MemoryEntry>): void => {
-		const selectedSet = new Set(selected);
+		const unlisted = entries.filter((entry) => !listed.has(memoryContentKey(entry)));
 		if (section === "ltm") {
-			hiddenBeforeTokenFit.objective = entries.filter((entry) => entry.kind === "objective" && !selectedSet.has(entry)).length;
-			hiddenBeforeTokenFit.ltm = entries.filter((entry) => entry.kind !== "objective" && !selectedSet.has(entry)).length;
-		} else hiddenBeforeTokenFit[section] = entries.length - selected.length;
+			hiddenBeforeTokenFit.objective = unlisted.filter((entry) => entry.kind === "objective").length;
+			hiddenBeforeTokenFit.ltm = unlisted.length - hiddenBeforeTokenFit.objective;
+		} else hiddenBeforeTokenFit[section] = unlisted.length;
 		for (const entry of selected) {
 			const rowSection: Section = section === "ltm" && entry.kind === "objective" ? "objective" : section;
 			const shared = section === "ltm" && input.shared?.has(entry) === true;
@@ -382,8 +361,8 @@ export function renderMindSelection(input: RenderMindInput): { text: string; top
 			});
 		}
 	};
-	addMemoryTier(ltm, selectedLtm, "ltm", pinnedLtm);
-	addMemoryTier(projectLtm, selectedProject, "projectLtm", pinnedProject);
+	addMemoryTier(ltm, selectedLtm, "ltm", ltmPick.pinned);
+	addMemoryTier(projectLtm, selectedProject, "projectLtm", projectPick.pinned);
 	addMemoryTier(stm, selectedStm, "stm", stmPick.pinned);
 
 	hiddenBeforeTokenFit.backlog = backlog.length - selectedBacklog.length;

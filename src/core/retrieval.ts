@@ -47,11 +47,7 @@ const LATIN = /^\p{Script=Latin}+$/u;
 const UNSPACED = /[\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}\p{Script=Tai_Le}\p{Script=New_Tai_Lue}\p{Script=Tai_Tham}\p{Script=Tai_Viet}\p{Script=Javanese}\p{Script=Balinese}]/u;
 
 /** Unicode word, version and East Asian bigram tokens; shared by every lexical comparison in Mind. */
-export function lexicalWords(value: string): string[] {
-	return words(value);
-}
-
-function words(value: string): string[] {
+function lexicalWords(value: string): string[] {
 	const segments = value.normalize("NFC").match(TOKEN_SEGMENTS) ?? [];
 	const result: string[] = [];
 	for (const segment of segments) {
@@ -95,8 +91,8 @@ const STEM_SCRIPTS = ["Latin", "Cyrillic", "Greek", "Armenian", "Georgian"].map(
  * short ending (deploy/deployment, port/ports), or both differ only in a one- or two-letter ending
  * after a shared stem of five letters (миграция/миграцию). Versions, identifiers with digits,
  * mixed-script words and East Asian bigrams are never bridged. No length rule can tell test/tests
- * from model/mode, so a bridged word never selects a fact for automatic context: it ranks below
- * every exact match, and an explicit recall lists it last.
+ * from model/mode, so a bridged word is never a topic match: in automatic context it ranks after
+ * every topic match and before the unmatched rows, and an explicit recall lists it last.
  */
 function sharesStem(a: string, b: string): boolean {
 	const script = STEM_SCRIPTS.find((pattern) => pattern.test(a));
@@ -130,7 +126,7 @@ function boundedQuery(query: string): string {
 
 function queryTerms(query: string): QueryTerm[] {
 	const seen = new Map<string, QueryTerm>();
-	const tokens = words(query);
+	const tokens = lexicalWords(query);
 	// Require more than one distinct prose cue: lowercase "ai" or "di" is also a technical keyword.
 	const italianCues = new Set(tokens.filter((word) => word !== word.toUpperCase() && ITALIAN_FUNCTION_WORDS.has(word.toLowerCase())).map((word) => word.toLowerCase()));
 	for (const word of tokens) {
@@ -173,12 +169,12 @@ function entryPathMatches(entry: RetrievalSource, paths: readonly string[]): str
 function vocabulary(value: string): { exact: ReadonlySet<string>; normalized: ReadonlySet<string> } {
 	const exact = new Set<string>();
 	const normalized = new Set<string>();
-	for (const word of new Set(words(value))) {
+	for (const word of new Set(lexicalWords(value))) {
 		// Expand only stored tail words: expanding queries would make partial versions match.
 		const tail = word.match(/^[vV]?\d+(?:\.\d+)+[-+](.*)$/u)?.[1];
 		// Tail qualifiers do not express negation; ordinary occurrences remain searchable.
 		const tailWords = tail?.split(/[-+.]/).filter((part) => /^\p{L}+$/u.test(part))
-			.flatMap(words).filter((part) => !NEGATION_AND_EXCEPTION.has(part.toLowerCase())) ?? [];
+			.flatMap(lexicalWords).filter((part) => !NEGATION_AND_EXCEPTION.has(part.toLowerCase())) ?? [];
 		for (const token of [word, ...tailWords]) {
 			exact.add(token.toLowerCase());
 			for (const part of components(token)) normalized.add(part);
@@ -228,7 +224,7 @@ function rankItem<T extends RetrievalSource>(entry: T, terms: readonly QueryTerm
 		} else if (parts.every((part) => tagWords.normalized.has(part))) {
 			tagTerms.push(original); normalizedTerms.push(original); lexicalScore += 0.75;
 		} else {
-			// A word-ending match is too weak to select a fact for automatic context.
+			// A word-ending match is too weak to be a topic match.
 			if (stemMatch(term, textWords.exact)) { textTerms.push(original); normalizedTerms.push(original); lexicalScore += 0.5; }
 			else if (stemMatch(term, tagWords.exact)) { tagTerms.push(original); normalizedTerms.push(original); lexicalScore += 0.4; }
 			continue;
@@ -244,9 +240,24 @@ function rankItem<T extends RetrievalSource>(entry: T, terms: readonly QueryTerm
 	return { entry, score, hasTopic: subject || pathMatches.length > 0, textTerms, tagTerms, pathMatches, normalizedTerms, textWeights };
 }
 
-/** Whether none of the given words occurs in any entry's text. */
-export function sharesNoWord(wanted: ReadonlySet<string>, entries: readonly RetrievalSource[]): boolean {
-	return !entries.some((entry) => { for (const word of entryWords(entry).textWords.exact) if (wanted.has(word)) return true; return false; });
+/**
+ * A bare continuation ("ok", "procedi", "fix typo"): fewer than three significant words (ASCII words
+ * of one or two letters aside) in the same bounded text the ranker scores. Only such a request may
+ * borrow the ranking of an earlier one; a request with words of its own is a task of its own.
+ */
+export function bareContinuation(query: string): boolean {
+	const significant = new Set(lexicalWords(boundedQuery(query)).map((word) => word.toLowerCase()).filter((word) => word.length > 2 || !/^[\x00-\x7f]*$/.test(word)));
+	return significant.size < 3;
+}
+
+/**
+ * The one order of automatic context: the rows the caller places first, the request's topic
+ * matches by score, the caller's follow-ups, then every other row in rank order (a weaker positive
+ * match such as a word-ending bridge first, then the caller's tie order). A cap or budget decides
+ * how many rows stay; this order only decides which, so it never hides a row by itself.
+ */
+export function selectionOrder<T>(rows: readonly RetrievalRank<T>[], first: Iterable<T>, next: Iterable<T> = []): T[] {
+	return [...new Set([...first, ...rows.filter((row) => row.hasTopic).map((row) => row.entry), ...next, ...rows.map((row) => row.entry)])];
 }
 
 /** Rank generic text/tag entries; optional ties are resolved by the supplied domain comparator. */

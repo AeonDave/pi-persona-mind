@@ -8,7 +8,7 @@ import { registerMemoryTool } from "../src/tools/memory.ts";
  * Mind's standing context cost: everything these declarations add to EVERY supervisor request.
  * The ceilings are regression guards, not targets; the text must stay static between turns.
  */
-const MEMORY_CEILING = 7600;
+const MEMORY_CEILING = 7505;
 const BACKLOG_CEILING = 1850;
 
 type Declaration = { name: string; description: unknown; parameters: unknown; promptSnippet?: unknown; promptGuidelines?: unknown };

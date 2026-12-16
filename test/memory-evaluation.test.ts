@@ -53,8 +53,9 @@ test("normalization comparison freezes the previous ranker and measures precisio
 	assert.deepEqual([heldout.baseline.negativeQueriesWithResults, heldout.improved.negativeQueriesWithResults], [1, 0]);
 	// The pre-admission ranker injected 17 / 9 unrelated rows respectively. Each case runs alone, so
 	// a request that matches nothing has no earlier request to carry and lists every tier, as before.
+	// A row that fits its cap is never hidden by a match, so the held-out reduction is smaller than when a match narrowed the block.
 	assert.deepEqual([development.baseline.injectedNonRelevantFacts, development.improved.injectedNonRelevantFacts], [22, 17]);
-	assert.deepEqual([heldout.baseline.injectedNonRelevantFacts, heldout.improved.injectedNonRelevantFacts], [11, 6]);
+	assert.deepEqual([heldout.baseline.injectedNonRelevantFacts, heldout.improved.injectedNonRelevantFacts], [11, 9]);
 });
 
 test("acceptable labels change only label-aware false positives, never strict counts", () => {

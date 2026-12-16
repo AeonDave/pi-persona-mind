@@ -1,6 +1,6 @@
 /** Session-local staged plans over strict one-file memory snapshots. No model calls or hidden jobs. */
 import { randomUUID } from "node:crypto";
-import { inspectAutoReviewPage, type AutoOptimizeTarget, type AutoReviewCursor, type AutoReviewSnapshot } from "./auto-optimize.ts";
+import { inspectAutoReviewPage, restatedOperations, type AutoOptimizeTarget, type AutoPass, type AutoReviewCursor, type AutoReviewSnapshot } from "./auto-optimize.ts";
 import { isExpired, isSafeMemoryContent, MAX_RECALL_QUERY_CHARS, type MemoryEntry } from "./memory.ts";
 import { MAX_OPTIMIZE_HISTORY, MAX_OPTIMIZE_HISTORY_BYTES, OptimizeHistoryStore, restoreReceipt, type OptimizeHistory, type OptimizeReceipt, type OptimizeReceiptDetail, type OptimizeUndone } from "./optimize-history.ts";
 import {
@@ -9,7 +9,7 @@ import {
 	type OptimizeApplied, type OptimizeFailure, type OptimizeInspection, type OptimizeInspectOptions,
 	type OptimizePlan, type OptimizePreviewInput, type OptimizeTarget,
 } from "./optimize.ts";
-import { DEFAULT_STORE_MAX_ENTRIES, type JsonStore, withFileLock } from "./store.ts";
+import { DEFAULT_STORE_MAX_ENTRIES, type JsonStore, StoreConflictError, withFileLock } from "./store.ts";
 
 export interface MemoryOptimizerOptions {
 	stores: Record<OptimizeTarget, JsonStore<MemoryEntry>>;
@@ -23,7 +23,7 @@ export interface MemoryOptimizerOptions {
 interface StagedPlan { plan: OptimizePlan; next: MemoryEntry[] }
 
 function failure(error: unknown): OptimizeFailure {
-	return { ok: false, reason: error instanceof Error ? error.message : "memory optimizer storage failure" };
+	return { ok: false, reason: error instanceof Error ? error.message : "memory optimizer storage failure", ...(error instanceof StoreConflictError ? { conflict: true as const } : {}) };
 }
 
 export class MemoryOptimizer {
@@ -66,6 +66,14 @@ export class MemoryOptimizer {
 		} catch (error) { return failure(error); }
 	}
 
+	/** The automatic pass for the records just saved, decided on one strict snapshot whose fingerprint preview and apply recheck. */
+	async inspectRestated(target: AutoOptimizeTarget, savedIds: readonly string[]): Promise<({ ok: true; fingerprint: string } & AutoPass) | OptimizeFailure> {
+		try {
+			const snapshot = await this.options.stores[target].inspectStrict();
+			return { ok: true, fingerprint: snapshot.fingerprint, ...restatedOperations(snapshot.store.entries, target, this.options.persona, this.now(), savedIds) };
+		} catch (error) { return failure(error); }
+	}
+
 	async preview(input: OptimizePreviewInput): Promise<OptimizePlan | OptimizeFailure> {
 		const generation = this.generation;
 		const target = input.target ?? "project";
@@ -73,7 +81,7 @@ export class MemoryOptimizer {
 		try {
 			const snapshot = await this.options.stores[target].inspectStrict();
 			if (this.generation !== generation) return { ok: false, reason: "memory owner changed; preview invalidated before staging" };
-			if (snapshot.fingerprint !== input.fingerprint) return { ok: false, reason: "memory store changed since inspection; inspect again" };
+			if (snapshot.fingerprint !== input.fingerprint) return { ok: false, reason: "memory store changed since inspection; inspect again", conflict: true };
 			const now = this.now();
 			const result = planConsolidation(snapshot.store.entries, input.operations, target, this.options.persona, now);
 			if (!result.ok) return result;
@@ -96,8 +104,8 @@ export class MemoryOptimizer {
 		this.expirePlans();
 		const staged = this.plans.get(planId);
 		if (!staged) return { ok: false, reason: "plan not found or expired; inspect and stage again" };
+		let receiptId: string | undefined;
 		try {
-			let receiptId: string | undefined;
 			let warning: string | undefined;
 			const commit = async () => {
 				const assertCurrent = () => {
@@ -118,7 +126,14 @@ export class MemoryOptimizer {
 			};
 			if (this.options.mutationLock) await withFileLock(this.options.mutationLock, commit); else await commit();
 			return { ok: true, planId, target: staged.plan.target, changed: staged.plan.changes.length, beforeCount: staged.plan.beforeCount, afterCount: staged.plan.afterCount, ...(receiptId ? { receiptId } : {}), ...(warning ? { warning } : {}) };
-		} catch (error) { return failure(error); }
+		} catch (error) {
+			const failed = failure(error);
+			const id = receiptId;
+			if (failed.conflict || !id) return failed;
+			// A receipt the commit did not settle means the write may have landed; an unreadable history cannot show otherwise.
+			const prepared = await this.historyStore(staged.plan.target).read().then((receipts) => receipts.some((receipt) => receipt.receiptId === id && receipt.state === "prepared"), () => true);
+			return prepared ? { ...failed, uncertain: { receiptId: id } } : failed;
+		}
 	}
 
 	async history(target: OptimizeTarget = "project", max = 20): Promise<OptimizeHistory | OptimizeFailure> {

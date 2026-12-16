@@ -28,7 +28,7 @@ test("session injection ranks the current task and shares a bounded token estima
 	assert.equal((block.match(/<\/session-notes>/g) ?? []).length, 1);
 });
 
-test("old session objectives cannot crowd out a current task match, and omission counts include filtered notes", () => {
+test("old session objectives cannot crowd out a current task match, and older notes fill the rest of the budget by recency", () => {
 	const f = fixture();
 	for (let i = 0; i < 5; i++) f.notes.remember(f.ctx, { kind: "objective", text: `Former goal ${i} ${"other ".repeat(24)}` });
 	f.notes.remember(f.ctx, { kind: "note", text: "Saffron rollbacks retain the handle." });
@@ -36,8 +36,11 @@ test("old session objectives cannot crowd out a current task match, and omission
 	const block = f.notes.injection(f.ctx, { query: "saffron", maxTokens: 300 });
 	assert.match(block, /Saffron/);
 	assert.match(block, /Newest checkpoint/);
-	assert.doesNotMatch(block, /Former goal/);
-	assert.match(block, /5 more notes omitted/);
+	const shown = (block.match(/"id":"session:/g) ?? []).length;
+	assert.ok(shown > 2 && shown < 7, "the match and the newest note come first, older notes take what is left of the budget");
+	assert.match(block, /Former goal 4/, "unmatched notes are listed newest first, not filtered");
+	assert.ok(!block.includes("Former goal 0"), "the budget still bounds the block");
+	assert.match(block, new RegExp(`${7 - shown} more notes omitted`));
 	assert.equal(f.notes.recall(f.ctx, { query: "Former goal", max: 8 }).hits.length, 5);
 });
 
@@ -190,7 +193,10 @@ test("active note and lifetime event quotas refuse growth without evicting exist
 	for (let i = 0; i < MAX_SESSION_NOTES; i++) assert.ok(f.notes.remember(f.ctx, { kind: "note", text: `bounded note ${i}` }).ok);
 	const repeated = f.notes.remember(f.ctx, { kind: "note", text: "bounded note 0" }, { reuseIdentical: true });
 	assert.ok(repeated.ok && !repeated.created, "an existing capture can still be acknowledged at quota");
-	assert.ok(!f.notes.remember(f.ctx, { kind: "note", text: "bounded note 0", source: "other" }, { reuseIdentical: true }).ok);
+	const otherSource = f.notes.remember(f.ctx, { kind: "note", text: "bounded note 0", source: "other" }, { reuseIdentical: true });
+	assert.ok(otherSource.ok && !otherSource.created && otherSource.entry.id === repeated.entry.id, "the same kind and text is reused at quota whatever its source");
+	assert.ok(!f.notes.remember(f.ctx, { kind: "gotcha", text: "bounded note 0" }, { reuseIdentical: true }).ok, "another kind at quota is refused");
+	assert.ok(!f.notes.remember(f.ctx, { kind: "note", text: "bounded note 0 plus" }, { reuseIdentical: true }).ok, "another text at quota is refused");
 	assert.equal(f.notes.remember(f.ctx, { kind: "note", text: "over quota" }).ok, false);
 	assert.equal(f.notes.snapshot(f.ctx).notes.length, MAX_SESSION_NOTES);
 	assert.ok(f.notes.forget(f.ctx, repeated.entry.id).ok);
@@ -215,7 +221,7 @@ test("session injection is bounded and cannot be closed by stored markup", () =>
 	assert.match(injected, /more notes omitted/);
 });
 
-test("standing session rules stay in context for any request; a past goal stands in only when nothing matches", () => {
+test("session notes: a request never changes what fits; standing rules are pinned, then matches, then the rest by recency", () => {
 	const f = fixture();
 	const save = (kind: "preference" | "invariant" | "convention" | "objective" | "note" | "gotcha", text: string) => assert.ok(f.notes.remember(f.ctx, { kind, text }).ok);
 	save("objective", "Port the exporter to streaming writes.");
@@ -225,24 +231,47 @@ test("standing session rules stay in context for any request; a past goal stands
 	save("gotcha", "The saffron fixture needs a UTC clock.");
 	save("note", "Layout sketches live in the drawing folder.");
 	save("note", "Latest checkpoint: parser green.");
-	const live = (query: string, fallbackQuery?: string) => f.notes.injection(f.ctx, { query, ...(fallbackQuery === undefined ? {} : { fallbackQuery }) });
-	for (const query of ["write a haiku about autumn", "now fix the saffron fixture", "ok", "продолжай", ""]) {
-		const block = live(query);
-		for (const rule of ["Rispondi sempre in italiano", "Never touch the vendor directory", "Use pnpm, not npm", "Latest checkpoint"]) assert.ok(block.includes(rule), `${rule} for ${query}`);
-		assert.ok(!block.includes("Layout sketches"), "an ordinary note still needs its subject");
+	const live = (query: string, fallbackQuery?: string, maxTokens?: number) => f.notes.injection(f.ctx, { query, ...(fallbackQuery === undefined ? {} : { fallbackQuery }), ...(maxTokens === undefined ? {} : { maxTokens }) });
+	// Every note fits: any request, in any language, renders the same bytes and lists every note in branch order.
+	const whole = f.notes.injection(f.ctx);
+	for (const query of ["write a haiku about autumn", "now fix the saffron fixture", "ok", "продолжай", "", "what should happen to the parser next"]) {
+		assert.equal(live(query), whole, query);
+		assert.equal(live(query, "now fix the saffron fixture"), whole, `${query} with a carried request`);
 	}
-	const terse = live("ok");
-	assert.match(terse, /Port the exporter/, "with nothing to match, the branch's latest goal is the task");
-	assert.ok(!terse.includes("saffron fixture"));
-	assert.match(terse, /2 more notes omitted/);
-	const topical = live("now fix the saffron fixture");
-	assert.match(topical, /saffron fixture needs a UTC clock/);
-	assert.ok(!topical.includes("Port the exporter"), "a request with its own subject does not drag the old goal along");
-	assert.equal(live("ok", "now fix the saffron fixture"), topical, "a terse turn keeps the last matching request's notes");
-	assert.equal(live("ok", "write a haiku"), terse, "a carried request that matches nothing changes nothing");
+	assert.match(whole, /Port the exporter[\s\S]+Rispondi[\s\S]+vendor[\s\S]+pnpm[\s\S]+saffron[\s\S]+Layout sketches[\s\S]+Latest checkpoint/, "branch order");
+	assert.match(whole, /0 more notes omitted/);
 	let matched = 0;
 	f.notes.injection(f.ctx, { query: "saffron", onTopical: () => { matched++; } });
 	f.notes.injection(f.ctx, { query: "ok", fallbackQuery: "saffron", onTopical: () => { matched++; } });
 	assert.equal(matched, 1, "only a request that matches by itself is carried forward");
-	assert.match(f.notes.injection(f.ctx), /Layout sketches/, "a preview without a query still lists every note");
+	// A budget that cannot hold every note: the three standing kinds are pinned whatever the request says.
+	const tight = Math.floor(estimateTokens(whole) * 0.72);
+	const rows = (block: string): string[] => (block.match(/"text":"[^"]*"/g) ?? []);
+	const standing = ["Rispondi sempre in italiano", "Never touch the vendor directory", "Use pnpm, not npm"];
+	for (const query of ["write a haiku about autumn", "ok", "продолжай", ""]) {
+		const block = live(query, undefined, tight);
+		for (const rule of standing) assert.ok(block.includes(rule), `${rule} for ${query}`);
+		assert.ok(rows(block).length < 7, "the budget still bounds the block");
+	}
+	// The match comes next, then the other notes newest first: the oldest note is the first to go.
+	const topical = live("now fix the saffron fixture", undefined, tight);
+	assert.match(topical, /saffron fixture needs a UTC clock/);
+	assert.ok(!topical.includes("Port the exporter") && !topical.includes("Layout sketches"), "unmatched notes take what the pinned and matching ones leave, newest first");
+	assert.equal(live("ok", "now fix the saffron fixture", tight), topical, "a bare continuation keeps the last matching request's order");
+	assert.notEqual(live("ok", "now fix the saffron fixture", tight), live("ok", undefined, tight));
+});
+
+test("five ordinary notes are listed for an unrelated request and for a bare continuation, with the standing rule pinned", () => {
+	const f = fixture();
+	for (const text of ["Alpha parser keeps a cursor.", "Beta lexer drops trivia.", "Gamma printer wraps at 100.", "Delta cache is per file.", "Epsilon watcher debounces saves."]) assert.ok(f.notes.remember(f.ctx, { kind: "note", text }).ok);
+	assert.ok(f.notes.remember(f.ctx, { kind: "invariant", text: "Never edit generated files." }).ok);
+	for (const [query, fallbackQuery] of [["write a haiku about autumn", undefined], ["continue", undefined], ["continue", "something unrelated"], ["", undefined]] as const) {
+		const block = f.notes.injection(f.ctx, { query, ...(fallbackQuery === undefined ? {} : { fallbackQuery }) });
+		for (const text of ["Alpha parser", "Beta lexer", "Gamma printer", "Delta cache", "Epsilon watcher", "Never edit generated files"]) assert.ok(block.includes(text), `${text} for ${query}`);
+		assert.match(block, /0 more notes omitted/);
+	}
+	// Under a budget for three notes the standing rule stays and the newest ordinary notes follow it.
+	const block = f.notes.injection(f.ctx, { query: "continue", maxTokens: 190 });
+	assert.ok(block.includes("Never edit generated files"));
+	assert.ok(block.includes("Epsilon watcher") && !block.includes("Alpha parser"), "newest first among the unmatched");
 });

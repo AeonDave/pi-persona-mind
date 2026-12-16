@@ -25,7 +25,7 @@ import { OptimizeHistoryStore, type OptimizeReceipt } from "./optimize-history.t
 import { samePersistedMemory, type OptimizeTarget } from "./optimize.ts";
 import {
 	type DurableScope, type MemoryDestination, type MemoryEntry, type MemoryInput, type MemoryKind,
-	clampRecallMax, isDurableScope, isExpired, isMemoryId, isSafeMemoryContent, makeMemory,
+	ageLabel, clampRecallMax, isDurableScope, isExpired, isMemoryId, isSafeMemoryContent, makeMemory,
 	memoryContentKey, memoryIdMatches, memoryWriteTarget, promoteToLong, pruneExpired, recall,
 	sameMemoryContent, supersedeTargets, upsertMemory, validateLongMemory, validateShortMemory,
 	MAX_MEMORY_DERIVED_IDS, MAX_MEMORY_ID_CHARS, MAX_MEMORY_SOURCE_CHARS, MAX_MEMORY_TAGS,
@@ -96,7 +96,8 @@ export interface AmbiguousMemory {
 	resolves: boolean;
 }
 
-export type RememberResult = { ok: true; entry: MemoryEntry; receiptId?: string; warning?: string } | { ok: false; reason: string };
+/** `created` is false when the save only renewed a record of the same content already in its tier. */
+type RememberResult = { ok: true; entry: MemoryEntry; created: boolean; receiptId?: string; warning?: string } | { ok: false; reason: string };
 export type BacklogAddResult = { ok: true; entry: BacklogEntry } | { ok: false; reason: string };
 export type BacklogSetResult = { ok: true; entry: BacklogEntry } | { ok: false; reason?: string };
 export type ForgetResult = { removed: number; reason?: "ambiguous_id"; candidates?: AmbiguousMemory[] };
@@ -306,13 +307,16 @@ export class MindService {
 			const result = await withFileLock(this.memoryMutationLock, async (): Promise<RememberResult> => {
 				this.assertMemoryOwner("remember");
 				if (entry.supersedes !== undefined) return this.rememberSuperseding(entry, target);
+				let created = false;
 				const updated = await store.update((es) => {
 					this.assertMemoryOwner("remember");
 					const commitTime = this.now();
 					if (isExpired(entry, commitTime)) throw new Error("the memory expired before commit; record the current fact again");
-					return upsertMemory(term === "short" ? pruneExpired(es, commitTime) : es, entry);
+					const live = term === "short" ? pruneExpired(es, commitTime) : es;
+					created = !live.some((candidate) => sameMemoryContent(candidate, entry));
+					return upsertMemory(live, entry);
 				});
-				return { ok: true, entry: updated.entries.find((candidate) => sameMemoryContent(candidate, entry)) ?? entry };
+				return { ok: true, entry: updated.entries.find((candidate) => sameMemoryContent(candidate, entry)) ?? entry, created };
 			});
 			if (result.ok && !this.ownerCurrent()) return { ok: false, reason: "memory owner changed while remember was running; the write may have committed in its original scope; inspect that scope before retrying" };
 			return result;
@@ -371,14 +375,17 @@ export class MindService {
 			return { ok: false, reason: `memory supersedes id is stored under ${holders.map((name) => address[name]).join(" and ")}, not under ${address[target]}; a save never deletes a fact in another tier. To replace it, save with that term and scope. To keep both, save without supersedes: where entries disagree, the model is told to prefer the newer one and the narrower scope` };
 		}
 		const retired = supersedeTargets(active, entry.supersedes!).targets.filter((candidate) => !sameMemoryContent(candidate, entry));
+		let created = false;
 		const mutate = (entries: MemoryEntry[]) => {
 			this.assertMemoryOwner("remember");
 			if (isExpired(entry, this.now())) throw new Error("the replacement expired before commit; record the current fact again");
-			return upsertMemory(target === "project" ? pruneExpired(entries, this.now()) : entries, entry);
+			const live = target === "project" ? pruneExpired(entries, this.now()) : entries;
+			created = !live.some((candidate) => sameMemoryContent(candidate, entry));
+			return upsertMemory(live, entry);
 		};
 		if (!retired.length) {
 			const updated = await store.compareAndUpdate(snapshot.fingerprint, mutate);
-			return { ok: true, entry: updated.entries.find((candidate) => sameMemoryContent(candidate, entry)) ?? entry };
+			return { ok: true, entry: updated.entries.find((candidate) => sameMemoryContent(candidate, entry)) ?? entry, created };
 		}
 		const next = mutate(snapshot.store.entries);
 		const after = next.find((candidate) => sameMemoryContent(candidate, entry))!;
@@ -392,12 +399,12 @@ export class MindService {
 			if (before.some((source) => isExpired(source, this.now()))) throw new Error("a superseded source expired before commit; record the current fact again");
 			if (isExpired(after, this.now())) throw new Error("the replacement expired before commit; record the current fact again");
 		});
-		return { ok: true, entry: updated.entries.find((candidate) => sameMemoryContent(candidate, entry))!, receiptId: receipt.receiptId,
+		return { ok: true, entry: updated.entries.find((candidate) => sameMemoryContent(candidate, entry))!, created, receiptId: receipt.receiptId,
 			...(updated.warning ? { warning: updated.warning } : {}) };
 	}
 
 	/** Preserve repository scope unless the caller explicitly selects a broader durable tier. */
-	async promote(id: string, target: DurableScope = "project"): Promise<{ ok: true; entry: MemoryEntry; ambiguousSupersedes?: string } | { ok: false; reason?: string }> {
+	async promote(id: string, target: DurableScope = "project"): Promise<{ ok: true; entry: MemoryEntry; created: boolean; ambiguousSupersedes?: string } | { ok: false; reason?: string }> {
 		if (!isDurableScope(target)) return { ok: false, reason: "unknown promotion scope" };
 		if (!this.ownerCurrent()) return { ok: false, reason: "memory owner is unavailable; promotion refused" };
 		try {
@@ -422,6 +429,7 @@ export class MindService {
 					globallyAmbiguous = supersedeTargets(visible, promoted.supersedes).ambiguous;
 				}
 				let unretired: string | undefined;
+				let created = false;
 				const updated = await destination.update((es) => {
 					this.assertMemoryOwner("promotion");
 					if (isExpired(found, this.now())) throw new Error("promotion source expired before commit");
@@ -430,6 +438,7 @@ export class MindService {
 					// "promoted" would believe the retirement happened. Re-derived per attempt: the store may
 					// replay this mutator after lock recovery, and only the committed attempt counts.
 					unretired = promoted.supersedes !== undefined && (globallyAmbiguous || supersedeTargets(es, promoted.supersedes).ambiguous) ? promoted.supersedes : undefined;
+					created = !es.some((candidate) => sameMemoryContent(candidate, promoted));
 					return upsertMemory(es, promoted, unretired === undefined);
 				});
 				const assertOwnerAfterWrite = () => {
@@ -441,7 +450,7 @@ export class MindService {
 				});
 				assertOwnerAfterWrite();
 				const entry = updated.entries.find((e) => sameMemoryContent(e, promoted)) ?? promoted;
-				return unretired === undefined ? ({ ok: true, entry } as const) : ({ ok: true, entry, ambiguousSupersedes: unretired } as const);
+				return unretired === undefined ? ({ ok: true, entry, created } as const) : ({ ok: true, entry, created, ambiguousSupersedes: unretired } as const);
 			});
 		} catch (err) {
 			return { ok: false, reason: storageFailure(err) };
@@ -477,12 +486,13 @@ export class MindService {
 		return this.visibleFacts(["shared", "persona"], "persona");
 	}
 
-	/** Discovery metadata follows each ranked slot and is never persisted. */
+	/** Discovery metadata (where the fact is stored, its coarse age) follows each ranked slot and is never persisted. */
 	async recall(query: string, term: MemoryReadScope, max: number) {
 		const facts = await this.visibleFacts(memoryTargets(term), "recent");
-		const all = recall(Array.from(facts.values(), (fact) => fact.entry), query, this.now(), { max: Number.MAX_SAFE_INTEGER });
+		const now = this.now();
+		const all = recall(Array.from(facts.values(), (fact) => fact.entry), query, now, { max: Number.MAX_SAFE_INTEGER });
 		const page = all.slice(0, clampRecallMax(max));
-		const locations = page.map((entry) => facts.get(memoryContentKey(entry))!.locations);
+		const locations = page.map((entry) => ({ ...facts.get(memoryContentKey(entry))!.locations, age: ageLabel(entry.recordedAt, now) }));
 		let withheldUnsafe = 0;
 		const hits = page.map((entry) => {
 			const guarded = safePersistedText(entry.text);

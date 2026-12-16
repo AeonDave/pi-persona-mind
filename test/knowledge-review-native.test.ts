@@ -30,7 +30,7 @@ test("native evidence review stages, refuses changed files, then applies and sup
 		const ctx = { cwd: root, sessionManager: manager, mode: "tui", hasUI: true, model: { provider: "offline", id: "review" }, isProjectTrusted: () => true, isIdle: () => true, hasPendingMessages: () => false,
 			ui: { input: async () => "package.json", confirm: async () => true, notify: (text: string) => notices.push(text) } } as unknown as ExtensionContext;
 		const review = createKnowledgeReview({ captureOwner: () => () => true, mind: () => mind,
-			reserve: () => ({ current: () => true, launched() {}, settled() {}, release() {} }),
+			reserve: () => ({ current: () => true, release() {} }),
 			appendResult: (_ctx, title, body) => { manager.appendCustomEntry("review-test", { title, body }); },
 			launch: (_ctx, task) => {
 				const data = JSON.parse(task.split("<quoted-review-data>")[1]!.split("</quoted-review-data>")[0]!) as { memories: { id: string }[]; evidence: { id: string; kind: string; text: string }[] };

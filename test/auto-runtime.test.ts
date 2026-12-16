@@ -1,13 +1,13 @@
-/** Actual Pi lifecycle/tool pipeline; only the worker transport is an offline protocol fixture. */
+/** Actual Pi lifecycle/tool pipeline; only the worker transport is an offline protocol fixture. The automatic path must never reach it. */
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
-import type { ExtensionFactory, TurnEndEvent } from "@earendil-works/pi-coding-agent";
+import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import { MindService } from "../src/core/service.ts";
 import { resolveScope } from "../src/core/scope.ts";
 import type { MindWorkerResult } from "../src/extension/mind-worker.ts";
@@ -16,6 +16,8 @@ import { runtimeHarness } from "./setup/pi-runtime.ts";
 const entry = fileURLToPath(new URL("../src/index.ts", import.meta.url));
 const notes = ["Use concise release notes.", "Use concise release notes. Release notes include verified test results."];
 const replacement = "Use concise release notes. Release notes include verified test results.";
+const layout = "Release checklist:\n  - build the package\n  - tag the commit\n    npm run release -- --tag latest\nPublish only once the registry lists it.";
+const restatedLayout = "Release checklist:\n  - build the package\n  - tag the commit";
 type Harness = Awaited<ReturnType<typeof runtimeHarness>>;
 type Result = MindWorkerResult;
 
@@ -45,11 +47,6 @@ async function until(predicate: () => boolean, label: string): Promise<void> {
 function cards(h: Harness) {
 	return h.session.sessionManager.getEntries().filter((e) => e.type === "custom" && e.customType === "pi-persona-mind-result");
 }
-function usageMessage(input: number, output: number, cacheRead = 0) {
-	const message = fauxAssistantMessage("Acknowledged.");
-	message.usage = { ...message.usage, input, output, cacheRead, totalTokens: input + output + cacheRead };
-	return message;
-}
 async function seed(h: Harness) {
 	const scope = resolveScope(h.agentDir, h.cwd, { persona: null });
 	const mind = new MindService(scope);
@@ -57,66 +54,71 @@ async function seed(h: Harness) {
 	return scope;
 }
 
-test("native automatic optimization coalesces saves, preserves history and applies without another supervisor turn", { timeout: 20_000 }, async () => {
+test("native automatic consolidation drops a restated record with no worker, stores the kept bytes, and undo restores both", { timeout: 20_000 }, async () => {
 	const root = await mkdtemp(join(tmpdir(), "mind-auto-native-save-"));
 	let h: Harness | undefined;
 	const worker = workerFixture();
 	try {
 		h = await runtimeHarness(root, entry, [worker.factory]);
 		await h.bind();
-		// Lifecycle diagnostics share this UI channel but are not optimization toasts.
-		// Inject one explicitly so the assertion remains deterministic on fast hosts too.
+		// Lifecycle diagnostics share this UI channel but are not consolidation toasts.
 		h.ui.notify("[pi-persona-mind] memory injection exceeded 750ms and was skipped for this turn", "warning");
 		h.session.setActiveToolsByName(["memory"]);
+		const saves = [restatedLayout, layout];
 		h.faux.setResponses([
-			fauxAssistantMessage(notes.map((text) => fauxToolCall("memory", { action: "remember", term: "long", scope: "persona", kind: "convention", text })), { stopReason: "toolUse" }),
+			fauxAssistantMessage(saves.map((text) => fauxToolCall("memory", { action: "remember", term: "long", scope: "persona", kind: "convention", text })), { stopReason: "toolUse" }),
 			fauxAssistantMessage("Saved both verified facts."),
 		]);
 		await h.session.prompt("Save these verified release conventions.");
-		assert.equal(worker.requests.length, 0, "a running turn never starts maintenance");
-		await until(() => worker.requests.length === 1, "settled save triggers one worker");
 		const scope = resolveScope(h.agentDir, h.cwd, { persona: null });
 		const before = JSON.parse(await readFile(scope.paths.ltm, "utf8"));
-		assert.equal(before.entries.length, 2, "the worker cannot mutate stores");
-		const payload = JSON.parse(worker.requests[0]!.task.split("\n").at(-1)!);
-		assert.equal(payload.entries.length, 2);
-		assert.match(worker.requests[0]!.task, /Return exactly one JSON object/);
-		worker.requests[0]!.finish({ status: "done", ok: true, output: JSON.stringify({ operations: [{ sourceIds: payload.entries.map((e: { id: string }) => e.id), kind: "convention", text: replacement }] }), resultRef: "result:offline" });
-		await until(() => h!.notifications.includes("mind · persona · 1 replacement applied"), "automatic parent apply toast");
+		assert.equal(before.entries.length, 2, "a running turn never starts maintenance");
+		await until(() => h!.notifications.some((message) => /^mind · persona · 1 restated record dropped · undo: \/mind optimize undo \S+ persona$/.test(message)), "automatic pass toast");
 		const after = JSON.parse(await readFile(scope.paths.ltm, "utf8"));
 		assert.equal(after.entries.length, 1);
-		assert.equal(after.entries[0].text, replacement);
-		assert.deepEqual(after.entries[0].derivedFrom, [before.entries.find((e: { text: string }) => e.text === notes[0]).id], "the kept wording keeps its id; the absorbed record is its lineage");
+		assert.equal(after.entries[0].text, layout, "the kept record's layout survives byte for byte");
+		const droppedId = before.entries.find((e: { text: string }) => e.text === restatedLayout).id;
+		assert.deepEqual(after.entries[0].derivedFrom, [droppedId], "the dropped record is the kept one's lineage");
+		assert.equal(worker.requests.length, 0, "no Mind worker is launched on the automatic path");
 		const entries = h.session.sessionManager.getEntries();
 		const audit = entries.filter((e) => e.type === "custom" && e.customType === "pi-persona-mind-auto-proposal");
-		assert.equal(audit.length, 1, "the complete proposal remains in a separate durable audit entry");
+		assert.equal(audit.length, 1, "the plan's ids and counts stay in a separate durable audit entry");
 		assert.equal(h.session.extensionRunner!.getEntryRenderer("pi-persona-mind-auto-proposal"), undefined, "Pi has no renderer for the audit entry");
+		const auditText = JSON.stringify(audit);
+		assert.match(auditText, /keep [a-f0-9]+[^;]*; drop [a-f0-9]+/, "the audit names the kept and the dropped id");
+		assert.match(auditText, /No model/);
+		assert.ok(auditText.length < 2_048, "the audit entry is small");
+		assert.doesNotMatch(auditText, /build the package|Publish only once/, "the audit holds no record text; the receipt keeps the before-images");
 		assert.equal(cards(h).length, 0, "automatic success adds no transcript result card");
-		assert.ok(notes.every((text) => JSON.stringify(audit).includes(text)), "full source evidence survives replacement");
-		assert.match(JSON.stringify(audit), /result:offline/, "the proposal preserves the worker result reference");
 		const history = await new MindService(scope).createOptimizer().history("persona");
-		assert.equal(history.ok, true);
-		if (history.ok) assert.equal(history.receipts.filter((receipt) => receipt.state === "applied").length, 1, "one durable applied receipt remains available for history and undo");
-		assert.deepEqual(h.notifications.filter((message) => message.startsWith("mind · ")), ["mind · persona · 1 replacement applied"], "automatic success has exactly one optimization toast, with no duplicate, attention or update toast");
+		assert.ok(history.ok);
+		const applied = history.receipts.filter((receipt) => receipt.state === "applied");
+		assert.equal(applied.length, 1, "one durable applied receipt remains available for history and undo");
+		assert.equal(h.notifications.filter((message) => message.startsWith("mind · ")).length, 1, "exactly one toast: no duplicate, no attention");
 		assert.equal(h.faux.state.callCount, 2, "maintenance never wakes the main model");
+		await h.session.prompt(`/mind optimize undo ${applied[0]!.receiptId} persona`);
+		const restored = JSON.parse(await readFile(scope.paths.ltm, "utf8"));
+		assert.deepEqual(restored.entries.slice().sort((a: { id: string }, b: { id: string }) => a.id.localeCompare(b.id)), before.entries.slice().sort((a: { id: string }, b: { id: string }) => a.id.localeCompare(b.id)), "undo restores both originals exactly");
+		assert.equal(h.faux.state.callCount, 2);
 	} finally { await h?.dispose(); await rm(root, { recursive: true, force: true }); }
 });
 
-test("automatic worker failure produces one visible attention result and warning", { timeout: 20_000 }, async () => {
+test("native automatic consolidation reports an apply failure as one attention card and a warning, with no worker", { timeout: 20_000 }, async () => {
 	const root = await mkdtemp(join(tmpdir(), "mind-auto-native-warning-"));
 	let h: Harness | undefined;
 	const worker = workerFixture();
 	try {
 		h = await runtimeHarness(root, entry, [worker.factory]); await h.bind();
+		const scope = resolveScope(h.agentDir, h.cwd, { persona: null });
+		await writeFile(`${scope.paths.ltm}.optimize-history.json`, "{ not json");
 		h.session.setActiveToolsByName(["memory"]);
 		h.faux.setResponses([fauxAssistantMessage(notes.map((text) => fauxToolCall("memory", { action: "remember", term: "long", scope: "persona", kind: "convention", text })), { stopReason: "toolUse" }), fauxAssistantMessage("Saved.")]);
 		await h.session.prompt("Save these verified conventions.");
-		await until(() => worker.requests.length === 1, "automatic worker starts");
-		worker.requests[0]!.finish({ status: "failed", ok: false, output: "", error: "offline failure" });
 		await until(() => cards(h!).length === 1, "failure report");
-		assert.match(JSON.stringify(cards(h)), /worker failed; memory unchanged/);
 		assert.match(JSON.stringify(cards(h)), /"attention":true/);
-		assert.ok(h.notifications.some((message) => message.includes("review needs attention")));
+		assert.ok(h.notifications.some((message) => message === "mind · persona consolidation needs attention"));
+		assert.equal(JSON.parse(await readFile(scope.paths.ltm, "utf8")).entries.length, 2, "nothing was dropped");
+		assert.equal(worker.requests.length, 0);
 	} finally { await h?.dispose(); await rm(root, { recursive: true, force: true }); }
 });
 
@@ -231,85 +233,29 @@ test("native bare optimize skips empty project tiers, reviews seeded persona mem
 	}
 });
 
-test("native optimizer requires one million main input tokens and a dirty store, then foreground input cancels its worker", { timeout: 20_000 }, async () => {
-	const root = await mkdtemp(join(tmpdir(), "mind-auto-native-tokens-"));
+test("native saves arm the pass only when they create a record: an exact re-record arms nothing, a new restating record is consolidated", { timeout: 20_000 }, async () => {
+	const root = await mkdtemp(join(tmpdir(), "mind-auto-native-created-"));
 	let h: Harness | undefined;
 	const worker = workerFixture();
-	const boundaries: TurnEndEvent[] = [];
-	const observe: ExtensionFactory = (pi) => { pi.on("turn_end", (event) => { boundaries.push(event); }); };
-	const realDateNow = Date.now;
-	let clockOffset = 0;
 	try {
-		Date.now = () => realDateNow() + clockOffset;
-		h = await runtimeHarness(root, entry, [worker.factory, observe]);
+		h = await runtimeHarness(root, entry, [worker.factory]);
 		await h.bind();
+		const scope = await seed(h);
 		h.session.setActiveToolsByName(["memory"]);
-		h.faux.setResponses([
-			fauxAssistantMessage([
-				fauxToolCall("memory", { action: "remember", term: "long", scope: "persona", kind: "convention", text: "The first optimizer batch keeps verified release evidence." }),
-				fauxToolCall("memory", { action: "remember", term: "long", scope: "persona", kind: "convention", text: "The first optimizer batch keeps verified release evidence. Release evidence remains scoped to this persona." }),
-			], { stopReason: "toolUse" }),
-			fauxAssistantMessage("Saved both verified facts."),
-		]);
-		await h.session.prompt("Save these verified release conventions.");
-		// Foreground diagnostics can appear before the optimizer starts under load.
-		h.ui.notify("[pi-persona-mind] memory injection exceeded 750ms and was skipped for this turn", "warning");
-		const foregroundNotifications = [...h.notifications];
-		await until(() => worker.requests.length === 1, "the first dirty batch bypasses the token floor");
-		worker.requests[0]!.finish({ status: "done", ok: true, output: JSON.stringify({ operations: [] }), resultRef: "result:first" });
-		await until(() => h!.session.sessionManager.getEntries().some((e) => e.type === "custom" && e.customType === "pi-persona-mind-auto-attempt" && (e.data as { state?: string }).state === "settled"), "first review receipt settles");
-		assert.equal(cards(h).length, 0, "automatic no-op produces no visible entry");
-		assert.deepEqual(h.notifications, foregroundNotifications, "automatic no-op adds no toast after the foreground turn");
-
-		// Move beyond the safety cooldown without waiting five minutes in real time. The later
-		// review still needs dirty memory and one million main input tokens.
-		clockOffset = 5 * 60_000 + 1;
-		const scope = resolveScope(h.agentDir, h.cwd, { persona: null });
-		const start = boundaries.length;
-		h.faux.setResponses([
-			fauxAssistantMessage(fauxToolCall("memory", { action: "remember", term: "long", scope: "persona", kind: "convention", text: "A second fact waits for the main input budget." }), { stopReason: "toolUse" }),
-			fauxAssistantMessage("Saved the additional fact."),
-		]);
-		await h.session.prompt("Save one more verified convention.");
-		assert.equal(worker.requests.length, 1, "a new dirty record alone cannot start another review");
-		const before = await readFile(scope.paths.ltm, "utf8");
-		const countedInput = boundaries.slice(start).reduce((total, event) => event.message.role === "assistant" ? total + event.message.usage.input : total, 0);
-		assert.ok(countedInput < 999_999, "the ordinary memory-save turn stays below the floor");
-		const base = boundaries.at(-1)!;
-		const to999999: TurnEndEvent = { ...base, messageEntryId: "accounting-fixture-999999", message: usageMessage(999_999 - countedInput, 500_000, 600_000) };
-		await h.session.extensionRunner!.emitBoundary(to999999, () => to999999.context);
-		await h.session.extensionRunner!.emitBoundary(to999999, () => to999999.context);
-		await h.session.extensionRunner!.emit({ type: "agent_settled", aborted: false });
-		assert.equal(worker.requests.length, 1, "output, cache reads and a duplicate event do not reach the input floor");
-		const finalInput: TurnEndEvent = { ...to999999, messageEntryId: "accounting-fixture-1000000", message: usageMessage(1, 0, 600_000) };
-		await h.session.extensionRunner!.emitBoundary(finalInput, () => finalInput.context);
-		await h.session.extensionRunner!.emit({ type: "agent_settled", aborted: false });
-		await until(() => worker.requests.length === 2, "one million main input tokens plus dirty memory and cooldown admit the review");
-		h.faux.setResponses([usageMessage(0, 0)]);
-		await h.session.prompt("Resume foreground work.");
-		assert.equal(worker.cancellations(), 1, "new input cancels the active Mind worker");
-		assert.equal(await readFile(scope.paths.ltm, "utf8"), before, "a cancelled proposal cannot replace memory");
-		assert.doesNotMatch(JSON.stringify(cards(h)), /Mind automatic proposal/);
-	} finally { Date.now = realDateNow; await h?.dispose(); await rm(root, { recursive: true, force: true }); }
-});
-
-test("native reactivation retains explicit launch accounting without restoring a cancelled manual retry", { timeout: 20_000 }, async () => {
-	const root = await mkdtemp(join(tmpdir(), "mind-explicit-restore-"));
-	let h: Harness | undefined;
-	const worker = workerFixture();
-	try {
-		h = await runtimeHarness(root, entry, [worker.factory]); await h.bind(); await seed(h);
-		await h.session.prompt("/mind optimize persona");
-		await until(() => worker.requests.length === 1, "explicit worker starts");
-		h.faux.setResponses([usageMessage(0, 0)]);
-		await h.session.prompt("Continue foreground work.");
-		assert.equal(worker.cancellations(), 1);
-		await h.bind();
+		const save = (text: string) => fauxToolCall("memory", { action: "remember", term: "long", scope: "persona", kind: "convention", text });
+		h.faux.setResponses([fauxAssistantMessage([save(notes[1]!)], { stopReason: "toolUse" }), fauxAssistantMessage("Saved again.")]);
+		await h.session.prompt("Save this verified convention once more.");
 		await h.session.prompt("/mind optimize auto status");
-		const status = JSON.stringify(cards(h).at(-1));
-		assert.match(status, /no dirty memory; new memory is required/, "the persisted manual launch consumed the first-attempt allowance");
-		assert.match(status, /0\/1,000,000 main input tokens since last attempt/);
-		assert.doesNotMatch(status, /interrupted review pending|first review waits/);
-		assert.equal(worker.requests.length, 1, "reactivation does not turn explicit cancellation into automatic work");
+		const status = JSON.stringify(cards(h));
+		assert.match(status, /automatic pass: no model/, "the card carries the scheduler status");
+		assert.doesNotMatch(status, /waiting for the automatic pass/, "a renewal arms nothing");
+		assert.equal(JSON.parse(await readFile(scope.paths.ltm, "utf8")).entries.length, 2, "the older pair is left alone: no new record was created");
+		const newer = `${notes[1]!} Reviews are by two people.`;
+		h.faux.setResponses([fauxAssistantMessage([save(newer)], { stopReason: "toolUse" }), fauxAssistantMessage("Saved.")]);
+		await h.session.prompt("Save this new convention.");
+		await until(() => h!.notifications.some((message) => /^mind · persona · 2 restated records dropped · undo: \/mind optimize undo \S+ persona$/.test(message)), "the created record is consolidated");
+		const after = JSON.parse(await readFile(scope.paths.ltm, "utf8"));
+		assert.deepEqual(after.entries.map((e: { text: string }) => e.text), [newer]);
+		assert.equal(worker.requests.length, 0);
 	} finally { await h?.dispose(); await rm(root, { recursive: true, force: true }); }
 });

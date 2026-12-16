@@ -8,7 +8,8 @@ import { test } from "node:test";
 import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import { MindService } from "../src/core/service.ts";
 import { createExtension } from "../src/index.ts";
-import { AUTO_COOLDOWN_MS, AUTO_IDLE_MS, AutoOptimizeScheduler } from "../src/extension/auto-optimize.ts";
+import { AUTO_IDLE_MS, AutoOptimizeScheduler } from "../src/extension/auto-optimize.ts";
+import { MemoryOptimizer } from "../src/core/optimize-service.ts";
 import { OptimizeHistoryStore } from "../src/core/optimize-history.ts";
 import { resolveScope } from "../src/core/scope.ts";
 import type { MindWorkerResult } from "../src/extension/mind-worker.ts";
@@ -76,23 +77,20 @@ for (const lifecycle of ["persona", "shutdown"] as const) for (const outcome of 
 	});
 }
 
-for (const automatic of [false, true]) test(`native branch navigation cancels held ${automatic ? "automatic" : "explicit"} consolidation in the same session`, { timeout: 20_000 }, async (t) => {
+test("native branch navigation cancels a held explicit consolidation in the same session", { timeout: 20_000 }, async (t) => {
 	const root = await mkdtemp(join(tmpdir(), "mind-branch-lifecycle-"));
-	const admitted = deferred<string>(), retry = deferred<string>();
-	const completion = deferred<MindWorkerResult>(), retryCompletion = deferred<MindWorkerResult>();
+	const admitted = deferred<string>();
+	const completion = deferred<MindWorkerResult>();
 	let cancellations = 0, requests = 0;
 	let scheduler!: AutoOptimizeScheduler;
 	const activate = AutoOptimizeScheduler.prototype.activate;
 	t.mock.method(AutoOptimizeScheduler.prototype, "activate", function(this: AutoOptimizeScheduler, ...args: Parameters<typeof activate>) { scheduler = this; return activate.apply(this, args); });
-	const realNow = Date.now;
-	let clockOffset = 0;
-	Date.now = () => realNow() + clockOffset;
 	const worker: ExtensionFactory = (pi) => {
 		pi.events.on("pi-persona:mind-worker:v1", (raw: unknown) => {
 			const request = raw as { task: string; respond(value: unknown): void };
 			requests++;
-			request.respond({ ok: true, runId: `held-consolidation-${requests}`, model: "offline/current", thinking: "off", completion: requests === 1 ? completion.promise : retryCompletion.promise, cancel: () => { cancellations++; } });
-			(requests === 1 ? admitted : retry).resolve(request.task);
+			request.respond({ ok: true, runId: `held-consolidation-${requests}`, model: "offline/current", thinking: "off", completion: completion.promise, cancel: () => { cancellations++; } });
+			admitted.resolve(request.task);
 		});
 	};
 	const h = await runtimeHarness(root, (pi) => createExtension(pi), [worker]);
@@ -106,16 +104,7 @@ for (const automatic of [false, true]) test(`native branch navigation cancels he
 		const destination = manager.appendCustomEntry("branch-destination", {});
 		manager.appendCustomEntry("branch-origin", {});
 		const id = manager.getSessionId(), file = manager.getSessionFile();
-		if (automatic) {
-			// The scheduler's idle timer is intentionally unref'd; a pending admission promise
-			// alone cannot keep Node 22 alive. Advance that timer, then join actual worker events.
-			t.mock.timers.enable({ apis: ["setTimeout"] });
-			// Use the actual tool-result and settled hooks without spending main-model tokens.
-			await h.session.extensionRunner!.emitToolResult({ type: "tool_result", toolName: "memory", toolCallId: "save", input: { action: "remember", term: "long", scope: "persona" }, content: [], details: { ok: true }, isError: false });
-			await h.session.extensionRunner!.emit({ type: "agent_settled", aborted: false });
-			assert.equal(requests, 0, "automatic admission waits for the idle window");
-			t.mock.timers.tick(AUTO_IDLE_MS);
-		} else await h.session.prompt("/mind optimize persona");
+		await h.session.prompt("/mind optimize persona");
 		const task = await admitted.promise;
 		const payload = JSON.parse(task.split("\n").at(-1)!) as { entries: { id: string }[] };
 		const reports = manager.getEntries().length, notifications = h.notifications.length;
@@ -130,27 +119,64 @@ for (const automatic of [false, true]) test(`native branch navigation cancels he
 		// Join the old task BEFORE shutdown; shutdown must not mask a branch invalidation failure.
 		await scheduler.join();
 		assert.equal(await readFile(scope.paths.ltm, "utf8"), before);
-		assert.equal(manager.getEntries().length, reports, "no late audit/result/attempt is appended on the destination branch");
+		assert.equal(manager.getEntries().length, reports, "no late audit or result is appended on the destination branch");
 		assert.equal(h.notifications.length, notifications, "no stale report/toast");
-		clockOffset = AUTO_COOLDOWN_MS + 1;
 		await h.session.extensionRunner!.emit({ type: "agent_settled", aborted: false });
-		if (automatic) {
-			assert.equal(requests, 1, "retry also waits for the idle window after cooldown");
-			t.mock.timers.tick(AUTO_IDLE_MS);
-			const freshTask = await retry.promise;
-			assert.equal(requests, 2, "documented settled+cooldown retry starts a NEW worker");
-			assert.equal(await readFile(scope.paths.ltm, "utf8"), before, "old proposal was not resurrected by retry admission");
-			assert.match(freshTask, /read-only memory-consolidation reviewer/);
-			retryCompletion.resolve({ ok: true, status: "done", output: '{"operations":[]}' });
-			await scheduler.join();
-			assert.equal(await readFile(scope.paths.ltm, "utf8"), before, "fresh reviewed no-op, not old replacement, decides the retry outcome");
-		} else {
-			assert.equal(requests, 1);
-			assert.doesNotMatch(scheduler.status(), /interrupted review pending/);
-		}
+		assert.equal(requests, 1, "a settled turn after an explicit review starts no automatic worker");
 	} finally {
-		completion.resolve({ ok: false, status: "stopped", output: "" }); retryCompletion.resolve({ ok: false, status: "stopped", output: "" });
-		await h.dispose(); Date.now = realNow; t.mock.timers.reset(); t.mock.restoreAll(); await rm(root, { recursive: true, force: true });
+		completion.resolve({ ok: false, status: "stopped", output: "" });
+		await h.dispose(); t.mock.restoreAll(); await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("native branch navigation stops a held automatic pass in the same session, and a later settled turn consolidates", { timeout: 20_000 }, async (t) => {
+	const root = await mkdtemp(join(tmpdir(), "mind-branch-lifecycle-"));
+	const reached = deferred<void>(), gate = deferred<void>();
+	let requests = 0, held = false;
+	let scheduler!: AutoOptimizeScheduler;
+	const activate = AutoOptimizeScheduler.prototype.activate;
+	t.mock.method(AutoOptimizeScheduler.prototype, "activate", function(this: AutoOptimizeScheduler, ...args: Parameters<typeof activate>) { scheduler = this; return activate.apply(this, args); });
+	const preview = MemoryOptimizer.prototype.preview;
+	t.mock.method(MemoryOptimizer.prototype, "preview", async function(this: MemoryOptimizer, ...args: Parameters<typeof preview>) {
+		const plan = await preview.apply(this, args);
+		if (!held) { held = true; reached.resolve(); await gate.promise; }
+		return plan;
+	});
+	const worker: ExtensionFactory = (pi) => { pi.events.on("pi-persona:mind-worker:v1", () => { requests++; }); };
+	const h = await runtimeHarness(root, (pi) => createExtension(pi), [worker]);
+	try {
+		await h.bind();
+		const manager = h.session.sessionManager;
+		const scope = resolveScope(h.agentDir, h.cwd, { persona: null });
+		const mind = new MindService(scope);
+		for (const text of ["Keep release evidence concise.", "Keep release evidence concise. Release evidence includes exact test exits."]) await mind.remember({ term: "long", scope: "persona", kind: "convention", text });
+		const before = await readFile(scope.paths.ltm, "utf8");
+		const destination = manager.appendCustomEntry("branch-destination", {});
+		manager.appendCustomEntry("branch-origin", {});
+		// The scheduler's idle timer is intentionally unref'd; advance it by hand.
+		t.mock.timers.enable({ apis: ["setTimeout"] });
+		// Use the actual tool-result and settled hooks without spending main-model tokens.
+		const newest = (JSON.parse(before).entries as { id: string; text: string }[]).reduce((a, b) => (b.text.length > a.text.length ? b : a));
+		await h.session.extensionRunner!.emitToolResult({ type: "tool_result", toolName: "memory", toolCallId: "save", input: { action: "remember", term: "long", scope: "persona" }, content: [], details: { ok: true, created: true, id: newest.id }, isError: false });
+		await h.session.extensionRunner!.emit({ type: "agent_settled", aborted: false });
+		t.mock.timers.tick(AUTO_IDLE_MS);
+		await reached.promise;
+		const reports = manager.getEntries().length, notifications = h.notifications.length;
+		const navigated = await h.session.navigateTree(destination);
+		assert.equal(navigated.cancelled, false);
+		gate.resolve();
+		await scheduler.join();
+		assert.equal(await readFile(scope.paths.ltm, "utf8"), before, "the stale pass applied nothing");
+		assert.equal(manager.getEntries().length, reports, "no late audit or result is appended on the destination branch");
+		assert.equal(h.notifications.length, notifications, "no stale report/toast");
+		await h.session.extensionRunner!.emit({ type: "agent_settled", aborted: false });
+		t.mock.timers.tick(AUTO_IDLE_MS);
+		await scheduler.join();
+		assert.equal(JSON.parse(await readFile(scope.paths.ltm, "utf8")).entries.length, 1, "the interrupted tier was kept and the next settled turn consolidates it");
+		assert.equal(requests, 0, "no worker on the automatic path");
+	} finally {
+		gate.resolve();
+		await h.dispose(); t.mock.timers.reset(); t.mock.restoreAll(); await rm(root, { recursive: true, force: true });
 	}
 });
 

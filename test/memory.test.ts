@@ -182,30 +182,46 @@ test("recall ranks keyword matches first, then recency; empty query returns rece
 	assert.equal(recent[0]?.text, "another SMB detail", "recency first when no query");
 });
 
-test("ageLabel is a coarse, prompt-cache-stable label (sub-day → one bucket, then day+)", () => {
-	const rec = new Date(T0).toISOString();
-	// Sub-day collapses to a single stable bucket — no per-minute/hour churn.
-	assert.equal(ageLabel(rec, T0 + 30_000), "today");
-	assert.equal(ageLabel(rec, T0 + 5 * 60_000), "today");
-	assert.equal(ageLabel(rec, T0 + 3 * H), "today");
-	// Day granularity where recency is load-bearing, then weeks/months/years.
-	assert.equal(ageLabel(rec, T0 + 50 * H), "2d");
-	assert.equal(ageLabel(rec, T0 + 12 * 24 * H), "12d");
-	assert.equal(ageLabel(rec, T0 + 20 * 24 * H), "2w");
-	assert.equal(ageLabel(rec, T0 + 70 * 24 * H), "2mo");
-	assert.equal(ageLabel(rec, T0 + 400 * 24 * H), "1y");
+test("recall lists the newer of two equally scored facts first, even when the older has the higher-priority kind", () => {
+	const old = makeMemory({ term: "long", kind: "gotcha", text: "The gateway port is 8080" }, T0 - 60 * 24 * H);
+	const fresh = makeMemory({ term: "long", kind: "note", text: "The gateway port is 9090" }, T0 - H);
+	assert.deepEqual(recall([old, fresh], "gateway port", T0, { max: 5 }).map((entry) => entry.text), ["The gateway port is 9090", "The gateway port is 8080"]);
+	assert.deepEqual(recall([fresh, old], "gateway port", T0, { max: 5 }).map((entry) => entry.text), ["The gateway port is 9090", "The gateway port is 8080"], "the input order does not decide");
+});
+
+/** Ages count UTC calendar days, so the time of day a fact was recorded at never moves its label. */
+const LATE = Date.parse("2026-07-16T23:50:00.000Z");
+
+test("ageLabel counts UTC calendar days: a label changes at 00:00 UTC, however late in the day the fact was recorded", () => {
+	const rec = new Date(LATE).toISOString();
+	assert.equal(ageLabel(rec, LATE + 30_000), "today");
+	assert.equal(ageLabel(rec, LATE + 9 * 60_000), "today", "23:59 UTC");
+	assert.equal(ageLabel(rec, LATE + 10 * 60_000), "1d", "00:00 UTC, ten minutes after the write");
+	assert.equal(ageLabel(rec, LATE + 23 * H), "1d");
+	assert.equal(ageLabel(rec, LATE + 33 * H + 10 * 60_000), "2d");
+	assert.equal(ageLabel(rec, LATE + 12 * 24 * H), "12d");
+	assert.equal(ageLabel(rec, LATE + 20 * 24 * H), "2w");
+	assert.equal(ageLabel(rec, LATE + 70 * 24 * H), "2mo");
+	assert.equal(ageLabel(rec, LATE + 400 * 24 * H), "1y");
 	// A corrupt/unparseable timestamp must never render "NaN…".
 	assert.equal(ageLabel("not-a-date", T0), "?");
 	assert.equal(ageLabel("", T0), "?");
 });
 
-test("ageLabel is byte-stable across a session's turns (the prompt-cache guarantee)", () => {
+test("two facts recorded at different times of one UTC day change label at the same instant", () => {
+	const early = new Date("2026-07-16T00:05:00.000Z").toISOString();
+	const late = new Date(LATE).toISOString();
+	const before = Date.parse("2026-07-16T23:59:59.000Z");
+	const midnight = Date.parse("2026-07-17T00:00:00.000Z");
+	assert.deepEqual([ageLabel(early, before), ageLabel(late, before)], ["today", "today"]);
+	assert.deepEqual([ageLabel(early, midnight), ageLabel(late, midnight)], ["1d", "1d"]);
+});
+
+test("ageLabel is byte-stable within a UTC day (the prompt-cache guarantee)", () => {
 	const rec = new Date(T0).toISOString();
-	// Old rendering churned every minute ("29m"→"30m"…); now a whole day is one identical bucket.
-	const within = [29 * 60_000, 30 * 60_000, 55 * 60_000, 5 * H, 23 * H].map((d) => ageLabel(rec, T0 + d));
-	assert.deepEqual(within, ["today", "today", "today", "today", "today"]);
-	// Two nearby turns on a multi-day-old entry render identically (no sub-day drift).
-	assert.equal(ageLabel(rec, T0 + 3 * 24 * H + 60_000), ageLabel(rec, T0 + 3 * 24 * H + 40 * 60_000));
+	const within = [29 * 60_000, 30 * 60_000, 55 * 60_000, 5 * H, 23 * H, 24 * H - 1].map((d) => ageLabel(rec, T0 + d));
+	assert.deepEqual(within, ["today", "today", "today", "today", "today", "today"]);
+	assert.equal(ageLabel(rec, T0 + 3 * 24 * H + 60_000), ageLabel(rec, T0 + 3 * 24 * H + 23 * H));
 });
 
 test("validateMemory accepts a well-formed entry and rejects junk", () => {

@@ -8,7 +8,9 @@ import {
 export const OPTIMIZE_TARGETS = ["project", "project-long", "persona", "shared"] as const;
 export type OptimizeTarget = (typeof OPTIMIZE_TARGETS)[number];
 export interface OptimizeOperation { sourceIds: string[]; kind: MemoryKind; text: string; tags?: string[]; source?: string }
-export interface OptimizeFailure { ok: false; reason: string }
+/** `conflict`: the store changed since the plan's snapshot; nothing was written, and a fresh snapshot may succeed.
+ * `uncertain`: an apply failed after preparing its receipt, which stays prepared; the store may have changed, and undo with that receipt restores it. */
+export interface OptimizeFailure { ok: false; reason: string; conflict?: true; uncertain?: { receiptId: string } }
 export interface OptimizeCandidate { leftId: string; rightId: string; similarity: number; exact: boolean }
 export interface OptimizeInspection {
 	ok: true; target: OptimizeTarget; fingerprint: string; entries: MemoryEntry[];
@@ -100,16 +102,16 @@ export function planConsolidation(entries: readonly MemoryEntry[], operations: r
 		if (typeof operation.text !== "string" || !operation.text.trim() || operation.text.length > MAX_MEMORY_TEXT_CHARS) return { ok: false, reason: `replacement text must contain 1..${MAX_MEMORY_TEXT_CHARS} characters` };
 		if (operation.tags !== undefined && (!Array.isArray(operation.tags) || operation.tags.length > MAX_MEMORY_TAGS || operation.tags.some((tag: unknown) => typeof tag !== "string" || tag.length > MAX_MEMORY_TAG_CHARS))) return { ok: false, reason: "replacement tags exceed memory bounds" };
 		if (operation.source !== undefined && (typeof operation.source !== "string" || operation.source.length > MAX_MEMORY_SOURCE_CHARS)) return { ok: false, reason: "replacement source exceeds memory bounds" };
-		const tags = operation.tags ?? before.flatMap((entry) => entry.tags);
-		const after = makeMemory({ term: target === "project" ? "short" : "long", kind: operation.kind, text: operation.text, tags }, now);
-		if (after.tags.length > MAX_MEMORY_TAGS || after.tags.some((tag) => tag.length > MAX_MEMORY_TAG_CHARS)) return { ok: false, reason: "combined replacement tags exceed memory bounds; provide explicit tags or split the operation" };
-		const marker = before[0]!.persona;
-		if (marker !== undefined) after.persona = marker;
-		// A replacement that is the most recently stated source, unchanged, only drops the others:
-		// that record keeps its own dates, as if the older ones had been deleted.
+		// A replacement that is the most recently stated source, spacing aside, only drops the others:
+		// it stores that record's own text and keeps its own dates, as if the older ones had been deleted.
 		const wording = flatText(operation.text);
 		const latest = before.reduce((newest, entry) => Date.parse(entry.lastSeenAt) > Date.parse(newest.lastSeenAt) ? entry : newest);
 		const kept = before.length < 2 ? undefined : before.find((entry) => entry.lastSeenAt === latest.lastSeenAt && flatText(entry.text) === wording);
+		const tags = operation.tags ?? before.flatMap((entry) => entry.tags);
+		const after = makeMemory({ term: target === "project" ? "short" : "long", kind: operation.kind, text: kept?.text ?? operation.text, tags }, now);
+		if (after.tags.length > MAX_MEMORY_TAGS || after.tags.some((tag) => tag.length > MAX_MEMORY_TAG_CHARS)) return { ok: false, reason: "combined replacement tags exceed memory bounds; provide explicit tags or split the operation" };
+		const marker = before[0]!.persona;
+		if (marker !== undefined) after.persona = marker;
 		after.recordedAt = kept?.recordedAt ?? before.reduce((earliest, entry) => Date.parse(entry.recordedAt) < Date.parse(earliest) ? entry.recordedAt : earliest, before[0]!.recordedAt);
 		// Maintenance is not a new statement of the fact: keep its sources' latest one, so a merged
 		// old record does not pose as today's write in recency ordering or injection.
@@ -133,9 +135,14 @@ export function planConsolidation(entries: readonly MemoryEntry[], operations: r
 	const effectivelySelected = new Set(effectiveChanges.flatMap((change) => change.before));
 	const untouched = entries.filter((entry) => !effectivelySelected.has(entry));
 	const replacements = effectiveChanges.map((change) => change.after);
-	for (let i = 0; i < replacements.length; i++) {
-		const replacement = replacements[i]!;
-		if ([...untouched, ...replacements.slice(0, i)].some((entry) => entry.id === replacement.id || memoryContentKey(entry) === memoryContentKey(replacement))) return { ok: false, reason: "replacement collides with another fact; include its exact source or revise the proposal" };
+	// Each replacement against every untouched entry and the replacements before it, keyed once: linear in the store.
+	const ids = new Set(untouched.map((entry) => entry.id));
+	const keys = new Set(untouched.map(memoryContentKey));
+	for (const replacement of replacements) {
+		const key = memoryContentKey(replacement);
+		if (ids.has(replacement.id) || keys.has(key)) return { ok: false, reason: "replacement collides with another fact; include its exact source or revise the proposal" };
+		ids.add(replacement.id);
+		keys.add(key);
 	}
 	return { ok: true, changes: effectiveChanges, entries: [...untouched, ...replacements] };
 }

@@ -1,5 +1,4 @@
 /** Explicit evidence-grounded review. Proposals are data; only a separately approved CAS plan writes. */
-import { createHash } from "node:crypto";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { MindService } from "../core/service.ts";
 import type { MemoryOptimizer } from "../core/optimize-service.ts";
@@ -125,14 +124,11 @@ export function createKnowledgeReview(deps: KnowledgeReviewDeps) {
 			workerReleases.add(releaseWorkerWait);
 			const completion = (): Promise<MindWorkerResult> => Promise.race([admission.completion, workerWaitReleased]);
 			work = (async () => {
-				let completed = false;
 				try {
-					lease.launched(createHash("sha256").update(`knowledge-review\n${task}`).digest("hex"));
 					const result = await completion();
 					requireCurrent(current);
 					if (!lease.current()) throw new Error("Mind maintenance reservation was revoked.");
 					if (!result.ok || result.status !== "done") throw new Error("Knowledge review stopped or failed; no changes were applied.");
-					completed = true;
 					const parsed = parseKnowledgeReview(result.output, packet);
 					if (!parsed.ok) throw new Error(`Knowledge review proposal refused: ${parsed.reason}`);
 					evidence.assertFresh(); requireCurrent(current);
@@ -158,7 +154,6 @@ export function createKnowledgeReview(deps: KnowledgeReviewDeps) {
 						notify(ctx, "mind · knowledge review did not stage changes; inspect the report.");
 					}
 				} finally {
-					if (completed && current()) { try { lease.settled(); } catch { notify(ctx, "Mind review accounting could not be persisted; inspect /mind doctor before retrying."); } }
 					lease.release();
 					workerReleases.delete(releaseWorkerWait);
 					if (running === admission) running = undefined;

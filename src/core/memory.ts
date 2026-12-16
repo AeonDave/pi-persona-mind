@@ -239,24 +239,30 @@ export interface RecallOptions {
 
 /**
  * Explainable lexical/path recall, shared with injection. A query only returns positive matches;
- * empty discovery remains recency-ordered. Ranking never changes stored age or expiry.
+ * equal scores list the newer fact first by `recordedAt`, the time its printed age counts from (then
+ * the ranker's kind order), so two conflicting matches read newest first. Empty discovery lists every
+ * row newest first by the same `recordedAt`, so the order never contradicts the ages either way.
+ * Ranking never changes stored age or expiry.
  */
 export function recall(entries: readonly MemoryEntry[], query: string, _now: number, opts: RecallOptions): MemoryEntry[] {
-	const byRecency = (a: MemoryEntry, b: MemoryEntry): number => Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt);
-	if (!query.trim()) {
-		return [...entries].sort(byRecency).slice(0, opts.max);
-	}
-	return rankMemoryEntries(entries, query).filter((match) => match.score > 0).slice(0, opts.max).map((match) => match.entry);
+	const newer = (a: MemoryEntry, b: MemoryEntry): number => Date.parse(b.recordedAt) - Date.parse(a.recordedAt);
+	if (!query.trim()) return [...entries].sort(newer).slice(0, opts.max);
+	return rankMemoryEntries(entries, query).filter((match) => match.score > 0)
+		.sort((a, b) => b.score - a.score || newer(a.entry, b.entry)).slice(0, opts.max).map((match) => match.entry);
 }
+
+const DAY_MS = 86_400_000;
 
 /**
  * A COARSE, prompt-cache-stable age label: "today", "2d", "3w", "5mo", "1y".
  *
  * The supervisor gets a request-local reference and workers get a lean system section.
- * Coarse labels avoid unnecessary changes to both. Working memory shows an absolute deadline.
+ * Coarse labels avoid unnecessary changes to both. Days are counted between UTC calendar dates, so
+ * every label that changes on a given day changes at 00:00 UTC together, not at each fact's own
+ * time of day. Working memory shows an absolute deadline.
  */
 export function ageLabel(recordedAt: string, now: number): string {
-	const days = Math.floor(Math.max(0, now - Date.parse(recordedAt)) / 86_400_000);
+	const days = Math.max(0, Math.floor(now / DAY_MS) - Math.floor(Date.parse(recordedAt) / DAY_MS));
 	if (!Number.isFinite(days)) return "?"; // corrupt/unparseable timestamp — never render "NaN…"
 	if (days < 1) return "today";
 	if (days < 14) return `${days}d`; // day granularity where recency is load-bearing
