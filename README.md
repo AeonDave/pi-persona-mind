@@ -5,7 +5,7 @@ on one branch, share a rule across a repository, or carry a preference between p
 Press **F10** to see what Mind saved and what it sent to the model.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/AeonDave/pi-persona-mind/v1.0.0/assets/banner.png" width="540" alt="pi-persona-mind — durable memory for Pi">
+  <img src="https://raw.githubusercontent.com/AeonDave/pi-persona-mind/v2.0.0/assets/banner.png" width="540" alt="pi-persona-mind — durable memory for Pi">
 </p>
 
 [![CI](https://github.com/AeonDave/pi-persona-mind/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/AeonDave/pi-persona-mind/actions/workflows/test.yml)
@@ -16,7 +16,7 @@ Press **F10** to see what Mind saved and what it sent to the model.
 
 ## Quick start
 
-Mind requires **Pi 1.11.0**, **Node.js 22.19.0+** and **pi-persona 1.18.1+** loaded in the same
+Mind requires **Pi 1.11.0**, **Node.js 26+** and **pi-persona 1.18.1+** loaded in the same
 Pi instance. Use **Persona 2.0.0+** for review workers without inherited memory.
 Without Persona, Mind stays inactive.
 

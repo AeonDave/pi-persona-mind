@@ -14,7 +14,10 @@ test("the manifest pins the Pi SDK without bundling the host or TypeBox", () => 
 		assert.equal(lock.packages[""].devDependencies[name], manifest.devDependencies[name]);
 		assert.equal(lock.packages[`node_modules/${name}`].version, manifest.devDependencies[name]);
 	}
-	assert.equal(manifest.engines.node, ">=22.19.0");
+	assert.equal(manifest.engines.node, ">=26.0.0");
+	assert.equal(readFileSync(new URL("../.node-version", import.meta.url), "utf8").trim(), "26");
+	assert.match(readFileSync(new URL("../.github/workflows/test.yml", import.meta.url), "utf8"), /^\s*node-version-file: \.node-version\s*$/m);
+	assert.match(manifest.devDependencies["@types/node"], /^\^26\./);
 	assert.equal(lock.version, manifest.version);
 	assert.equal(lock.packages[""].version, manifest.version);
 	for (const name of ["@earendil-works/pi-ai", "@earendil-works/pi-coding-agent", "@earendil-works/pi-tui", "typebox"]) {

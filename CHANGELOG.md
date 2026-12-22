@@ -1,7 +1,8 @@
 # Changelog
 
-## [Unreleased]
+## [2.0.0](https://github.com/AeonDave/pi-persona-mind/releases/tag/v2.0.0) - 2026-12-22
 
+- **Breaking:** Mind now requires Node.js 26 or newer, like Persona 3.0.0.
 - Target Pi 1.11.0.
 - Expired short-term facts and backlog items no longer stay on disk in projects you don't reopen.
   Starting Mind in any project removes their files, day-old temporary files and wake markers of

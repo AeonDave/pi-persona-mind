@@ -5,7 +5,7 @@ belongs in [CHANGELOG](../CHANGELOG.md); the user workflow is in [README](../REA
 
 ## Host and module boundaries
 
-Target the latest stable Pi only, currently 1.11.0, and Node >=22.19. All four development Pi packages
+Target the latest stable Pi only, currently 1.11.0, and Node >=26. All four development Pi packages
 are pinned together; runtime host/typebox packages remain optional wildcard peers. No second host
 runtime or historical hook-shape adapter is bundled. A development-only security override does not
 patch an installed host.
