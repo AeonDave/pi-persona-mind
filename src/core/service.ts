@@ -10,6 +10,9 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { lstat, readdir, unlink } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import {
 	type BacklogEntry, type BacklogState, type TransitionResult,
 	clampBacklogMax, compactTerminal, hasPendingWake, isExpired as isBacklogExpired, makeBacklog, openItems,
@@ -174,6 +177,8 @@ export class MindService {
 	private readonly projectLtm: JsonStore<MemoryEntry>;
 	private readonly stm: JsonStore<MemoryEntry>;
 	private readonly backlog: JsonStore<BacklogEntry>;
+	private readonly shortOpts: JsonStoreOptions<MemoryEntry>;
+	private readonly backlogOpts: JsonStoreOptions<BacklogEntry>;
 	private readonly memoryMutationLock: string;
 	private readonly warn: (message: string) => void;
 	private readonly isCurrent: () => boolean;
@@ -195,6 +200,8 @@ export class MindService {
 			shortOpts.onWarn = opts.onWarn;
 			backlogOpts.onWarn = opts.onWarn;
 		}
+		this.shortOpts = shortOpts;
+		this.backlogOpts = backlogOpts;
 		this.ltm = new JsonStore<MemoryEntry>(scope.paths.ltm, longOpts);
 		this.shared = new JsonStore<MemoryEntry>(scope.paths.shared, longOpts);
 		this.projectLtm = new JsonStore<MemoryEntry>(scope.paths.projectLtm, longOpts);
@@ -682,12 +689,6 @@ export class MindService {
 		return this.safeBacklog(orderBacklog(entries, this.now()));
 	}
 
-	async dueBacklog(): Promise<BacklogEntry[]> {
-		const pending = await this.pendingWakeItems();
-		const now = this.now();
-		return pending.filter((entry) => entry.dueAtEpochMs! <= now);
-	}
-
 	/**
 	 * Delete expired STM and backlog rows from disk. Call after delivering due wakes (so a lead that
 	 * expires at its due time still gets one reminder) and before injection so stale leads never
@@ -719,6 +720,31 @@ export class MindService {
 			/* hygiene must not take the session down */
 		}
 		return { stmRemoved, backlogRemoved };
+	}
+
+	/**
+	 * Clean up for projects nobody reopened and for killed processes: working stores in which every
+	 * row has expired, day-old temporary files and wake owners whose process is dead. A busy, damaged
+	 * or partly live store is left alone, without waiting; the next session start looks again.
+	 */
+	async sweepAbandoned(ownerIsDead: (path: string) => boolean): Promise<void> {
+		const { ltm, projectLtm, stm, backlog } = this.scope.paths;
+		const now = this.now();
+		for (const dir of [ltm, projectLtm, stm, backlog].map((path) => dirname(path))) {
+			for (const name of await readdir(dir).catch(() => [])) {
+				const path = join(dir, name);
+				try {
+					if (/^\..+\.tmp-[a-f0-9]{32}$/.test(name)) {
+						if (now - (await lstat(path)).mtimeMs > 24 * 3_600_000) await unlink(path);
+					} else if (name.endsWith(".wakeowner")) {
+						if (ownerIsDead(path)) await unlink(path);
+					} else if (/^(?!.*\.json\.).+\.json$/.test(name) && path !== stm && path !== backlog && !existsSync(`${path}.lock`)) {
+						if (dir === dirname(stm)) await new JsonStore(path, this.shortOpts).removeIf((rows) => pruneExpired(rows, now).length === 0);
+						else if (dir === dirname(backlog)) await new JsonStore(path, this.backlogOpts).removeIf((rows) => retainedBacklog(rows, now).length === 0);
+					}
+				} catch { /* in use, unreadable or just removed */ }
+			}
+		}
 	}
 
 	/** Acknowledge only the shown deadline; a concurrent renewal must keep its new alarm. */

@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+- Target Pi 1.11.0.
+- Expired short-term facts and backlog items no longer stay on disk in projects you don't reopen.
+  Starting Mind in any project removes their files, day-old temporary files and wake markers of
+  dead processes. Durable memory, handoffs, pending alarms and damaged files are kept.
+- A lock left by a crash now names the file to delete when every Pi is closed.
+
 ## [1.0.0](https://github.com/AeonDave/pi-persona-mind/releases/tag/v1.0.0) - 2026-12-16
 
 - Inspect the active branch directly with `/mind optimize inspect session`. The command uses

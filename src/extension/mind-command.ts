@@ -283,8 +283,7 @@ export function registerMindCommands(pi: ExtensionAPI, deps: MindCommandDeps): v
 		const ownerCurrent = captureSessionOwner(deps, ctx);
 		const scopeAtStart = deps.resolveScope(ctx);
 		if (!ownerCurrent()) return;
-		if (command.type === "doctor") await deps.ensureLegacyMigrated(ctx);
-		else await deps.ensureLegacyMigrated(ctx);
+		await deps.ensureLegacyMigrated(ctx);
 		if (!ownerCurrent() || !sameScope(scopeAtStart, deps.resolveScope(ctx))) return;
 		const scope = scopeAtStart;
 		if (command.type === "doctor") {

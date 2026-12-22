@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fsPromises from "node:fs/promises";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, open, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -50,9 +50,7 @@ test("atomicWriteFile writes bytes that read back, and replaces atomically", asy
 	assert.equal(readFileSync(p, "utf8"), "first");
 	await atomicWriteFile(p, "second");
 	assert.equal(readFileSync(p, "utf8"), "second");
-	// no leftover temp files in the directory
-	const leftovers = readFileSync;
-	assert.ok(leftovers, "sanity");
+	assert.deepEqual(readdirSync(dir).filter((name) => name.includes("atomic.txt.tmp-")), [], "no temporary file is left");
 });
 
 test("strict CAS rejects malformed UTF-8 bytes that decode to the inspected replacement character", async () => {
@@ -610,7 +608,7 @@ test("withFileLock bounds persistent Windows recovery gate denial and preserves 
 	t.mock.method(performance, "now", () => clock);
 	syncBuiltinESMExports();
 	try {
-		await assert.rejects(withFileLock(lock, async () => { entered = true; }), /timed out.*sustained write contention/);
+		await assert.rejects(withFileLock(lock, async () => { entered = true; }), (error: Error) => /timed out.*sustained write contention/.test(error.message) && error.message.endsWith(`with every Pi closed, delete ${lock}`));
 		assert.equal(entered, false);
 		assert.equal(readFileSync(lock, "utf8"), token, "denial never grants recovery authority or deletes another token");
 	} finally {

@@ -162,7 +162,7 @@ async function regularFileExists(path: string): Promise<boolean> {
 	}
 }
 
-function oldPersonaSegment(name: string, _platform: NodeJS.Platform | string = process.platform): string {
+function oldPersonaSegment(name: string): string {
 	const segment = name
 		.replace(/[^a-zA-Z0-9._-]+/g, "-")
 		.replace(/^[-.]+|[-.]+$/g, "")
@@ -608,7 +608,7 @@ export async function migrateCurrentScopeAliases(
 		warning(report, "scope alias: project path changed while waiting for import. Sources kept for a later reload.");
 		return report;
 	}
-	const oldPersona = oldPersonaSegment(rawPersona ?? DEFAULT_PERSONA, platform);
+	const oldPersona = oldPersonaSegment(rawPersona ?? DEFAULT_PERSONA);
 	const oldProject = oldProjectSlug(projectRoot, options.project?.platform);
 	const maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
 	const legacyRoot = options.legacyRoot ?? join(agentDir, "pi-persona-mind");

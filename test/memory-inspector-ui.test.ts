@@ -315,14 +315,14 @@ test("list status shows counts, empty state, flattened notice and detailed cover
   const notice = "Coverage is limited\nsecond line with complete explanation";
   const h = harness(async () => ({ ...page([]), total: 3, notice }));
   await tick();
-  const output = h.render(80, 12);
+  const output = h.render(80, 14);
   assert.match(output, /0 of 3/);
   assert.match(output, /No items/);
   assert.match(output, /Coverage notice/);
   assert.doesNotMatch(output, /second line/);
   h.key("?");
-  let help = h.render(80, 12);
-  for (let i = 0; i < 30; i++) { h.key("PGDN"); help += h.render(80, 12); }
+  let help = h.render(80, 14);
+  for (let i = 0; i < 30; i++) { h.key("PGDN"); help += h.render(80, 14); }
   assert.match(help, /second line with complete explanation/);
 });
 
@@ -447,9 +447,9 @@ test("action payload tracks actual list/detail selection and is unavailable with
   );
   await tick(); otherTab.handleInput("a");
   assert.equal(otherTab.takeAction(), undefined, "context and timeline tabs never expose the mutation launcher");
-  assert.match(otherTab.render(100, 12).join("\n"), /\? help/);
+  assert.match(otherTab.render(100, 14).join("\n"), /\? help/);
   otherTab.handleInput("?");
-  assert.doesNotMatch(otherTab.render(100, 12).join("\n"), /a actions/);
+  assert.doesNotMatch(otherTab.render(100, 14).join("\n"), /a actions/);
   const detail = createMemoryInspectorComponent(
     { terminal: { rows: 24 }, requestRender() {} } as never, theme as never,
     { getKeys: (action: string) => ({ "tui.select.up": ["up"], "tui.select.down": ["down"], "tui.select.confirm": ["enter"], "tui.input.submit": ["enter"], "tui.select.cancel": ["escape"] }[action] ?? []), matches: (data: string, action: string) => ({ "tui.input.submit": data === "\r", "tui.select.confirm": data === "ENTER" }[action] ?? false) } as never,
@@ -474,17 +474,17 @@ test("theme accents header, active tab and selected row; metadata is dim and err
   assert.ok(output.includes("DIM(  [source])"));
   const missing = harness(async () => page([{ id: "missing", title: "Missing source", body: "record" }]), () => true, undefined, spy);
   await tick(); missing.key("ENTER");
-  assert.match(missing.render(80, 12), /WARNING\(Source unavailable for this item\.\)/);
+  assert.match(missing.render(80, 14), /WARNING\(Source unavailable for this item\.\)/);
   const help = harness(async () => page([{ id: "help", title: "Help target", body: "body" }]), () => true, undefined, spy);
   await tick(); help.key("?");
   assert.match(help.render(80, 24), /DIM\(Navigation:/);
   const bad = harness(async () => { throw new Error("load failed"); }, () => true, undefined, spy);
   await tick();
-  assert.match(bad.render(80, 12), /ERROR\(load failed\)/);
+  assert.match(bad.render(80, 14), /ERROR\(load failed\)/);
   const empty = harness(async () => ({ ...page([]), notice: "coverage note" }), () => true, undefined, spy);
   await tick();
-  assert.match(empty.render(80, 12), /DIM\(No items on this page\.\)/);
-  assert.match(empty.render(80, 12), /DIM\(Coverage notice/);
+  assert.match(empty.render(80, 14), /DIM\(No items on this page\.\)/);
+  assert.match(empty.render(80, 14), /DIM\(Coverage notice/);
   const compact = harness(async () => page([{ id: "compact", title: "Compact row", body: "body" }]), () => true, undefined, spy);
   await tick();
   assert.match(compact.render(80, 3), /Compact row/, "selected record wins the single content row");
@@ -508,10 +508,10 @@ test("navigation labels fit, reverse tabs work, source return paths and help pre
   const h = harness(async () => page([{ id: "one", title: "Selected", body: longBody, source: { title: "Origin", body: "source body" } }], 0, 12));
   await tick();
   const list = h.render(80, 24);
-  const mediumList = h.render(80, 12);
+  const mediumList = h.render(80, 14);
   for (const hint of ["Tab", "Shift+Tab", "Memories", "Context", "Timeline", "↑↓ select", "⏎ open", "esc/F10 close", "←/→ scope", "/ search", "s source", "n/p result pages", "Tab switch clears search"]) {
     assert.ok(list.includes(hint), `missing ${hint}`);
-    assert.ok(mediumList.includes(hint), `80x12 layout clipped ${hint}`);
+    assert.ok(mediumList.includes(hint), `80x14 layout clipped ${hint}`);
   }
   h.key("\t"); await tick();
   assert.match(h.render(), /\[Context\]/);

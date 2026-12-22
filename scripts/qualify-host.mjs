@@ -161,7 +161,7 @@ async function scaffold() {
 	await writeFile(hostProbeEntry, `import { VERSION, getAgentDir } from "@earendil-works/pi-coding-agent";\nexport default function (pi) {\n  globalThis.__piEvents = pi.events;\n  pi.on("session_start", () => {\n    pi.appendEntry("mind-host-identity-probe", { version: VERSION, agentDir: getAgentDir() });\n  });\n}\n`, "utf8");
 }
 
-const providerId = "mind-pi14-qualification";
+const providerId = "mind-host-qualification";
 const modelId = "local";
 const mainRef = `${providerId}/${modelId}`;
 

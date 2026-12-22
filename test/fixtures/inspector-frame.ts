@@ -8,7 +8,8 @@ export const frame: InspectorFrame = {
     width = Math.max(1, Math.floor(width)); height = Math.max(1, Math.floor(height));
     const framed = width >= 5 && height >= 3;
     const gutter = framed ? width >= 7 ? 2 : 1 : 0;
-    return { width, height, contentWidth: framed ? width - 2 - 2 * gutter : width, contentRows: framed ? height - 2 : height, gutter, framed };
+    const padding = framed && height >= 9 ? 1 : 0;
+    return { width, height, contentWidth: framed ? width - 2 - 2 * gutter : width, contentRows: framed ? height - 2 - 2 * padding : height, gutter, framed, padding };
   },
   render(lines, layout, border) {
     const body = lines.slice(0, layout.contentRows).map((line) => truncateToWidth(line, layout.contentWidth, "…"));

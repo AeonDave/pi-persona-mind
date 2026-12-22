@@ -537,7 +537,7 @@ export async function withFileLock<T>(lockPath: string, fn: (token: string) => P
 			if (performance.now() - start > LOCK_MAX_WAIT_MS) {
 				throw new Error(
 					`mind store lock: timed out after ${LOCK_MAX_WAIT_MS}ms waiting for ${lockPath} ` +
-						`(recovery gate is held; retry the operation)`,
+						`(recovery gate is held) — retry the operation; if this persists with every Pi closed, delete ${recoveryGatePath(lockPath)}`,
 				);
 			}
 			await sleep(LOCK_POLL_MS);
@@ -573,7 +573,7 @@ export async function withFileLock<T>(lockPath: string, fn: (token: string) => P
 			if (performance.now() - start > LOCK_MAX_WAIT_MS) {
 				throw new Error(
 					`mind store lock: timed out after ${LOCK_MAX_WAIT_MS}ms waiting for ${lockPath} ` +
-						`(sustained write contention) — retry the operation`,
+						`(sustained write contention) — retry the operation; if this persists with every Pi closed, delete ${lockPath}`,
 				);
 			}
 			await sleep(LOCK_POLL_MS);
@@ -969,6 +969,16 @@ export class JsonStore<E> {
 			if ((await readLockToken(`${this.filePath}.lock`)) !== token) throw new StoreConflictError();
 			await atomicWriteFile(this.filePath, serialized, { backupIf: () => true, maxBackupBytes: this.maxBytes });
 			return next;
+		});
+	}
+
+	/** Delete a readable store and its backup once every row is disposable. A missing file is an empty store. */
+	async removeIf(disposable: (entries: readonly E[]) => boolean): Promise<void> {
+		if (!disposable((await this.inspectStrict()).store.entries)) return;
+		await withFileLock(`${this.filePath}.lock`, async () => {
+			if (!disposable((await this.inspectStrict()).store.entries)) return;
+			await unlink(`${this.filePath}.bak`).catch((err: NodeJS.ErrnoException) => { if (err.code !== "ENOENT") throw err; });
+			await unlink(this.filePath);
 		});
 	}
 

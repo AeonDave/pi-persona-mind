@@ -1399,7 +1399,10 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 			try {
 				// Import selection/commit shares the profile mutex with expiry cleanup. Its bounded
 				// startup wait must not be rejoined through hygiene while the import is still pending.
-				if (!backgroundMigrationPending) await getMind(ctx).sweepExpired();
+				if (!backgroundMigrationPending) {
+					await getMind(ctx).sweepExpired();
+					await getMind(ctx).sweepAbandoned((path) => ownerIsStale(path, ownerToken));
+				}
 			} catch {
 				/* expired STM/backlog must not block session start */
 			}

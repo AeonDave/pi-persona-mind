@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { after, before, test } from "node:test";
 
 import { mindPaths, type Scope } from "../src/core/scope.ts";
@@ -32,6 +32,10 @@ function scopeFor(ns: string, persona: string): Scope {
 
 function svc(ns: string, persona: string, now: number): MindService {
 	return new MindService(scopeFor(ns, persona), { now: () => now });
+}
+
+async function due(mind: MindService, now: number) {
+	return (await mind.pendingWakeItems()).filter((entry) => entry.dueAtEpochMs! <= now);
 }
 
 test("expiry sweep preserves backlog appended after its initial read", async () => {
@@ -325,16 +329,58 @@ test("cleanup and unrelated writes in another session cannot consume an unseen a
 test("an expired-due lead is still wakeable once, then sweepExpired deletes it from disk", async () => {
 	const t0 = 2_600_000;
 	await svc("last-wake", "elite", t0).backlogAdd({ text: "stale HTB lead", dueInSeconds: 60, ttlHours: 1 });
-	const due = await svc("last-wake", "elite", t0 + 2 * H).dueBacklog();
-	assert.equal(due.length, 1, "the last wake can still fire before deletion");
+	const overdue = await due(svc("last-wake", "elite", t0 + 2 * H), t0 + 2 * H);
+	assert.equal(overdue.length, 1, "the last wake can still fire before deletion");
 	const owner = svc("last-wake", "elite", t0 + 2 * H);
 	assert.equal((await owner.sweepExpired()).backlogRemoved, 0, "a read is not a delivery");
-	assert.equal(await owner.acknowledgeDue([{ id: due[0]!.id, dueAtEpochMs: due[0]!.dueAtEpochMs! }]), 1);
+	assert.equal(await owner.acknowledgeDue([{ id: overdue[0]!.id, dueAtEpochMs: overdue[0]!.dueAtEpochMs! }]), 1);
 	const swept = await svc("last-wake", "elite", t0 + 2 * H).sweepExpired();
 	assert.equal(swept.backlogRemoved, 1);
-	assert.equal((await svc("last-wake", "elite", t0 + 2 * H).dueBacklog()).length, 0);
+	assert.equal((await due(svc("last-wake", "elite", t0 + 2 * H), t0 + 2 * H)).length, 0);
 	const persisted = JSON.parse(await readFile(scopeFor("last-wake", "elite").paths.backlog, "utf8")) as { entries: unknown[] };
 	assert.equal(persisted.entries.length, 0);
+});
+
+test("opening any project removes what closed projects and killed processes left behind, and nothing else", async () => {
+	const ns = "abandoned", start = 10_000 * H, now = start + 72 * H;
+	const project = (slug: string, at: number): { mind: MindService; paths: Scope["paths"] } => {
+		const paths = mindPaths(join(dir, ns, "agent"), "elite", slug);
+		return { paths, mind: new MindService({ persona: "elite", projectRoot: join(dir, ns, slug), slug, paths }, { now: () => at }) };
+	};
+	const closed = project("closed", start), mixed = project("mixed", start), alarm = project("alarm", start), locked = project("locked", start), broken = project("broken", start);
+	for (const { mind } of [closed, mixed, locked, broken]) {
+		assert.ok((await mind.remember({ term: "short", kind: "note", text: "Staging is booked" })).ok);
+		assert.ok((await mind.remember({ term: "short", kind: "note", text: "Staging is still booked" })).ok);
+		assert.ok((await mind.backlogAdd({ text: "Check staging" })).ok);
+	}
+	assert.ok((await closed.mind.remember({ term: "long", scope: "project", kind: "note", text: "Uses pnpm" })).ok);
+	assert.ok((await mixed.mind.remember({ term: "short", kind: "note", text: "Freeze ends Friday", ttlHours: 500 })).ok);
+	assert.ok((await alarm.mind.backlogAdd({ text: "Restart the job", dueInSeconds: 60 })).ok);
+	await writeFile(`${locked.paths.stm}.lock`, "other-host:1-0");
+	await writeFile(broken.paths.stm, "{");
+	const temp = (path: string): string => join(dirname(path), `.${basename(path)}.tmp-${"a".repeat(32)}`);
+	for (const [path, age] of [[temp(closed.paths.ltm), 25], [temp(closed.paths.stm), 1]] as const) {
+		await writeFile(path, "partial");
+		await utimes(path, (now - age * H) / 1000, (now - age * H) / 1000);
+	}
+	const owners = ["dead", "live"].map((name) => join(dirname(closed.paths.backlog), `${name}.json.wakeowner`));
+	for (const path of owners) await writeFile(path, "owner");
+	const kept = await readFile(mixed.paths.stm, "utf8");
+
+	const current = project("current", now);
+	assert.ok((await current.mind.backlogAdd({ text: "Current lead" })).ok);
+	const started = performance.now();
+	await current.mind.sweepAbandoned((path) => path === owners[0]);
+	assert.ok(performance.now() - started < 10_000, "a locked store is skipped, not waited for at startup");
+
+	for (const path of [closed.paths.stm, `${closed.paths.stm}.bak`, closed.paths.backlog, temp(closed.paths.ltm), owners[0]!]) assert.equal(existsSync(path), false, path);
+	for (const path of [closed.paths.projectLtm, alarm.paths.backlog, locked.paths.stm, current.paths.backlog, temp(closed.paths.stm), owners[1]!]) assert.ok(existsSync(path), path);
+	assert.equal(await readFile(mixed.paths.stm, "utf8"), kept, "a store with a live fact is left alone");
+	assert.equal(await readFile(broken.paths.stm, "utf8"), "{", "another project's damaged store is not repaired from here");
+	assert.deepEqual((await readdir(dirname(broken.paths.stm))).filter((name) => name.includes("corrupt")), []);
+	const reopened = project("closed", now);
+	assert.ok((await reopened.mind.remember({ term: "short", kind: "note", text: "Booked again" })).ok);
+	assert.equal((await reopened.mind.summary()).stm, 1);
 });
 
 test("forget removes a memory across tiers", async () => {
@@ -951,14 +997,14 @@ test("summary counts live long-term, non-expired short-term, and open backlog", 
 	assert.deepEqual(await s.summary(), { ltm: 1, projectLtm: 0, stm: 1, backlogOpen: 1 });
 });
 
-test("dueBacklog returns open items whose wake time has passed", async () => {
+test("pending wakes include open items whose wake time has passed", async () => {
 	const t0 = 5_000_000;
 	await svc("due", "elite", t0).backlogAdd({ text: "re-run nmap after reset", dueInSeconds: 60 });
 	await svc("due", "elite", t0).backlogAdd({ text: "no timer here" });
-	assert.equal((await svc("due", "elite", t0 + 30_000).dueBacklog()).length, 0, "not due yet");
-	const due = await svc("due", "elite", t0 + 90_000).dueBacklog();
-	assert.equal(due.length, 1);
-	assert.equal(due[0]?.text, "re-run nmap after reset");
+	assert.equal((await due(svc("due", "elite", t0 + 30_000), t0 + 30_000)).length, 0, "not due yet");
+	const overdue = await due(svc("due", "elite", t0 + 90_000), t0 + 90_000);
+	assert.equal(overdue.length, 1);
+	assert.equal(overdue[0]?.text, "re-run nmap after reset");
 });
 
 test("re-adding the same backlog text does not clobber a taken or closed item", async () => {
@@ -996,14 +1042,14 @@ test("take on an already-taken item succeeds; closed items name the current stat
 test("acknowledgeDue clears the wake without closing the lead", async () => {
 	const t0 = 9_000_000;
 	await svc("ack-due", "elite", t0).backlogAdd({ text: "re-check the share", dueInSeconds: 60 });
-	const due = await svc("ack-due", "elite", t0 + 90_000).dueBacklog();
-	assert.equal(due.length, 1);
-	const shown = due.map((entry) => ({ id: entry.id, dueAtEpochMs: entry.dueAtEpochMs! }));
+	const overdue = await due(svc("ack-due", "elite", t0 + 90_000), t0 + 90_000);
+	assert.equal(overdue.length, 1);
+	const shown = overdue.map((entry) => ({ id: entry.id, dueAtEpochMs: entry.dueAtEpochMs! }));
 	assert.equal(await svc("ack-due", "elite", t0 + 90_000).acknowledgeDue([]), 0, "an empty acknowledgement consumes no alarm");
 	const n = await svc("ack-due", "elite", t0 + 90_000).acknowledgeDue([...shown, ...shown]);
 	assert.equal(n, 1);
 	assert.equal(await svc("ack-due", "elite", t0 + 90_000).acknowledgeDue(shown), 0, "the exact alarm is consumed only once");
-	assert.equal((await svc("ack-due", "elite", t0 + 120_000).dueBacklog()).length, 0, "the alarm does not re-nag");
+	assert.equal((await due(svc("ack-due", "elite", t0 + 120_000), t0 + 120_000)).length, 0, "the alarm does not re-nag");
 	assert.equal((await svc("ack-due", "elite", t0 + 120_000).backlogList())[0]?.state, "open");
 });
 
@@ -1047,7 +1093,7 @@ test("renewing an open lead without replacing its pending reminder keeps it aliv
 	assert.equal((await mind.sweepExpired()).backlogRemoved, 0);
 	assert.equal(renewed.entry.expiresAt, new Date(saved.entry.dueAtEpochMs!).toISOString());
 	now += H;
-	assert.equal((await mind.dueBacklog()).length, 1);
+	assert.equal((await due(mind, now)).length, 1);
 });
 
 test("a backlog add that expires while awaiting the store lock never creates the file", async () => {
@@ -1082,7 +1128,7 @@ test("a delayed wake acknowledgement preserves a deadline renewed by another ses
 	const first = svc("ack-renewed", "elite", t0);
 	const second = svc("ack-renewed", "elite", t0 + 90_000);
 	assert.ok((await first.backlogAdd({ text: "review the renewed reminder", dueInSeconds: 60 })).ok);
-	const shown = await second.dueBacklog();
+	const shown = await due(second, t0 + 90_000);
 	assert.equal(shown.length, 1);
 	const renewed = await second.backlogAdd({ text: "review the renewed reminder", dueInSeconds: 3600 });
 	assert.ok(renewed.ok);
