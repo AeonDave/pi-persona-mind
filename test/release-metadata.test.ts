@@ -40,6 +40,7 @@ test("CI uses pinned actions and least-privilege checkout", () => {
 	for (const action of actions) assert.match(action[1]!, /^[a-f0-9]{40}$/);
 	assert.match(workflow, /permissions:\s*\n\s+contents: read/);
 	assert.match(workflow, /persist-credentials: false/);
+	assert.match(workflow, /^ {4}timeout-minutes: \d+$/m);
 	assert.match(workflow, /npm audit --audit-level=low/);
 });
 

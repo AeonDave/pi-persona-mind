@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.0.1](https://github.com/AeonDave/pi-persona-mind/releases/tag/v2.0.1) - 2026-12-26
+
+- Finished reminders and forgotten notes no longer come back after the cleanup of closed projects.
+  Since 2.0.0, deleting an expired store made Mind import the same entries again from the folder
+  used by older versions. Reminders from an old project filename could also reappear at every start;
+  the first start after this update can still show one once.
+  Mind now imports an unchanged working file once. Durable memory is restored as before.
+- Saving no longer fails with `EEXIST` when two Pi sessions recover the lock of a crashed one.
+  A lock that Windows briefly refuses to delete no longer blocks later saves until Pi closes.
+- Cleanup also covers a closed project whose last session crashed while saving, and no longer
+  removes a backup that another session is writing.
+- Target Pi 1.12.0. Its patched `semver` replaces our development override.
+
 ## [2.0.0](https://github.com/AeonDave/pi-persona-mind/releases/tag/v2.0.0) - 2026-12-22
 
 - **Breaking:** Mind now requires Node.js 26 or newer, like Persona 3.0.0.

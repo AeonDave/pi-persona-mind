@@ -1,6 +1,6 @@
 {
   "name": "@aeondave/pi-persona-mind",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "private": false,
   "type": "module",
   "description": "Local memory for Pi with pi-persona — durable project and persona facts, session notes, bounded retrieval, and supervised automatic consolidation.",
@@ -51,7 +51,7 @@
     "verify": "npm run typecheck && npm test"
   },
   "pi": {
-    "image": "https://raw.githubusercontent.com/AeonDave/pi-persona-mind/v2.0.0/assets/banner.png",
+    "image": "https://raw.githubusercontent.com/AeonDave/pi-persona-mind/v2.0.1/assets/banner.png",
     "extensions": [
       "./src/index.ts"
     ]
@@ -88,6 +88,6 @@
     "@types/node": "^26.6.12",
     "tsx": "^4.23.16",
     "typebox": "1.3.27",
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   }
 }
