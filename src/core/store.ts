@@ -25,6 +25,7 @@ import { copyFile, link, lstat, mkdir, open, rename, rmdir, unlink } from "node:
 import { hostname } from "node:os";
 import { performance } from "node:perf_hooks";
 import { basename, dirname, join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 
 /** Every persisted store carries the monotonic compare-and-swap counter. */
 export interface StoreFile<E> {
@@ -139,8 +140,8 @@ function sameFile(a: { dev: number; ino: number }, b: { dev: number; ino: number
 
 const LOCK_POLL_MS = 25;
 const LOCK_MAX_WAIT_MS = 30_000;
+const LOCK_RELEASE_MAX_WAIT_MS = 2_000;
 const REPLACE_MAX_WAIT_MS = 30_000;
-const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 type LockStats = { dev: number; ino: number };
 
@@ -447,6 +448,11 @@ function recoveryGatePath(lockPath: string): string {
 	return `${lockPath}.recovery`;
 }
 
+function takenByContender(err: unknown): boolean {
+	const code = (err as NodeJS.ErrnoException).code;
+	return code === "EEXIST" || (process.platform === "win32" && code === "EPERM");
+}
+
 async function recoveryGateExists(lockPath: string): Promise<boolean> {
 	try {
 		await lstat(recoveryGatePath(lockPath));
@@ -494,11 +500,10 @@ async function recoverDeadLocalLock(
 		try {
 			await mkdir(gate);
 		} catch (err) {
-			const code = (err as NodeJS.ErrnoException).code;
 			// Windows may report EPERM while a contender's removed gate is still pending
 			// deletion. We acquired nothing: retry through the caller's bounded contention
 			// wait, without removing the gate or inspecting/replacing the canonical token.
-			if (code === "EEXIST" || (process.platform === "win32" && code === "EPERM")) return false;
+			if (takenByContender(err)) return false;
 			throw err;
 		}
 		try {
@@ -507,9 +512,15 @@ async function recoverDeadLocalLock(
 			// Re-read immediately before removal while every other contender is required to honor `gate`.
 			if ((await readLockToken(lockPath)) !== observed) return false;
 			await unlink(lockPath);
-			// Acquire the canonical lock before releasing the recovery gate. If this fails, the caller
-			// will continue polling; importantly, no other contender can enter during this hand-off.
-			await createLockFile(lockPath, token, closeHandle);
+			// Acquire the canonical lock before releasing the recovery gate, so contenders that honor the
+			// gate cannot enter during this hand-off. One that looked for the gate before it existed can
+			// still create its lock first: that lock is live, and the caller keeps polling.
+			try {
+				await createLockFile(lockPath, token, closeHandle);
+			} catch (err) {
+				if (takenByContender(err)) return false;
+				throw err;
+			}
 			return true;
 		} finally {
 			await rmdir(gate).catch(() => {});
@@ -582,12 +593,43 @@ export async function withFileLock<T>(lockPath: string, fn: (token: string) => P
 	try {
 		return await fn(token);
 	} finally {
-		try {
-			if ((await readLockToken(lockPath)) === token) await unlink(lockPath).catch(() => {});
-		} catch {
-			/* lock already gone */
-		}
+		await releaseLock(lockPath, token);
 	}
+}
+
+/**
+ * Remove our own lock. Windows can briefly refuse to read or delete a file another program has open;
+ * giving up at once would leave a lock that names a live process, which nobody may recover.
+ */
+async function releaseLock(lockPath: string, token: string): Promise<void> {
+	const started = performance.now();
+	for (;;) {
+		const current = await readLockToken(lockPath);
+		if (current !== null && current !== token) return;
+		try {
+			if (current === token) {
+				await unlink(lockPath);
+				return;
+			}
+			await lstat(lockPath); // unreadable, or already gone
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+		}
+		if (performance.now() - started > LOCK_RELEASE_MAX_WAIT_MS) return;
+		await sleep(LOCK_POLL_MS);
+	}
+}
+
+/** Whether {@link withFileLock} would have to wait. A lock left by a dead local process is recovered at once. */
+export async function lockIsBusy(lockPath: string): Promise<boolean> {
+	if (await recoveryGateExists(lockPath)) return true;
+	try {
+		await lstat(lockPath);
+	} catch (err) {
+		return (err as NodeJS.ErrnoException).code !== "ENOENT";
+	}
+	const token = await readLockToken(lockPath);
+	return token === null || !tokenHolderIsDeadLocal(token);
 }
 
 /**

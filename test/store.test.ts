@@ -591,6 +591,68 @@ test("withFileLock retries a Windows recovery gate sharing violation without byp
 	}
 });
 
+test("a lock whose removal is briefly refused is still released", async (t) => {
+	const lock = join(dir, "release-refused.lock");
+	const original = fsPromises.unlink;
+	let refused = 0;
+	t.mock.method(fsPromises, "unlink", async (...args: Parameters<typeof original>) => {
+		if (args[0] === lock && refused < 2) {
+			refused++;
+			throw Object.assign(new Error("injected sharing violation"), { code: "EPERM" });
+		}
+		return original(...args);
+	});
+	syncBuiltinESMExports();
+	try {
+		await withFileLock(lock, async () => {});
+		assert.equal(refused, 2);
+		assert.equal(existsSync(lock), false, "a live process's leftover lock would block every later save");
+	} finally {
+		t.mock.restoreAll(); syncBuiltinESMExports();
+	}
+});
+
+test("waiting for a busy lock does not depend on timers a test has mocked", { timeout: 5_000 }, async (t) => {
+	const lock = join(dir, "busy-under-mocked-timers.lock");
+	await writeFile(lock, `${hostname()}:${process.pid}-999999`, "utf8");
+	const release = setTimeout(() => { void rm(lock); }, 50);
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	let entered = false;
+	try { await withFileLock(lock, async () => { entered = true; }); }
+	finally { t.mock.timers.reset(); clearTimeout(release); }
+	assert.equal(entered, true);
+});
+
+test("dead-lock recovery keeps waiting when another writer takes the freed lock first", async (t) => {
+	const lock = join(dir, "recovery-overtaken.lock");
+	await writeFile(lock, `${hostname()}:999999-0`, "utf8");
+	const original = fsPromises.unlink;
+	const live = `${hostname()}:${process.pid}-999999`;
+	let overtaken = false, released = false;
+	t.mock.method(fsPromises, "unlink", async (...args: Parameters<typeof original>) => {
+		await original(...args);
+		if (args[0] !== lock || overtaken) return;
+		// A writer that checked for the recovery gate before it existed creates its lock now.
+		overtaken = true;
+		await writeFile(lock, live, { flag: "wx" });
+		setTimeout(() => { released = true; void original(lock); }, 100);
+	});
+	syncBuiltinESMExports();
+	try {
+		let entered = 0;
+		await withFileLock(lock, async (token) => {
+			assert.equal(released, true, "the live writer keeps its lock until it releases it");
+			assert.equal(readFileSync(lock, "utf8"), token);
+			entered++;
+		});
+		assert.equal(overtaken, true);
+		assert.equal(entered, 1);
+		assert.equal(existsSync(`${lock}.recovery`), false);
+	} finally {
+		t.mock.restoreAll(); syncBuiltinESMExports();
+	}
+});
+
 test("withFileLock bounds persistent Windows recovery gate denial and preserves the dead token", { skip: process.platform !== "win32" }, async (t) => {
 	const lock = join(dir, "recovery-mkdir-denied.lock");
 	const token = `${hostname()}:999999-0`;

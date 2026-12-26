@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { hostname, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { after, before, test } from "node:test";
 
+import { migrateLegacyRoot } from "../src/core/migrate.ts";
 import { mindPaths, type Scope } from "../src/core/scope.ts";
 import { MindService } from "../src/core/service.ts";
 import { JsonStore } from "../src/core/store.ts";
@@ -342,13 +343,13 @@ test("an expired-due lead is still wakeable once, then sweepExpired deletes it f
 });
 
 test("opening any project removes what closed projects and killed processes left behind, and nothing else", async () => {
-	const ns = "abandoned", start = 10_000 * H, now = start + 72 * H;
+	const ns = "abandoned", start = Date.now() - 47 * H, now = start + 72 * H;
 	const project = (slug: string, at: number): { mind: MindService; paths: Scope["paths"] } => {
 		const paths = mindPaths(join(dir, ns, "agent"), "elite", slug);
 		return { paths, mind: new MindService({ persona: "elite", projectRoot: join(dir, ns, slug), slug, paths }, { now: () => at }) };
 	};
-	const closed = project("closed", start), mixed = project("mixed", start), alarm = project("alarm", start), locked = project("locked", start), broken = project("broken", start);
-	for (const { mind } of [closed, mixed, locked, broken]) {
+	const closed = project("closed", start), mixed = project("mixed", start), alarm = project("alarm", start), locked = project("locked", start), crashed = project("crashed", start), broken = project("broken", start);
+	for (const { mind } of [closed, mixed, locked, crashed, broken]) {
 		assert.ok((await mind.remember({ term: "short", kind: "note", text: "Staging is booked" })).ok);
 		assert.ok((await mind.remember({ term: "short", kind: "note", text: "Staging is still booked" })).ok);
 		assert.ok((await mind.backlogAdd({ text: "Check staging" })).ok);
@@ -357,6 +358,7 @@ test("opening any project removes what closed projects and killed processes left
 	assert.ok((await mixed.mind.remember({ term: "short", kind: "note", text: "Freeze ends Friday", ttlHours: 500 })).ok);
 	assert.ok((await alarm.mind.backlogAdd({ text: "Restart the job", dueInSeconds: 60 })).ok);
 	await writeFile(`${locked.paths.stm}.lock`, "other-host:1-0");
+	await writeFile(`${crashed.paths.stm}.lock`, `${hostname()}:999999-0`);
 	await writeFile(broken.paths.stm, "{");
 	const temp = (path: string): string => join(dirname(path), `.${basename(path)}.tmp-${"a".repeat(32)}`);
 	for (const [path, age] of [[temp(closed.paths.ltm), 25], [temp(closed.paths.stm), 1]] as const) {
@@ -373,7 +375,7 @@ test("opening any project removes what closed projects and killed processes left
 	await current.mind.sweepAbandoned((path) => path === owners[0]);
 	assert.ok(performance.now() - started < 10_000, "a locked store is skipped, not waited for at startup");
 
-	for (const path of [closed.paths.stm, `${closed.paths.stm}.bak`, closed.paths.backlog, temp(closed.paths.ltm), owners[0]!]) assert.equal(existsSync(path), false, path);
+	for (const path of [closed.paths.stm, `${closed.paths.stm}.bak`, closed.paths.backlog, crashed.paths.stm, `${crashed.paths.stm}.lock`, temp(closed.paths.ltm), owners[0]!]) assert.equal(existsSync(path), false, path);
 	for (const path of [closed.paths.projectLtm, alarm.paths.backlog, locked.paths.stm, current.paths.backlog, temp(closed.paths.stm), owners[1]!]) assert.ok(existsSync(path), path);
 	assert.equal(await readFile(mixed.paths.stm, "utf8"), kept, "a store with a live fact is left alone");
 	assert.equal(await readFile(broken.paths.stm, "utf8"), "{", "another project's damaged store is not repaired from here");
@@ -381,6 +383,48 @@ test("opening any project removes what closed projects and killed processes left
 	const reopened = project("closed", now);
 	assert.ok((await reopened.mind.remember({ term: "short", kind: "note", text: "Booked again" })).ok);
 	assert.equal((await reopened.mind.summary()).stm, 1);
+});
+
+test("cleanup keeps a temporary file just copied from an old store", async () => {
+	const { paths } = scopeFor("fresh-copy", "elite");
+	await mkdir(dirname(paths.stm), { recursive: true });
+	await writeFile(paths.stm, "{}");
+	await utimes(paths.stm, Date.now() / 1000 - 72 * 3600, Date.now() / 1000 - 72 * 3600);
+	// Windows copies keep the source's modification time, so a backup in progress looks days old.
+	const staged = join(dirname(paths.stm), `.proj.json.bak.tmp-${"b".repeat(32)}`);
+	await copyFile(paths.stm, staged);
+	await utimes(staged, Date.now() / 1000 - 72 * 3600, Date.now() / 1000 - 72 * 3600);
+	await svc("fresh-copy", "elite", Date.now()).sweepAbandoned(() => false);
+	assert.ok(existsSync(staged));
+});
+
+test("cleaning up a closed project never brings its finished work back from the previous layout", async () => {
+	const start = 10_000 * H, later = start + 72 * H;
+	const agentDir = join(dir, "abandoned-legacy", "agent");
+	const paths = mindPaths(agentDir, "elite", "closed");
+	const at = (slug: string, now: number): MindService =>
+		new MindService({ persona: "elite", projectRoot: join(dir, "abandoned-legacy", slug), slug, paths: mindPaths(agentDir, "elite", slug) }, { now: () => now });
+	const lead = makeBacklog({ text: "Restart the job", dueInSeconds: 3600 }, start);
+	const fact = makeMemory({ term: "short", kind: "note", text: "Staging is booked", ttlHours: 500 }, start);
+	for (const [directory, entry] of [["backlog", lead], [join("memory", "stm"), fact]] as const) {
+		const source = join(agentDir, "pi-persona-mind", directory, "closed.json");
+		await mkdir(dirname(source), { recursive: true });
+		await writeFile(source, JSON.stringify({ version: 1, updatedAt: new Date(start).toISOString(), sequence: 1, entries: [entry] }));
+	}
+	assert.equal((await migrateLegacyRoot(agentDir, { now: () => start })).entriesAdded, 2);
+
+	const closed = at("closed", start + 2 * H);
+	assert.equal(await closed.acknowledgeDue([{ id: lead.id, dueAtEpochMs: lead.dueAtEpochMs! }]), 1);
+	assert.equal((await closed.forget(fact.id)).removed, 1);
+	await at("closed", later).sweepExpired();
+	await at("current", later).sweepAbandoned(() => false);
+	for (const path of [paths.stm, paths.backlog]) assert.equal(existsSync(path), false, path);
+
+	const again = await migrateLegacyRoot(agentDir, { now: () => later });
+	assert.equal(again.entriesAdded, 0, "an unchanged source was already imported");
+	assert.equal(again.filesSkipped, 2);
+	assert.deepEqual(await at("closed", later).pendingWakeItems(), [], "an acknowledged reminder is not replayed");
+	assert.equal((await at("closed", later).summary()).stm, 0, "a forgotten fact stays forgotten");
 });
 
 test("forget removes a memory across tiers", async () => {

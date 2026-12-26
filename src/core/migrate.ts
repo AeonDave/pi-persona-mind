@@ -150,8 +150,39 @@ async function sourceStamp(source: string, destination: string, kind: ImportKind
 	}
 }
 
+/** `dev` is recorded but not compared: some filesystems get another device number at every mount. */
 function sameStamp(a: LegacySourceStamp, b: LegacySourceStamp): boolean {
-	return a.source === b.source && a.destination === b.destination && a.kind === b.kind && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs && a.dev === b.dev && a.ino === b.ino;
+	return a.source === b.source && a.destination === b.destination && a.kind === b.kind && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs && a.ino === b.ino;
+}
+
+function importManifest(root: string, now: (() => number) | undefined, report: MigrationReport): JsonStore<LegacySourceStamp> {
+	return new JsonStore<LegacySourceStamp>(join(root, LEGACY_MANIFEST_FILE), makeStoreOptions(validateLegacySourceStamp, now, report));
+}
+
+async function importedStamps(manifest: JsonStore<LegacySourceStamp>): Promise<Map<string, LegacySourceStamp>> {
+	return new Map((await manifest.load()).entries.map((entry) => [entry.id, entry]));
+}
+
+/**
+ * A missing working store means its rows expired or were closed and cleaned up: importing an unchanged
+ * source again would bring them back. Durable memory never expires, so its missing store is restored.
+ */
+async function alreadyImported(stamp: LegacySourceStamp, known: ReadonlyMap<string, LegacySourceStamp>): Promise<boolean> {
+	const previous = known.get(stamp.id);
+	return previous !== undefined && sameStamp(stamp, previous) && (stamp.kind !== "ltm" || (await regularFileExists(stamp.destination)));
+}
+
+async function recordImports(manifest: JsonStore<LegacySourceStamp>, imported: readonly LegacySourceStamp[], report: MigrationReport, label: string): Promise<void> {
+	if (imported.length === 0) return;
+	try {
+		await manifest.update((entries) => {
+			const next = new Map(entries.map((entry) => [entry.id, entry]));
+			for (const entry of imported) next.set(entry.id, entry);
+			return [...next.values()].sort((a, b) => a.source.localeCompare(b.source));
+		});
+	} catch (err) {
+		warning(report, `${label}: imported data but could not update the source manifest: ${String(err)}`);
+	}
 }
 
 async function regularFileExists(path: string): Promise<boolean> {
@@ -358,6 +389,7 @@ async function importFile(
 	now: (() => number) | undefined,
 	maxFileBytes: number,
 	memoryLock: string,
+	label: "legacy mind" | "scope alias",
 ): Promise<boolean> {
 	if (kind === "ltm" || kind === "stm") {
 		const validate = kind === "ltm" ? validateLongMemory : validateShortMemory;
@@ -368,7 +400,7 @@ async function importFile(
 		if (parsed.entries.length === 0) return true;
 		const store = new JsonStore<MemoryEntry>(destinationPath, makeStoreOptions(validate, now, report));
 		// Source IO remains outside the lock; only destination selection/merge shares foreground ordering.
-		return withFileLock(memoryLock, () => mergeImport(store, parsed.entries, report, legacyPath, "legacy mind", reconcileMemory));
+		return withFileLock(memoryLock, () => mergeImport(store, parsed.entries, report, legacyPath, label, reconcileMemory));
 	} else {
 		const parsed = await readLegacyStore<BacklogEntry>(legacyPath, validateBacklog, report, maxFileBytes);
 		if (parsed === null) return false;
@@ -376,7 +408,7 @@ async function importFile(
 		report.invalidEntries += parsed.invalidEntries;
 		if (parsed.entries.length === 0) return true;
 		const store = new JsonStore<BacklogEntry>(destinationPath, makeStoreOptions(validateBacklog, now, report));
-		return mergeImport(store, parsed.entries, report, legacyPath, "legacy mind", reconcileBacklog);
+		return mergeImport(store, parsed.entries, report, legacyPath, label, reconcileBacklog);
 	}
 }
 
@@ -518,39 +550,6 @@ async function mergeImport<E extends { id: string }>(
 	}
 }
 
-async function importAliasFile(
-	sourcePath: string,
-	destinationPath: string,
-	kind: ImportKind,
-	report: MigrationReport,
-	now: (() => number) | undefined,
-	maxFileBytes: number,
-	memoryLock: string,
-): Promise<void> {
-	if (!(await regularFileExists(sourcePath))) return;
-	report.filesScanned++;
-
-	if (kind === "ltm" || kind === "stm") {
-		const validate = kind === "ltm" ? validateLongMemory : validateShortMemory;
-		// Same `.bak` recovery as the legacy-root pass: nothing else ever opens the OLD alias filename
-		// (`mindPaths` only returns the new names), so this is the one pass that can rescue a torn one.
-		const parsed = await readLegacyStore<MemoryEntry>(sourcePath, validate, report, maxFileBytes);
-		if (parsed === null) return;
-		report.entriesSeen += parsed.entries.length;
-		report.invalidEntries += parsed.invalidEntries;
-		if (parsed.entries.length === 0) return;
-		await withFileLock(memoryLock, () => mergeImport(new JsonStore<MemoryEntry>(destinationPath, makeStoreOptions(validate, now, report)), parsed.entries, report, sourcePath, "scope alias", reconcileMemory));
-		return;
-	}
-
-	const parsed = await readLegacyStore<BacklogEntry>(sourcePath, validateBacklog, report, maxFileBytes);
-	if (parsed === null) return;
-	report.entriesSeen += parsed.entries.length;
-	report.invalidEntries += parsed.invalidEntries;
-	if (parsed.entries.length === 0) return;
-	await mergeImport(new JsonStore<BacklogEntry>(destinationPath, makeStoreOptions(validateBacklog, now, report)), parsed.entries, report, sourcePath, "scope alias", reconcileBacklog);
-}
-
 /**
  * A backlog record carries the persona segment that was current when it was written, and the segment
  * rule changed in 0.5.2 — so a record written by an older version no longer matches the live scope
@@ -621,18 +620,35 @@ export async function migrateCurrentScopeAliases(
 		{ kind: "stm", oldRelative: join("memory", "stm", `${oldProject}.json`), newRelative: join("memory", "stm", `${project}.json`) },
 		{ kind: "backlog", oldRelative: join("backlog", `${oldProject}.json`), newRelative: join("backlog", `${project}.json`) },
 	];
+	const manifest = importManifest(currentRoot, options.now, report);
+	let known: Map<string, LegacySourceStamp> | undefined;
+	const processed: LegacySourceStamp[] = [];
 	const visited = new Set<string>();
-	for (const alias of aliases) {
-		// A stable ordinary name has no alias to reconcile. This also guarantees
-		// the common path is a genuine no-op and does not bump store sequence.
-		if (alias.oldRelative === alias.newRelative) continue;
-		const destination = join(currentBase, alias.newRelative);
-		for (const root of roots) {
-			const sourcePath = join(root, alias.oldRelative);
-			if (sourcePath === destination || visited.has(sourcePath)) continue;
-			visited.add(sourcePath);
-			await importAliasFile(sourcePath, destination, alias.kind, report, options.now, maxFileBytes, memoryLock);
+	try {
+		for (const alias of aliases) {
+			// A stable ordinary name has no alias to reconcile. This also guarantees
+			// the common path is a genuine no-op and does not bump store sequence.
+			if (alias.oldRelative === alias.newRelative) continue;
+			const destination = join(currentBase, alias.newRelative);
+			for (const root of roots) {
+				const sourcePath = join(root, alias.oldRelative);
+				if (sourcePath === destination || visited.has(sourcePath)) continue;
+				visited.add(sourcePath);
+				if (!(await regularFileExists(sourcePath))) continue;
+				// Persona memory is imported here only on an explicit command, which always reads its source.
+				const stamp = alias.kind === "ltm" ? null : await sourceStamp(sourcePath, destination, alias.kind);
+				if (stamp && (await alreadyImported(stamp, known ??= await importedStamps(manifest)))) {
+					report.filesSkipped++;
+					continue;
+				}
+				report.filesScanned++;
+				// Nothing else opens an old alias filename, so this is also where its `.bak` can rescue a torn one.
+				if ((await importFile(sourcePath, destination, alias.kind, report, options.now, maxFileBytes, memoryLock, "scope alias")) && stamp) processed.push(stamp);
+			}
 		}
+	} finally {
+		// A later alias can fail on its own store; what was imported before it must not run again.
+		await recordImports(manifest, processed, report, "scope alias");
 	}
 	// After the filenames are reconciled, repair the persona segment embedded in the backlog records
 	// themselves — nothing else rewrites it, so the view would stay empty for the rest of time.
@@ -654,11 +670,8 @@ export async function migrateLegacyRoot(agentDir: string, options: LegacyMigrati
 	const memoryLock = memoryMutationLockPath({ shared: join(destinationRoot, "memory", "ltm", `${SHARED_SCOPE}.json`) });
 	const maxFiles = options.maxFiles ?? DEFAULT_MAX_FILES;
 	const maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
-	const manifest = new JsonStore<LegacySourceStamp>(
-		join(destinationRoot, LEGACY_MANIFEST_FILE),
-		makeStoreOptions(validateLegacySourceStamp, options.now, report),
-	);
-	const known = new Map((await manifest.load()).entries.map((entry) => [entry.id, entry]));
+	const manifest = importManifest(destinationRoot, options.now, report);
+	const known = await importedStamps(manifest);
 	const processed: LegacySourceStamp[] = [];
 	let recognized = 0;
 
@@ -680,13 +693,12 @@ export async function migrateLegacyRoot(agentDir: string, options: LegacyMigrati
 				const destination = join(destinationRoot, relativeFile);
 				try {
 					const stamp = await sourceStamp(source, destination, directory.kind);
-					const previous = stamp ? known.get(stamp.id) : undefined;
-					if (stamp && previous && sameStamp(stamp, previous) && (await regularFileExists(destination))) {
+					if (stamp && (await alreadyImported(stamp, known))) {
 						report.filesSkipped++;
 						continue;
 					}
 					report.filesScanned++;
-					if (await importFile(source, destination, directory.kind, report, options.now, maxFileBytes, memoryLock)) {
+					if (await importFile(source, destination, directory.kind, report, options.now, maxFileBytes, memoryLock, "legacy mind")) {
 						const committedStamp = stamp ?? (await sourceStamp(source, destination, directory.kind));
 						if (committedStamp) processed.push(committedStamp);
 					}
@@ -704,16 +716,6 @@ export async function migrateLegacyRoot(agentDir: string, options: LegacyMigrati
 			await handle?.close().catch(() => {});
 		}
 	}
-	if (processed.length > 0) {
-		try {
-			await manifest.update((entries) => {
-				const next = new Map(entries.map((entry) => [entry.id, entry]));
-				for (const entry of processed) next.set(entry.id, entry);
-				return [...next.values()].sort((a, b) => a.source.localeCompare(b.source));
-			});
-		} catch (err) {
-			warning(report, `legacy mind: imported data but could not update the source manifest: ${String(err)}`);
-		}
-	}
+	await recordImports(manifest, processed, report, "legacy mind");
 	return report;
 }

@@ -10,7 +10,6 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
 import { lstat, readdir, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
@@ -36,7 +35,7 @@ import {
 } from "./memory.ts";
 import { scanContent } from "./scanner.ts";
 import { memoryMutationLockPath, type Scope } from "./scope.ts";
-import { JsonStore, type JsonStoreOptions, type StoreFile, withFileLock } from "./store.ts";
+import { JsonStore, type JsonStoreOptions, type StoreFile, lockIsBusy, withFileLock } from "./store.ts";
 
 const STORE_VERSION = 1;
 
@@ -735,10 +734,12 @@ export class MindService {
 				const path = join(dir, name);
 				try {
 					if (/^\..+\.tmp-[a-f0-9]{32}$/.test(name)) {
-						if (now - (await lstat(path)).mtimeMs > 24 * 3_600_000) await unlink(path);
+						// A Windows copy keeps its source's modification time; ctime tells when this file appeared.
+						const { mtimeMs, ctimeMs } = await lstat(path);
+						if (now - Math.max(mtimeMs, ctimeMs) > 24 * 3_600_000) await unlink(path);
 					} else if (name.endsWith(".wakeowner")) {
 						if (ownerIsDead(path)) await unlink(path);
-					} else if (/^(?!.*\.json\.).+\.json$/.test(name) && path !== stm && path !== backlog && !existsSync(`${path}.lock`)) {
+					} else if (/^(?!.*\.json\.).+\.json$/.test(name) && path !== stm && path !== backlog && !(await lockIsBusy(`${path}.lock`))) {
 						if (dir === dirname(stm)) await new JsonStore(path, this.shortOpts).removeIf((rows) => pruneExpired(rows, now).length === 0);
 						else if (dir === dirname(backlog)) await new JsonStore(path, this.backlogOpts).removeIf((rows) => retainedBacklog(rows, now).length === 0);
 					}

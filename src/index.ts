@@ -59,7 +59,7 @@ const EMPTY_MIND_NOTICE = "⟢ pi-persona-mind — this persona's memory and bac
 /** Display-only transcript card for a due backlog wake. Never sent to the model; never starts a turn. */
 const WAKE_ENTRY_TYPE = "pi-persona-mind-wake";
 /** A stalled read must never freeze a turn: injection degrades to nothing past this deadline. */
-const INJECT_DEADLINE_MS = 750;
+const INJECTION_AWAIT_MS = 750;
 const MIGRATION_AWAIT_MS = 100;
 const MAX_TIMER_DELAY_MS = 2_147_000_000;
 const MAX_WAKE_REMINDERS = 20;
@@ -79,6 +79,8 @@ export interface ExtensionOptions {
 	agentDir?: string;
 	/** Maximum time lifecycle hooks wait for migration; the migration continues in the background. */
 	migrationAwaitMs?: number;
+	/** Maximum time a request waits for stored memory before it goes out without it. */
+	injectionAwaitMs?: number;
 	/** Injectable timer ceiling for testing long wake delays. */
 	wakeTimerMaxDelayMs?: number;
 	/** Narrow lifecycle seam for deterministic wake read/race tests. */
@@ -298,6 +300,7 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 		};
 	};
 	const migrationWaitMs = Math.max(0, opts.migrationAwaitMs ?? MIGRATION_AWAIT_MS);
+	const injectionWaitMs = Math.max(0, opts.injectionAwaitMs ?? INJECTION_AWAIT_MS);
 	const wakeTimerMaxDelayMs = Math.min(MAX_TIMER_DELAY_MS, Math.max(1, opts.wakeTimerMaxDelayMs ?? MAX_TIMER_DELAY_MS));
 	const ownerToken = `${hostname()}:${process.pid}:${++ownerInstanceSeq}`;
 	const warnings = new Set<string>();
@@ -1124,8 +1127,8 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 				...(isDelegatedLeg ? {} : { ...carried, onTopical }),
 				fixedBlocks: [isDelegatedLeg ? "" : MIND_REFERENCE, sessionBlock].filter(Boolean).map((text) => `${text}\n\n`),
 				...(memoryAnchor ? { leanReferenceTime: memoryAnchor.timestamp } : {}),
-			}).then((text) => { ranked = true; return text; }), INJECT_DEADLINE_MS, "", () => {
-				if (current()) surfaceWarning(ctx, `memory injection exceeded ${INJECT_DEADLINE_MS}ms and was skipped for this turn`);
+			}).then((text) => { ranked = true; return text; }), injectionWaitMs, "", () => {
+				if (current()) surfaceWarning(ctx, `memory injection exceeded ${injectionWaitMs}ms and was skipped for this turn`);
 			});
 		} catch (err) {
 			if (current()) surfaceWarning(ctx, `memory injection failed: ${err instanceof Error ? err.message : String(err)}`);

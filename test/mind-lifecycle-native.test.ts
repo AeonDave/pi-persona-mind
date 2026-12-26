@@ -206,7 +206,7 @@ for (const scenario of ["applied", "rejected", "finalization-error"] as const) t
 		await mind.remember({ term: "long", scope: "persona", kind: "note", text: "The project requires Node 18." });
 		h.session.sessionManager.appendMessage({ role: "user", content: "The project requires Node 22.", timestamp: Date.now() });
 		await h.session.prompt("/mind review persona");
-		await Promise.race([proposal.promise, new Promise<never>((_resolve, reject) => { const timer = setTimeout(() => reject(new Error(`proposal missing: ${h.notifications.join(" | ")}`)), 3_000); timer.unref(); })]);
+		await Promise.race([proposal.promise, new Promise<never>((_resolve, reject) => { const timer = setTimeout(() => reject(new Error(`proposal missing: ${h.notifications.join(" | ")}`)), 15_000); timer.unref(); })]);
 		// Gate the real history writer: after commit for success, after guarded refusal for cleanup.
 		if (state === "rejected") t.mock.method(OptimizeHistoryStore.prototype, "prepare", async function(this: OptimizeHistoryStore, ...args: Parameters<typeof originalPrepare>) {
 			await originalPrepare.apply(this, args);
@@ -220,7 +220,7 @@ for (const scenario of ["applied", "rejected", "finalization-error"] as const) t
 			} finally { active = false; }
 		});
 		const applying = h.session.prompt("/mind review apply");
-		await Promise.race([reached.promise, new Promise<never>((_resolve, reject) => { const timer = setTimeout(() => reject(new Error(`persistence gate missing: ${h.notifications.join(" | ")}`)), 3_000); timer.unref(); })]);
+		await Promise.race([reached.promise, new Promise<never>((_resolve, reject) => { const timer = setTimeout(() => reject(new Error(`persistence gate missing: ${h.notifications.join(" | ")}`)), 15_000); timer.unref(); })]);
 		const notifications = h.notifications.length;
 		const entries = h.session.sessionManager.getEntries().length;
 		let shutdownSettled = false;

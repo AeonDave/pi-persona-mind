@@ -39,6 +39,9 @@ function liveOwner() {
   };
 }
 
+/** These tests check whose memory a request carries, not the 750 ms after which a busy machine goes without. */
+const patientExtension: ExtensionFactory = (pi) => createExtension(pi, { injectionAwaitMs: 15_000 });
+
 async function seed(h: Harness) {
   for (const [persona, text] of [["alpha", ALPHA], ["beta", BETA]] as const) {
     const service = new MindService(resolveScope(h.agentDir, h.cwd, { persona }));
@@ -58,7 +61,7 @@ test("a Persona switch rebuilds the reference before the same native trigger in 
     });
   };
   try {
-    h = await runtimeHarness(root, createExtension, [owner.companion, fixture], { companion: false });
+    h = await runtimeHarness(root, patientExtension, [owner.companion, fixture], { companion: false });
     await h.bind();
     await seed(h);
     h.session.setActiveToolsByName(["select_beta", "memory"]);
@@ -89,7 +92,7 @@ for (const backToAlpha of [false, true]) {
     const reading = new Promise<void>((resolve) => { entered = resolve; });
     let pending: Promise<AgentToolCallOutcome> | undefined;
     try {
-      h = await runtimeHarness(root, createExtension, [owner.companion], { companion: false });
+      h = await runtimeHarness(root, patientExtension, [owner.companion], { companion: false });
       await h.bind();
       await seed(h);
       h.faux.setResponses([fauxAssistantMessage("Ready for nested recall.")]);
@@ -128,7 +131,7 @@ for (const reload of [false, true]) test(`the native cache warmer drops a revoke
   };
   let h: Harness | undefined;
   try {
-    h = await runtimeHarness(root, createExtension, [owner.companion, fixture], { companion: false, warmCache: true });
+    h = await runtimeHarness(root, patientExtension, [owner.companion, fixture], { companion: false, warmCache: true });
     await h.bind();
     await seed(h);
     assert.equal(h.session.settingsManager.getCacheWarmingMode(), "idle");

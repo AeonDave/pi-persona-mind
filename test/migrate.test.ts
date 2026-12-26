@@ -11,6 +11,7 @@ import { legacyContentId } from "../src/core/ids.ts";
 import { makeMemory, type MemoryEntry } from "../src/core/memory.ts";
 import { inspectStoreFile, migrateLegacyRoot, migrateCurrentScopeAliases } from "../src/core/migrate.ts";
 import { mindPaths, projectSlug, sanitizePersona } from "../src/core/scope.ts";
+import { MindService } from "../src/core/service.ts";
 
 let dir: string;
 before(async () => {
@@ -150,6 +151,25 @@ test("legacy migration caches unchanged source fingerprints across fresh calls a
 	assert.equal((await readEntries(join(agentDir, "persona-mind", "memory", "ltm", "custom.json"))).length, 2);
 });
 
+test("a missing durable store is restored, but remounting a disk does not import working notes again", async () => {
+	const agentDir = join(dir, "manifest-restore-agent");
+	const source = (tier: string) => join(agentDir, "pi-persona-mind", "memory", tier, "custom.json");
+	const destination = (tier: string) => join(agentDir, "persona-mind", "memory", tier, "custom.json");
+	await putStore(source("ltm"), [makeMemory({ term: "long", kind: "note", text: "durable legacy fact" }, 1_500_000)]);
+	await putStore(source("stm"), [makeMemory({ term: "short", kind: "note", text: "working legacy note" }, 1_500_000)]);
+	assert.equal((await migrateLegacyRoot(agentDir)).entriesAdded, 2);
+	for (const tier of ["ltm", "stm"]) await rm(destination(tier));
+	// Some filesystems get another device number at every mount; the files themselves are unchanged.
+	const manifest = join(agentDir, "persona-mind", ".legacy-import-v1.json");
+	const stamps = JSON.parse(await readFile(manifest, "utf8")) as { entries: { dev: string }[] };
+	for (const stamp of stamps.entries) stamp.dev = String(BigInt(stamp.dev) + 1n);
+	await writeFile(manifest, JSON.stringify(stamps), "utf8");
+
+	await migrateLegacyRoot(agentDir);
+	assert.equal(existsSync(destination("ltm")), true, "durable memory never expires, so its missing store is a loss to repair");
+	assert.equal(existsSync(destination("stm")), false, "a cleaned working store stays gone");
+});
+
 test("migration keeps destination conflicts and converges under concurrent importers", async () => {
 	const agentDir = join(dir, "conflict-agent");
 	const legacyPath = join(agentDir, "pi-persona-mind", "memory", "ltm", "elite.json");
@@ -201,6 +221,50 @@ test("scope alias migration moves a Windows case-folded project slug from the cu
 	assert.equal((reports[0]?.entriesAdded ?? 0) + (reports[1]?.entriesAdded ?? 0), 1);
 	assert.deepEqual(await readEntries(destinationPath), [entry]);
 	assert.equal(await readFile(oldPath, "utf8"), oldBytes, "alias migration is read-only on sources");
+});
+
+test("an acknowledged reminder from an old project filename is not imported again", async () => {
+	const agentDir = join(dir, "alias-acknowledged-agent");
+	const projectRoot = "C:\\Work\\Project";
+	const project = { realpath: () => "C:\\work\\project", platform: "win32" as const };
+	const slug = projectSlug(projectRoot, project);
+	const start = 3_000_000, later = start + 72 * 3_600_000;
+	const lead = makeBacklog({ text: "Restart the job", dueInSeconds: 3600 }, start);
+	const source = join(agentDir, "persona-mind", "backlog", `${oldProjectSlug(projectRoot, "win32")}.json`);
+	await putStore(source, [lead]);
+	const importAt = (now: number) => migrateCurrentScopeAliases(agentDir, "elite", projectRoot, { project, now: () => now });
+	const mindAt = (now: number) => new MindService({ persona: "elite", projectRoot, slug, paths: mindPaths(agentDir, "elite", slug) }, { now: () => now });
+	assert.equal((await importAt(start)).entriesAdded, 1);
+	assert.equal(await mindAt(later).acknowledgeDue([{ id: lead.id, dueAtEpochMs: lead.dueAtEpochMs! }]), 1);
+	assert.equal((await mindAt(later).sweepExpired()).backlogRemoved, 1);
+
+	const again = await importAt(later);
+	assert.equal(again.entriesAdded, 0);
+	assert.equal(again.filesSkipped, 1, "an unchanged source is not read again");
+	assert.deepEqual(await mindAt(later).pendingWakeItems(), []);
+
+	const added = makeBacklog({ text: "Check the queue" }, later);
+	await putStore(source, [lead, added]);
+	await importAt(later);
+	assert.ok((await mindAt(later).backlogList({ all: true })).some((entry) => entry.id === added.id), "a source an older Mind changed is imported again");
+});
+
+test("an alias import that fails halfway does not repeat the part it finished", async () => {
+	const agentDir = join(dir, "alias-halfway-agent");
+	const projectRoot = "C:\\Work\\Project";
+	const project = { realpath: () => "C:\\work\\project", platform: "win32" as const };
+	const paths = mindPaths(agentDir, "elite", projectSlug(projectRoot, project));
+	const old = `${oldProjectSlug(projectRoot, "win32")}.json`;
+	await putStore(join(agentDir, "persona-mind", "memory", "stm", old), [makeMemory({ term: "short", kind: "note", text: "imported once" }, 3_000_000)]);
+	await putStore(join(agentDir, "persona-mind", "backlog", old), [makeBacklog({ text: "cannot land" }, 3_000_000)]);
+	await mkdir(join(paths.backlog, ".."), { recursive: true });
+	await writeFile(paths.backlog, JSON.stringify({ version: 99, updatedAt: new Date(0).toISOString(), sequence: 1, entries: [] }), "utf8");
+	const attempt = () => migrateCurrentScopeAliases(agentDir, "elite", projectRoot, { project });
+	await assert.rejects(attempt(), "a store from a newer Mind is never overwritten");
+	assert.equal((await readEntries(paths.stm)).length, 1);
+	await rm(paths.stm);
+	await assert.rejects(attempt());
+	assert.equal(existsSync(paths.stm), false, "the finished half was recorded");
 });
 
 test("a retargeted project cannot inherit an alias import begun for its predecessor", async () => {

@@ -533,7 +533,7 @@ for working stores `.handoffs.json` and `.wakeowner`.
 
 Session start also cleans up for projects nobody reopened and for killed processes. It deletes a
 working store and its backup once every row has expired, day-old temporary files and wake owners
-whose local process is dead. A busy, damaged or partly live store, a pending alarm, durable memory,
+whose local process is dead. A lock left by a dead local process does not protect a store. A busy, damaged or partly live store, a pending alarm, durable memory,
 handoffs, receipts and quarantined files stay.
 
 Stores carry version, sequence, updatedAt and entries. Mutations use same-directory temporary writes,
@@ -545,6 +545,7 @@ while recovery waited takes precedence over the previously observed backup. Reco
 that new live state or replaces a healthy backup with the damaged/missing state it is repairing.
 Windows sharing conflicts during recovery-gate acquisition return to the existing bounded lock
 wait; they never authorize entering the protected callback or deleting another recovery gate.
+A writer that takes the freed lock before the recovering one is waited for the same way.
 Ordinary memory stores default to 10,000 entries and 4 MiB; writes over capacity fail without truncating
 existing facts. Backlog terminal retention and optimizer history have their own bounds. Retrieval and
 injection remain bounded independently of archive size.
@@ -559,6 +560,8 @@ do not change Mind's actual workspace identity or import another Pi's memory.
 
 Ordinary recovery and migrations preserve user data. Imports scan bounded historical layouts,
 deduplicate by semantic identity and reconcile the later record; originals are not removed.
+A manifest records each imported source. An unchanged working source is not imported again, even after
+cleanup deleted its store: its rows were closed or had expired. A missing durable store is restored.
 A background import is bounded per turn and may finish after the turn continues. Incomplete import
 means imported facts may not yet be available; it does not by itself prove corruption.
 While import is pending, startup/injection defer disk expiry cleanup instead of waiting again on
@@ -837,8 +840,8 @@ save/forget events, never reasoning, image bytes, arbitrary custom reports or to
 Message details are bounded to 32,000 characters with clipping disclosed. Search counts describe only
 that bounded window, not the user's complete conversation history. Tombstones remain historical events.
 
-Context inspection holds only the last block prepared by Mind in memory, including session notes,
-capture hints and omission notices. It never reconstructs a supposedly historical selection from today's
+Context inspection holds only the last block prepared by Mind in memory, including session notes
+and omission notices but not capture notices. It never reconstructs a supposedly historical selection from today's
 stores, and never claims to observe the provider payload. The existing UTF-8-bytes/3 planning estimator
 and injection policy remain unchanged. A new process has no prior prepared-context snapshot.
 
