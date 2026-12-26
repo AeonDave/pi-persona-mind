@@ -213,14 +213,14 @@ after(async () => {
 	await rm(dir, { recursive: true, force: true });
 });
 
-test("the Pi host floor comparison requires Pi 1.11.0 or later", () => {
+test("the Pi host floor comparison requires Pi 1.12.0 or later", () => {
 	assert.equal(isSupportedPiVersion("0.99.9"), false);
 	assert.equal(isSupportedPiVersion("1.9.1"), false);
-	assert.equal(isSupportedPiVersion("1.10.99"), false);
-	assert.equal(isSupportedPiVersion("1.11.0-rc.1"), false);
-	assert.equal(isSupportedPiVersion("1.11.0"), true);
-	assert.equal(isSupportedPiVersion("1.11.0+host.1"), true);
-	assert.equal(isSupportedPiVersion("1.11.1-alpha.1"), true);
+	assert.equal(isSupportedPiVersion("1.11.99"), false);
+	assert.equal(isSupportedPiVersion("1.12.0-rc.1"), false);
+	assert.equal(isSupportedPiVersion("1.12.0"), true);
+	assert.equal(isSupportedPiVersion("1.12.0+host.1"), true);
+	assert.equal(isSupportedPiVersion("1.12.1-alpha.1"), true);
 	assert.equal(isSupportedPiVersion("2.0.0"), true);
 	assert.equal(isSupportedPiVersion("unknown"), false);
 	assert.equal(isSupportedPiVersion("01.0.0"), false);

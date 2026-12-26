@@ -5,7 +5,7 @@ belongs in [CHANGELOG](../CHANGELOG.md); the user workflow is in [README](../REA
 
 ## Host and module boundaries
 
-Target the latest stable Pi only, currently 1.11.0, and Node >=26. All four development Pi packages
+Target the latest stable Pi only, currently 1.12.0, and Node >=26. All four development Pi packages
 are pinned together; runtime host/typebox packages remain optional wildcard peers. No second host
 runtime or historical hook-shape adapter is bundled. A development-only security override does not
 patch an installed host.
@@ -208,7 +208,7 @@ Mind checks the reference owner before returning its projection to Pi. Pi can aw
 handlers or provider preparation before dispatch. An owner switch in that interval can still send
 the projection prepared for the previous owner.
 
-Pi 1.11.0 warms eligible provider caches by replaying the original request context. Because the
+Pi 1.12.0 warms eligible provider caches by replaying the original request context. Because the
 warming decision supplies no request ID, Mind stops warming if a pending projection or the last
 assistant-confirmed request carries a revoked reference. Pi can retain a scheduled replay across
 `/reload`, so a new Mind instance also requests a stop until it sees its own request confirmed. A
@@ -218,7 +218,7 @@ accepts subsequent overrides, so a later extension can delay dispatch past an ow
 Mind's action. Requests already sent and copies retained by the provider are outside the hook's
 control. Pi's global `cacheWarming` setting defaults to `"idle"` for eligible, cost-effective
 requests; `"streaming"` limits warming to active runs and `"off"` disables warm requests.
-[Pi 1.11.0 settings](https://github.com/earendil-works/pi/blob/v1.11.0/packages/coding-agent/docs/settings.md)
+[Pi 1.12.0 settings](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/docs/settings.md)
 
 ## Cross-session handoffs
 
@@ -953,7 +953,7 @@ language detector, language-specific factor, local tokenizer execution or runtim
 The reference encoding is not the current model's billing counter, and eight curated vectors do not
 establish broad language coverage or justify automatic budget tuning. The runtime budget is unchanged.
 
-Tests isolate PI_PERSONA_* and use a throwaway profile, the actual Pi 1.11.0 SDK/tool pipeline and
+Tests isolate PI_PERSONA_* and use a throwaway profile, the actual Pi 1.12.0 SDK/tool pipeline and
 offline providers, and join session_shutdown before SDK disposal. Native session tests cover persisted
 reopen, branch/fork, in-memory behavior and owner revocation. Store tests cover lost writes, stale plans,
 invalid inputs, concurrent apply and a full-size store. Installed-host/package qualification complements

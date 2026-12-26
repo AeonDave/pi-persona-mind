@@ -16,7 +16,7 @@ Press **F10** to see what Mind saved and what it sent to the model.
 
 ## Quick start
 
-Mind requires **Pi 1.11.0**, **Node.js 26+** and **pi-persona 1.18.1+** loaded in the same
+Mind requires **Pi 1.12.0**, **Node.js 26+** and **pi-persona 1.18.1+** loaded in the same
 Pi instance. Use **Persona 2.0.0+** for review workers without inherited memory.
 Without Persona, Mind stays inactive.
 
