@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [2.1.0](https://github.com/AeonDave/pi-persona-mind/releases/tag/v2.1.0) - 2026-12-28
+
+- Include the [current benchmarks](docs/BENCHMARK.md) with the package. Separate memory retrieval and correction checks from Persona task outcomes.
+
 - Mind no longer restores a stale tool selection over Persona's restrictions at startup or
   reload. New hints respect the selected tools. Automatic session capture remains a separate setting.
 - A tool correction now refreshes the reference on the next request, including during

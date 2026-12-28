@@ -5,7 +5,7 @@ on one branch, share a rule across a repository, or carry a preference between p
 Press **F10** to see what Mind saved and what it last prepared for the model.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/AeonDave/pi-persona-mind/v2.0.1/assets/banner.png" width="540" alt="pi-persona-mind — durable memory for Pi">
+  <img src="https://raw.githubusercontent.com/AeonDave/pi-persona-mind/v2.1.0/assets/banner.png" width="540" alt="pi-persona-mind — durable memory for Pi">
 </p>
 
 [![CI](https://github.com/AeonDave/pi-persona-mind/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/AeonDave/pi-persona-mind/actions/workflows/test.yml)
@@ -25,10 +25,15 @@ pi install npm:@aeondave/pi-persona
 pi install npm:@aeondave/pi-persona-mind
 ```
 
+To pin the pair used for the 2.1 release checks, install
+`npm:@aeondave/pi-persona@3.2.0` and `npm:@aeondave/pi-persona-mind@2.1.0`
+with `pi install`. The experimental [target example](#try-a-target-with-a-project-rule)
+requires Persona 3.2.0 or later, not just the minimum companion version.
+
 Restart Pi or run `/reload`. Try this in a repository:
 
-1. **Save:** “Remember for this project: every schema change needs a migration.”
-2. **Check:** Press **F10**, then **→** twice to reach **Project**. The fact should be listed; press **s** to see where it was saved.
+1. **Save:** “Save this as a long-term project rule: every schema change needs a migration.”
+2. **Check:** Confirm a long-term project save, not just an automatic session note. Press **F10**, then **→** twice to reach **Project**. Press **s** to inspect the destination.
 3. **Reopen:** Start a fresh session in the same repo. Ask “What did we decide about schema changes?” In **F10**, press **Tab** for **Context**, the last reference Mind prepared.
 
 ## Features
@@ -58,7 +63,7 @@ disable the Mind extension.
 In a repository where the CSV format matters, send these as **two separate requests**:
 
 ```text
-Remember for this repository: CSV exports must keep the original column order.
+Save this as a long-term project rule: CSV exports must keep the original column order.
 /target Check the CSV exporter against the saved rule and report any mismatch.
 ```
 
@@ -81,27 +86,10 @@ conversations may need a fresh worker too.
 
 ## Quality and benchmarks
 
-The [supervision checks](docs/DESIGN.md#supervision-and-cost-checks) cover both extension load
-orders, restricted tools, worker reports and saved conversations. Against the previous development
-build, the two tool declarations shrank from 7,487 to 7,076 UTF-8 bytes with the same argument
-schemas. This measures the declarations, not the whole prompt or the provider's bill.
-
-In a [comparison with 2.0.1](docs/DESIGN.md#capture-and-correction-checks--2026-12-28), 362 of
-7,088 synthetic supervisor contexts gained a missing port correction. None lost an existing line.
-The extra context cost 0.16% more by Mind's estimate. The same study checks unwanted saves, scopes and
-expiry with two models.
-
-In a **Sonnet 5.5** development comparison, two synthetic profiles tested repeated questions,
-topic changes and a replaced fact. Persona and the 21 available tools stayed fixed.
-
-| Per 10 requests | Before tuning | After tuning |
-|---|---:|---:|
-| Exact answers | 10/10 | **10/10** |
-| Cache-write tokens | 17,714 | **14,802** (−16.4%) |
-| Estimated cost at catalog rates | $0.06442 | **$0.05668** (−12.0%) |
-
-Most savings came from the larger profile. These are development builds, not a comparison
-against the previous release or a billing guarantee. [Method and limits](docs/DESIGN.md#verification-boundaries) · [Windows, Linux and macOS CI](https://github.com/AeonDave/pi-persona-mind/actions/workflows/test.yml)
+[Current Mind benchmarks](docs/BENCHMARK.md) cover retrieval, corrections and
+what reaches the model. In 7,088 synthetic supervisor comparisons against 2.0.1,
+362 gained only the missing correction. No existing line was lost. This does
+not measure the quality of a completed user task.
 
 ## Choose what persists
 
