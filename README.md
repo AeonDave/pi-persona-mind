@@ -39,9 +39,15 @@ Restart Pi or run `/reload`. Try this in a repository:
 | **Keep prompts small** | Limits the supervisor's reference to about 2,400 estimated tokens. Persona's workers get only persona and shared facts, so put any project rule they need in the task. |
 | **Resume a job** | Ask for a handoff to save progress, references and the next step. Ask for it again in the next session; Mind doesn't load it by itself. Unfinished tasks can wait in a backlog for about 48 hours, with an optional reminder that doesn't start a model turn. |
 | **Audit a branch** | `/mind optimize inspect session` lists recent active saves without edits or a model call. |
+| **Check a missing fact** | If recall reports an incomplete store, the matches are still usable, but a missing result doesn't mean the fact was never saved. |
 | **Correct a fact** | Ask the agent to correct it. `/mind history project-long` keeps recent replaced versions. Only changes made by consolidation or `/mind review` can be undone. |
 
 ## Quality and benchmarks
+
+In a [comparison with 2.0.1](docs/DESIGN.md#capture-and-correction-checks--2026-12-28), 362 of
+7,108 synthetic contexts gained a missing port correction. None lost an existing line. The extra
+context cost 0.16% more by Mind's estimate. The same study checks unwanted saves, scopes and
+expiry with two models.
 
 In a **Sonnet 5.5** development comparison, two synthetic profiles tested repeated questions,
 topic changes and a replaced fact. Persona and the 21 available tools stayed fixed.

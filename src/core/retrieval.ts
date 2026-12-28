@@ -32,6 +32,19 @@ export interface RetrievalRank<T> {
 	normalizedTerms: string[];
 }
 
+/** Do not widen a path or a numbered subject to a different file or release,
+ * even when none of the selected facts matched that part of the query. */
+export function hasSpecificIdentifier(query: string): boolean {
+	const bounded = boundedQuery(query);
+	return /\p{N}/u.test(bounded) || repositoryPaths(bounded).length > 0;
+}
+
+/** Exact subject evidence already found by the ranker. Modifiers alone cannot link two facts. */
+export function exactSubjects(row: RetrievalRank<unknown>): string[] {
+	return [...row.textTerms, ...row.tagTerms].filter(term =>
+		!row.normalizedTerms.includes(term) && !NEGATION_AND_EXCEPTION.has(term) && !/^\d$/.test(term));
+}
+
 /** A subject term matching more than half of a store this large tells its entries apart less well. */
 const COMMON_TERM_MIN_ENTRIES = 8;
 
@@ -323,11 +336,17 @@ function dateTie(a: Pick<MemoryEntry, "lastSeenAt">, b: Pick<MemoryEntry, "lastS
 	return bValid - aValid;
 }
 
+/** The empty-query order, also used to render a stable reference without allocating a second full ranking. */
+export function compareMemoryOrder(a: MemoryEntry, b: MemoryEntry): number {
+	const tie = KIND_PRIORITY[a.kind] - KIND_PRIORITY[b.kind] || dateTie(a, b);
+	return tie !== 0 ? tie : compareStrings(a.id, b.id);
+}
+
 /**
  * Rank durable/working facts for a task or explicit recall. There is no synonym table, embedding,
  * or learned score: lexical matches (exact first, then the weaker identifier, accent and word-ending
  * bridges) and hand-authored tags explain every positive rank.
  */
 export function rankMemoryEntries(entries: readonly MemoryEntry[], query: string): RetrievalRank<MemoryEntry>[] {
-	return rankRetrievalEntries(entries, query, (a, b) => KIND_PRIORITY[a.kind] - KIND_PRIORITY[b.kind] || dateTie(a, b));
+	return rankRetrievalEntries(entries, query, compareMemoryOrder);
 }

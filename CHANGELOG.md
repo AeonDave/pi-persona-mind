@@ -1,5 +1,17 @@
 # Changelog
 
+## [Unreleased]
+
+- A quoted example or an immediately withdrawn request could leave an unwanted session note.
+  Mind now distinguishes those cases from a direct request, keeps qualifications after a quoted
+  value and no longer drops the start of words like “diritto” after “Ricorda”.
+- The automatic receipt says what is already saved for this session and distinguishes temporary
+  project facts from permanent saves. AUTO itself still saves only to the active branch.
+- Asking more precisely about an old fact could hide its correction. When space permits, the
+  supervisor now sees both, without displacing existing matches or changing worker limits.
+- If a store is only partly readable, `memory recall` names the affected scope and returns readable
+  matches instead of reporting an apparently definitive absence.
+
 ## [2.0.1](https://github.com/AeonDave/pi-persona-mind/releases/tag/v2.0.1) - 2026-12-26
 
 - Finished reminders and forgotten notes no longer come back after the cleanup of closed projects.

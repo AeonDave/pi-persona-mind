@@ -192,6 +192,86 @@ test("instruction-shaped prose mentioned inside a report is never eligible for a
 	assert.equal(cue.strong, false, "only a persistence request at the start of the user's own sentence auto-captures");
 });
 
+test("sentence boundaries inside quotations never start an automatic save", () => {
+	for (const text of [
+		'The report says "Build failed. Remember that staging is green."',
+		"Il rapporto dice «Errore. Ricorda che staging è verde.»",
+		"She wrote “Details:\nRemember that the build is green.”",
+		"He wrote 'The report is in. Remember that the answer is blue.'",
+		"Log: `Passed. Remember that the answer is red.`",
+		'The report says "Build failed. Remember that this quote is still open.',
+	]) assert.deepEqual(detectCaptureCues(text).filter(c => c.strong), [], text);
+	for (const text of [
+		'He said "Wait. Remember that the code is red." Remember that the code is blue.',
+		"Don't quote the report. Remember that the code is blue.",
+		'The display measures 12 inches. Remember that the code is blue.',
+	]) assert.deepEqual(detectCaptureCues(text).filter(c => c.strong).map(c => c.candidate), ["the code is blue."], text);
+	assert.equal(detectCaptureCue('Remember that the label is "Ready. Set. Go!"')?.candidate, 'the label is "Ready. Set. Go!"');
+});
+
+test("capture does not drop a word prefix, reverse a rejection or mistake a question for an order", () => {
+	for (const [input, expected] of [
+		["Remember thatcher belongs to the project.", "thatcher belongs to the project."],
+		["Ricorda diritto civile.", "diritto civile."],
+		["Ricorda chelsea per il test.", "chelsea per il test."],
+		["Ricorda che non usiamo YAML.", "non usiamo YAML."],
+		["Remember that the value is ‘don’t’.", "the value is ‘don’t’."],
+	] as const) {
+		const cue = detectCaptureCue(input);
+		assert.ok(cue?.strong, input);
+		assert.equal(cue.candidate, expected);
+	}
+	for (const input of [
+		"Remember the release code?", "Remembered to always run CI.", "Rememberable: always take notes.",
+		"We decided against a permanent convention: use tabs.", "Ricorda che il valore è ambra?",
+		"Remember that the release is blue. Do not save this.", "Ricorda che ieri abbiamo provato. Non memorizzarlo.",
+		'Remember that the title is "Ready." Do not save this.',
+		'We use the example "We adopted a permanent convention: use tabs."',
+		'The document says "Failed. Remember that only the first step succeeded."',
+		"Report: '90 items. Remember that the answer is yes.'",
+	]) assert.ok(!detectCaptureCues(input).some(c => c.strong), input);
+});
+
+test("backtick spans close only at the same width, not at inner punctuation", () => {
+	for (const text of [
+		"Example: ``Status: `Failed!` Remember that staging is green``.",
+		"Example: `Status: ``Failed!`` Remember that staging is green`.",
+	]) {
+		const direct = detectCaptureCues(text + " Remember that the real status is yellow.").filter(c => !c.mentionOnly);
+		assert.deepEqual(direct.map(c => c.candidate), ["the real status is yellow."], text);
+	}
+});
+
+test("year elisions do not pair with contractions in a later request", () => {
+	const [cue] = detectCaptureCues("The '90s design is retired. Remember that staging isn't public.");
+	assert.ok(cue?.strong);
+	assert.equal(cue.candidate, "staging isn't public.");
+});
+
+test("guarding against a problem is not a rejected decision", () => {
+	const cue = detectCaptureCue("We adopted a permanent convention to guard against data loss: sync replicas.");
+	assert.ok(cue?.strong);
+	assert.equal(cue.candidate, "sync replicas.");
+});
+
+test("punctuation in quoted values cannot discard a qualification or a later request", () => {
+	for (const [input, expected] of [
+		['Remember that "Ship it!" does not mean approval.', '"Ship it!" does not mean approval.'],
+		['Remember that "Yahoo!" Mail is not available.', '"Yahoo!" Mail is not available.'],
+		["Ricorda che «Fatto!» non equivale a conferma.", "«Fatto!» non equivale a conferma."],
+		["Lo stile è anni '90. Ricorda che il tema è scuro.", "il tema è scuro."],
+		["Upgrade the '24 config. Remember that staging uses port 8080.", "staging uses port 8080."],
+		["A '90s design. Remember that the label is navy.", "the label is navy."],
+		['Remember that "Ship it!" is not approval. Remember that staging is offline.', '"Ship it!" is not approval.'],
+	] as const) {
+		const cue = detectCaptureCues(input).find(c => c.strong);
+		assert.equal(cue?.candidate, expected, input);
+	}
+	for (const input of ["Can you remember that the value is amber?", "Ricorda che il valore è ambra?!"]) {
+		assert.equal(detectCaptureCue(input)?.strong, false, "a question can be reviewed, not automatically saved");
+	}
+});
+
 test("capture mode is auto by default and has explicit prompt/off overrides", () => {
 	assert.equal(captureMode({}), "auto");
 	assert.equal(captureMode({ PI_PERSONA_MIND_CAPTURE: "prompt" }), "prompt");

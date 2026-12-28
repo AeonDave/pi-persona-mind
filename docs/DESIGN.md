@@ -113,8 +113,11 @@ By default, `recall` searches all long-term stores plus working memory (`scope=b
 only the active branch. A fact present in multiple stores gets one result with all its locations.
 Each line shows the stored fact's coarse age. Equal scores and an empty query list the more recently
 recorded fact first (the timestamp the age counts from); equal scores then go by kind.
-The tool returns aligned IDs and targets in details. Use `read` with the exact ID and scope to
-inspect a full entry.
+The tool returns aligned IDs and targets in details. If a requested store is incomplete (for
+example, a row failed validation), recall still returns the readable matches. It names the affected
+stores in the text and in `details.incompleteTargets`, not their paths or invalid data. Even zero
+matches then say nothing about the unreadable records. A missing file or a complete recovery from
+backup is not a partial read. Use `read` with the exact ID and scope to inspect a full entry.
 
 ## Scope and companion integration
 
@@ -594,15 +597,20 @@ suppress late events; terminal rows have bounded retention. This is cooperative 
 In AUTO mode, strong direct-user persistence cues may be captured deterministically before the model
 starts, but every such capture is provisional and writes only a native active-branch session note—never
 external project/persona/shared memory, migration destinations, or the automatic pass's armed saves. This includes
-“remember”, “from now on”, and explicitly durable/permanent wording. The receipt says session-only, says
-no durable store was written, and invites a separate deliberate scoped memory call if broader retention
-matches actual user intent; it does not forbid deliberate durable curation. A session append failure has
-no durable fallback. Prompt mode remains nudge-only and off disables detection/capture. Quoted, fenced,
-peer, worker, extension-follow-up and unattributed content are not direct-user capture input. Leading
-negation such as “Never remember that …” is not stripped into a positive capture request. Decision
-extraction also rejects negation in a premise it would discard before `:`. Negative wording inside an
-affirmative fact (“Remember that I never …” or “We decided …: never …”) remains valid. Automatic capture
-recognizes English and Italian cues only. No-cue input skips migration waits.
+“remember”, “from now on”, and explicitly durable/permanent wording. The receipt distinguishes
+this session's note from a deliberate save for another session: `term=short` with the requested
+TTL for temporary project facts, `term=long` with explicit scope for durable facts. An append failure has no
+durable fallback. Prompt mode remains nudge-only and off disables detection/capture. Quoted, fenced,
+peer, worker, extension-follow-up and unattributed content are not direct-user capture input.
+
+A quoted example alone or a leading refusal like “Never remember that …” triggers neither a save
+nor a suggestion to save. Quoted values inside a request keep their punctuation and qualifiers.
+A question is not an automatic instruction. An immediate “Don't save this.” or “Non memorizzarlo.”
+cancels the preceding candidate before any append. This is a sentence heuristic, not general intent
+recognition or deletion of earlier notes. Decision extraction also rejects negation in a premise it
+would discard before `:`. Negative wording inside an affirmative fact (“Remember that I never …”
+or “We decided …: never …”) remains valid. Automatic capture recognizes English and Italian cues
+only. No-cue input skips migration waits.
 Lifecycle/current-input/owner generations prevent stale capture notices; accepted notes stay with the
 original native owner and are never copied to a replacement session. Asynchronous status reads use that
 same owner guard: results and failures from a previous owner cannot replace the current owner's counts
@@ -730,8 +738,18 @@ port moved to 9090". A fact stored in two tiers is probed once and gets at most 
 later fact already paired, or itself a match, is skipped. One shared word is a subject only while few
 records use it: the later fact must share a path, two words or tags of the matched fact, or one word
 or tag that at most three records of the store contain. Rows already shown as standing rules are
-skipped. The pairing is lexical: a correction that shares no word with the fact it corrects is not
-found, and an unrelated newer fact that shares a rare word can be. Saving a correction with
+skipped.
+
+Adding “port” to “restart the dev server” can make the newer fact itself a match, but too weak
+to take a slot. The supervisor can use an unused pair for this case. For a selected match without
+a partner, take the newest unseen update sharing an exact query subject (not a modifier or fuzzy
+match) present in at most three matching rows. Skip this extra step for queries naming a path or
+containing a number: a product name alone must not bring in another release. Extra rows only use
+space left after the existing selection, in their own enabled tiers. The four-probe and two-pair
+limits still apply; worker projections get no extra rows.
+
+Both rules are lexical: a correction that shares no word with the fact it corrects can be missed,
+and an unrelated newer fact that shares a rare word can be included. Saving a correction with
 `supersedes` replaces the old fact instead. The supervisor resolves conflicting defaults by applicable scope first:
 active session, working, durable project, persona, shared. Recency breaks ties within a scope.
 This guides interpretation, not a hard-coded semantic decision or permission to write.
@@ -913,6 +931,73 @@ match remains. Unrelated rows injected go from 22 to 17 in the development set a
 the held-out set; each case runs alone, so a request that matches nothing has no earlier request to
 carry. The repository's `test/memory-evaluation.test.ts` pins these values. These small synthetic sets and their
 labels are inspectable regression evidence, not an external benchmark or a semantic-quality claim.
+
+### Capture and correction checks · 2026-12-28
+
+The release could save “Remember …” from the second sentence of a quotation, or save a request
+immediately followed by “Non memorizzarlo.” A separate retrieval failure depended on the query:
+adding “port” made the newer value a match but left it outside the entry cap. The older 8080
+remained visible without 9090. The historical `eval:memory` report was identical before and after;
+it did not detect any of these failures.
+
+To compare against a **trusted** local checkout of 2.0.1 (`3dfaf8a`, with development dependencies)
+run the following from this checkout. The script imports the other checkout's renderer, not its
+extension or any user store:
+
+```sh
+node --import tsx --import ./test/setup/hermetic-env.ts scripts/compare-context.ts /path/to/2.0.1
+```
+
+The 7,108 synthetic comparisons vary query, carried context, fixed space for session notes, project
+cap, token budget and profile, including shared rules, working facts and taken/due backlog items.
+In 362 cases the new block added **only** the missing correction. No previously visible line was
+lost, duplicated or pushed past the estimate; all 20 worker projections were identical. Estimated
+tokens including fixed space rose from 4,158,022 to 4,164,804 (+0.16%); these are overlapping test
+configurations, not a workload distribution. While developing this check, a smaller profile exposed
+an older setup detail winning over the latest update. A separate tight-budget check caught extra
+unrelated rows when the last hidden update fit. Both have focused regression tests in `inject.test.ts`.
+
+A separate Windows render-only probe alternated the two versions on the same all-matching data.
+For 6, 160 and 12,500 notes, warm median times were 0.53 → 0.59, 2.00 → 1.80 and 154.73 → 152.38 ms.
+At 12,500 notes the first render took 486 → 532 ms and warm p90 was 186 → 197 ms (11 warm samples).
+The output was identical. This measures neither file I/O nor the complete 750 ms injection deadline.
+
+For the live check, Pi 1.12.0 and Persona Dev at `cc339d30` built the SDK request for each isolated
+synthetic user input with only `memory` and `backlog` declared. OpenAI `gpt-6.1-terra` and `gpt-6-luna`
+each made one low-effort decision per case (512 output tokens, 60 s, no retry). The first three
+versions rotated by case, in reverse order on Luna. The last row is a **later check on those same
+cases** with Luna's cases reversed, not another randomized arm or a held-out test.
+
+| Version | Terra /12 | Luna /12 | SDK tokens | Cache reads | Trial seconds | Catalog USD |
+|---|---:|---:|---:|---:|---:|---:|
+| 2.0.1 | 9 | 8 | 84,170 | 17,920 | 59.686 | 0.036402 |
+| Earlier local AUTO wording | 9 | 9 | 84,460 | 33,024 | 59.989 | 0.024787 |
+| First candidate | 12 | 11 | 83,611 | 32,512 | 62.935 | 0.019419 |
+| Revised candidate | 12 | 12 | 83,687 | 26,624 | 53.292 | 0.025162 |
+
+- Each version got both project saves, a persona save, a shared save and both two-hour saves
+  right on both models. Only matching proposals were executed, through the SDK in disposable
+  stores. Checks required the test value, the right destination, one stored record and exactly
+  two hours for temporary facts. AUTO itself never wrote outside the branch. This panel did
+  **not** show an improvement in the durable save rate.
+- Both earlier versions wrote an unwanted session note in the quotation and withdrawal cases
+  despite answering `OK`. Neither candidate did. All versions passed the explicit refusal and
+  direct port controls. Getting the current port required both visible evidence and the exact
+  answer `9090`. In the harder restart question Terra proposed recall on both earlier versions;
+  Luna proposed recall on 2.0.1 and answered `8080` on the local version. Both candidates exposed
+  both numbers and received the right answer. A recall might succeed on another turn.
+- The session-only request required one automatic note and an answer without another call.
+  On Luna, 2.0.1 and the first candidate proposed another session save. Neither proposal ran.
+  The first candidate lost that case relative to the earlier local version. The revision
+  restored the explicit confirmation that the note already covers this session, while separating
+  temporary from permanent retention. Both models then acknowledged the correct value and limit.
+
+These 96 decisions used 335,928 SDK tokens and 235.902 summed trial seconds including setup and
+teardown, about $0.10577 at catalog rates. Cache reads differed despite requesting no retention;
+reported cache writes were zero. This is not a billing comparison or evidence that one sentence
+caused the change. The offline checks do not replay inference. The next useful check is on fresh,
+multi-turn examples with the full tool catalog, including recovery after recall and ambiguous
+requests. Do not trade known correct outcomes for a smaller prompt.
 
 ### Cache, scope and intent checks · 2026-12-16
 

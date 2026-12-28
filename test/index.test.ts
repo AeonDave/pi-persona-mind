@@ -1133,6 +1133,7 @@ test("AUTO captures direct persistence cues as session notes only, isolated by p
 	assert.match(result ?? "", /le persona sono configurazione, non logica hardcoded/i, "the captured note is a memory row of the reference");
 	assert.doesNotMatch(result ?? "", /pi-persona-mind —/, "the receipt is not part of the reference");
 	assert.match(notice ?? "", /session.only|active.branch session note/i);
+	assert.match(notice ?? "", /A new session will not see them/);
 	assert.match(notice ?? "", /no durable|not durable|broader.*scope/i);
 	assert.ok(notices.some((message) => /session.only|session note/i.test(message)), "the operator gets an exact session-only receipt");
 	assert.equal(activeNotes().length, 1, "before_agent_start must not duplicate the input capture");
@@ -1711,6 +1712,7 @@ test("a direct persistence cue is captured once as a session note and does not d
 	assert.equal(status.some((s) => /worth remembering/.test(s)), false, "a captured cue is not suggested again");
 	assert.ok(result.notice, "a strong cue reaches the model as a hidden notice");
 	assert.match(result.notice, /session.only|active.branch session note/i);
+	assert.match(result.notice, /A new session will not see them/);
 	assert.match(result.notice, /no durable|not durable|broader.*scope/i);
 	assert.equal(manager.getBranch().filter((entry) => entry.type === "custom" && entry.customType === SESSION_NOTE_ENTRY_TYPE).length, 1);
 	assert.equal(manager.getBranch().some((entry) => entry.type === "custom" && entry.customType === "pi-persona-mind-auto-attempt"), false, "capture does not queue or record automatic durable optimization");
@@ -2838,12 +2840,40 @@ test("a notice's details hold the digest of each acknowledged cue and never the 
 	await s.shutdown();
 });
 
+test("AUTO never turns a quoted second sentence or a withdrawn request into a native note", async () => {
+	const s = noticeSession("notice-quoted-intent");
+	await s.start();
+	try {
+		const notes = () => s.manager.getBranch().filter(e => e.type === "custom" && e.customType === SESSION_NOTE_ENTRY_TYPE);
+		for (const prompt of [
+			'Report: "Failed. Remember that the release uses green."',
+			"Il rapporto dice «Errore. Ricorda che la porta è 443.»",
+			"Remember that staging is offline. Don't save this.",
+			"Never remember that the label is red. Do not write any notes.",
+		]) {
+			const notice = await s.run(prompt);
+			assert.equal(notes().length, 0, prompt);
+			assert.doesNotMatch(notice?.content ?? "", /retained as|worth keeping|memory remember/i);
+		}
+		const direct = await s.run("Remember for this project for two hours that staging is offline.");
+		assert.equal(notes().length, 1);
+		assert.match(direct?.content ?? "", /That covers this session's work\. A new session will not see them/);
+		assert.match(direct?.content ?? "", /term=short.*ttlHours/);
+		assert.match(direct?.content ?? "", /term=long.*scope/);
+		const reports = Array.from({ length: 5 }, (_, i) => `Report: "Remember that the sample is ${i}."`);
+		await s.run([...reports, "Ricorda che preferisco il blu."].join("\n"));
+		assert.equal(notes().length, 2, "quoted mentions must not use the direct request allowance");
+		assert.match(s.last.reference ?? "", /preferisco il blu/);
+	} finally { await s.shutdown(); }
+});
+
 test("a repeated strong cue that saves nothing new yields no notice, and never the provenance nudge", async () => {
 	const s = noticeSession("notice-strong-repeat");
 	await s.start();
 	const prompt = "Ricorda che il codice di rilascio è quarzo-19.";
 	const first = await s.run(prompt);
 	assert.match(first?.content ?? "", /retained as/);
+	assert.match(first?.content ?? "", /A new session will not see them\. No durable save.*term=short.*term=long.*scope/, "the receipt must not read as the end of a permanent request");
 	for (const again of [prompt, prompt]) assert.equal(await s.run(again), undefined);
 	await s.shutdown();
 });

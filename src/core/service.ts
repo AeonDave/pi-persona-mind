@@ -488,7 +488,7 @@ export class MindService {
 	 * Identity injection prefers the persona copy, explicit discovery the most recently seen. */
 	private async visibleFacts(targets: readonly OptimizeTarget[], prefer: "persona" | "recent") {
 		const stores = this.memoryStores();
-		const loaded = await Promise.all(targets.map(async (target) => ({ target, file: await stores[target].load() })));
+		const loaded = await Promise.all(targets.map(async (target) => ({ target, ...await stores[target].loadChecked() })));
 		const now = this.now();
 		const facts = new Map<string, { entry: MemoryEntry; locations: FactLocations }>();
 		for (const { target, file } of loaded) {
@@ -506,16 +506,16 @@ export class MindService {
 				if (target === "project" && entry.expiresAt) fact.locations.workingExpiresAt = new Date(entry.expiresAt).toISOString();
 			}
 		}
-		return facts;
+		return { facts, incompleteTargets: loaded.filter(read => !read.complete).map(read => read.target) };
 	}
 
-	private longMemories() {
-		return this.visibleFacts(["shared", "persona"], "persona");
+	private async longMemories() {
+		return (await this.visibleFacts(["shared", "persona"], "persona")).facts;
 	}
 
 	/** Discovery metadata (where the fact is stored, its coarse age) follows each ranked slot and is never persisted. */
 	async recall(query: string, term: MemoryReadScope, max: number) {
-		const facts = await this.visibleFacts(memoryTargets(term), "recent");
+		const { facts, incompleteTargets } = await this.visibleFacts(memoryTargets(term), "recent");
 		const now = this.now();
 		const all = recall(Array.from(facts.values(), (fact) => fact.entry), query, now, { max: Number.MAX_SAFE_INTEGER });
 		const page = all.slice(0, clampRecallMax(max));
@@ -526,7 +526,7 @@ export class MindService {
 			if (guarded.withheld) withheldUnsafe++;
 			return guarded.withheld ? { ...entry, text: guarded.text } : entry;
 		});
-		return { hits, locations, total: all.length, withheldUnsafe };
+		return { hits, locations, total: all.length, withheldUnsafe, incompleteTargets };
 	}
 
 	/** Remove a memory by id from every memory tier it appears in. Returns how many were removed. */

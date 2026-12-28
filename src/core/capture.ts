@@ -5,7 +5,7 @@
  * can either persist (only for direct, explicit user intent) or surface as a gentle candidate.
  *
  * No LLM, no network: just cues. A cue is auto-eligible only when the persistence request starts
- * the user's own sentence; instruction-shaped prose quoted inside a report remains nudge-only.
+ * the user's own sentence; a quoted example alone prompts neither a write nor a save suggestion.
  */
 
 import { memoryExcerpt, type MemoryKind } from "./memory.ts";
@@ -21,6 +21,8 @@ export interface CaptureCue {
 	 *  that", "for future reference") — as opposed to casual "always/never"/"I prefer" or a cue
 	 *  quoted inside a report. AUTO may capture only this high-confidence class, session-locally. */
 	strong: boolean;
+	/** A mention or a refusal is not a request, even for an optional save prompt. */
+	mentionOnly?: true;
 	/** The durable fact with the cue phrase removed when it can be done deterministically. */
 	candidate: string;
 }
@@ -65,11 +67,14 @@ function isDirectDurableDecision(sentence: string): boolean {
 	// Reject negation anywhere in a premise that extraction would discard. Otherwise inspect
 	// only before the adoption verb: a negative fact remains eligible and keeps its wording.
 	const premiseEnd = colon >= 0 && sentence.slice(colon + 1).trim() ? colon : action.index;
-	return !/\b(?:never|not|non|mai)\b|n['’]t\b/i.test(sentence.slice(0, premiseEnd));
+	return !/\b(?:never|not|non|mai|decided\s+against)\b|n['’]t\b/i.test(sentence.slice(0, premiseEnd));
 }
 
-/** Split into sentences on ., !, ?, newline — coarse but enough to isolate the cued clause. */
-function sentences(text: string): string[] {
+const QUOTES = new Map([['"', '"'], ["'", "'"], ["“", "”"], ["‘", "’"], ["«", "»"]]);
+
+/** Keep quoted material with its introduction. An inner sentence cannot start a
+ * direct request, and an explicitly requested quoted value must stay intact. */
+function sentences(text: string) {
 	// Foreign/quoted material is data, not the user's own persistence request. Parse Markdown fences
 	// linearly so an unclosed fence also consumes the rest; a regex that requires a closing ``` would
 	// turn malformed pasted code into durable memory. Four-space/tab-indented code is data too.
@@ -88,30 +93,69 @@ function sentences(text: string): string[] {
 		if (/^(?: {4,}|\t)/.test(line) || /^\s*>/.test(line)) continue;
 		prose.push(line);
 	}
-	return prose
-		.join("\n")
-		.split(/(?<=[.!?])\s+|\n+/)
-		.map((s) => s.trim())
-		.filter(Boolean);
+	const body = prose.join("\n");
+	// An apostrophe inside a contraction cannot close a quotation.
+	let lastApostrophe = -1;
+	for (const match of body.matchAll(/'(?![\p{L}\p{N}])/gu)) lastApostrophe = match.index;
+	const parts: { text: string; direct: string }[] = [];
+	let start = 0, plainStart = 0;
+	let close: string | undefined;
+	let plain: string[] = [];
+	function finish(end: number) {
+		const text = body.slice(start, end).trim();
+		if (!close) plain.push(body.slice(plainStart, end));
+		if (text) parts.push({ text, direct: plain.join(" ").trim() });
+		start = plainStart = end;
+		plain = [];
+	}
+	for (let i = 0; i < body.length; i++) {
+		const at = i;
+		// Treat each Markdown backtick run as one delimiter, including inside a span.
+		if (body[i] === "`") while (body[i + 1] === "`") i++;
+		const ch = body.slice(at, i + 1);
+		if (close) {
+			if (ch !== close || ((ch === "'" || ch === "’") && /[\p{L}\p{N}]/u.test(body[i + 1] ?? ""))) continue;
+			close = undefined;
+			plainStart = i + 1;
+			// Punctuation inside a quoted value is not a boundary: in “Ship it!”
+			// does not mean approval, the qualification belongs to the same fact.
+			if (!/[.!?]/.test(body[at - 1] ?? "")) continue;
+			const next = body.slice(i + 1).trimStart();
+			if (!REFUSAL.test(next) && !WITHDRAWAL.test(next) && !CUE_PREFIXES.some(prefix => prefix.re.test(next))) continue;
+		} else if (ch.startsWith("`") || (QUOTES.has(ch) && (at === 0 || /[\s([{=:]/.test(body[at - 1]!)))) {
+			// A year elision with no closing quote ('90, '90s, '24) isn't reported speech.
+			if (ch === "'" && i >= lastApostrophe && /^\d{2}s?\b/i.test(body.slice(i + 1, i + 5))) continue;
+			plain.push(body.slice(plainStart, at));
+			close = QUOTES.get(ch) ?? ch;
+			continue;
+		} else if (ch !== "\n" && !/[.!?]/.test(ch)) continue;
+		if (ch === "\n" || /\s/.test(body[i + 1] ?? "")) finish(i + 1);
+	}
+	finish(body.length);
+	return parts;
 }
 
+const REFUSAL = /^(?:(?:please\s+)?(?:never|do not|don['’]t)\s+(?:remember|save|store|keep in mind)|non\s+(?:memorizzare|salvare|ricordare))\b/i;
+const WITHDRAWAL = /^(?:(?:do not|don['’]t) (?:save|store|remember) (?:this|that|it)|non (?:salvarlo|memorizzarlo|ricordarlo))[.!]?$/i;
+
 const CUE_PREFIXES: readonly { re: RegExp; explicit: boolean }[] = [
-	{ re: /^\s*(?:please\s+)?(?:remember(?:\s+that)?|keep\s+in\s+mind(?:\s+that)?|don'?t\s+forget(?:\s+that)?|for\s+future\s+reference|commit\s+(?:this\s+)?to\s+memory(?:\s+that)?)\s*[,;:\-]?\s*(.+)$/i, explicit: true },
-	{ re: /^\s*(?:i\s+(?:want|need)\s+you\s+to\s+remember(?:\s+that)?)\s*[,;:\-]?\s*(.+)$/i, explicit: true },
-	{ re: /^\s*(?:from\s+now\s+on|going\s+forward|in\s+the\s+future)\s*[,;:\-]?\s*(.+)$/i, explicit: true },
-	{ re: /^\s*(?:per\s+favore\s+)?(?:ricorda(?:ti)?(?:\s+(?:che|di))?|tieni\s+(?:a\s+mente|presente)(?:\s+che)?|non\s+dimentica(?:re|rti)(?:\s+che)?|memorizza(?:\s+che)?|segnati(?:\s+che)?|conserva\s+in\s+memoria(?:\s+che)?|salva(?:lo)?\s+(?:in|nella)\s+memoria(?:\s+che)?)\s*[,;:\-]?\s*(.+)$/i, explicit: true },
-	{ re: /^\s*(?:voglio\s+che\s+tu\s+ricordi(?:\s+che)?)\s*[,;:\-]?\s*(.+)$/i, explicit: true },
-	{ re: /^\s*(?:da\s+ora\s+in\s+poi|da\s+questo\s+momento|d['’]ora\s+in\s+poi|in\s+futuro|per\s+il\s+futuro)\s*[,;:\-]?\s*(.+)$/i, explicit: true },
-	{ re: /^\s*(?:i(?:'d)?\s+prefer|prefer\s+that|preferisco|preferirei)\s*[,;:\-]?\s*(.+)$/i, explicit: false },
-	{ re: /^\s*(?:note\s+that|nota\s+che)\s*[,;:\-]?\s*(.+)$/i, explicit: false },
+	{ re: /^\s*(?:please\s+)?(?:remember(?:\s+that)?|keep\s+in\s+mind(?:\s+that)?|don'?t\s+forget(?:\s+that)?|for\s+future\s+reference|commit\s+(?:this\s+)?to\s+memory(?:\s+that)?)(?![\p{L}\p{M}\p{N}_])/iu, explicit: true },
+	{ re: /^\s*(?:i\s+(?:want|need)\s+you\s+to\s+remember(?:\s+that)?)(?![\p{L}\p{M}\p{N}_])/iu, explicit: true },
+	{ re: /^\s*(?:from\s+now\s+on|going\s+forward|in\s+the\s+future)(?![\p{L}\p{M}\p{N}_])/iu, explicit: true },
+	{ re: /^\s*(?:per\s+favore\s+)?(?:ricorda(?:ti)?(?:\s+(?:che|di))?|tieni\s+(?:a\s+mente|presente)(?:\s+che)?|non\s+dimentica(?:re|rti)(?:\s+che)?|memorizza(?:\s+che)?|segnati(?:\s+che)?|conserva\s+in\s+memoria(?:\s+che)?|salva(?:lo)?\s+(?:in|nella)\s+memoria(?:\s+che)?)(?![\p{L}\p{M}\p{N}_])/iu, explicit: true },
+	{ re: /^\s*(?:voglio\s+che\s+tu\s+ricordi(?:\s+che)?)(?![\p{L}\p{M}\p{N}_])/iu, explicit: true },
+	{ re: /^\s*(?:da\s+ora\s+in\s+poi|da\s+questo\s+momento|d['’]ora\s+in\s+poi|in\s+futuro|per\s+il\s+futuro)(?![\p{L}\p{M}\p{N}_])/iu, explicit: true },
+	{ re: /^\s*(?:i(?:'d)?\s+prefer|prefer\s+that|preferisco|preferirei)(?![\p{L}\p{M}\p{N}_])/iu, explicit: false },
+	{ re: /^\s*(?:note\s+that|nota\s+che)(?![\p{L}\p{M}\p{N}_])/iu, explicit: false },
 ];
 
-function candidateFor(sentence: string): { text: string; explicit: boolean } {
+function candidateFor(sentence: string, prose: string): { text: string; explicit: boolean } {
 	// A Markdown/list marker is presentation owned by the user, not part of the requested fact.
 	// Block quotes were already excluded by `sentences`, so accepting a bullet here does not turn
 	// quoted foreign material into an automatic write.
-	const direct = sentence.replace(/^\s*(?:(?:[-+*])\s+(?:\[[ xX]\]\s+)?|(?:\d+[.)])\s+)/, "");
-	if (isDirectDurableDecision(direct)) {
+	const bullet = /^\s*(?:(?:[-+*])\s+(?:\[[ xX]\]\s+)?|(?:\d+[.)])\s+)/;
+	const direct = sentence.replace(bullet, "");
+	if (isDirectDurableDecision(prose.replace(bullet, "")) && isDirectDurableDecision(direct)) {
 		const colon = direct.indexOf(":");
 		const afterColon = colon >= 0 ? direct.slice(colon + 1).trim() : "";
 		const text = afterColon || direct;
@@ -120,12 +164,10 @@ function candidateFor(sentence: string): { text: string; explicit: boolean } {
 	// "Always remember" reinforces consent; stripping "never" would reverse a refusal.
 	const withoutAlways = direct.replace(/^\s*always\s+/i, "");
 	for (const prefix of CUE_PREFIXES) {
-		const match = prefix.re.exec(direct) ?? (withoutAlways !== direct ? prefix.re.exec(withoutAlways) : null);
-		const candidate = match?.[1]?.trim();
-		if (candidate) {
-			const text = candidate;
-			return { text, explicit: prefix.explicit && /[\p{L}\p{N}]/u.test(text) };
-		}
+		const match = prefix.re.exec(withoutAlways);
+		if (!match) continue;
+		const text = withoutAlways.slice(match[0].length).trim().replace(/^[,;:\-]\s*/, "");
+		return { text: text || direct, explicit: prefix.explicit && /[\p{L}\p{N}]/u.test(text) };
 	}
 	return { text: direct, explicit: false };
 }
@@ -135,18 +177,26 @@ function candidateFor(sentence: string): { text: string; explicit: boolean } {
 export function detectCaptureCues(userText: string): CaptureCue[] {
 	if (typeof userText !== "string" || !userText.trim()) return [];
 	const found: CaptureCue[] = [];
-	for (const sentence of sentences(userText)) {
+	const mentions: CaptureCue[] = [];
+	const parts = sentences(userText);
+	for (const [index, { text: sentence, direct }] of parts.entries()) {
+		if (WITHDRAWAL.test(sentence) || WITHDRAWAL.test(parts[index + 1]?.text ?? "")) continue;
 		for (const cue of CUES) {
 			if (!cue.re.test(sentence)) continue;
 			const snippet = memoryExcerpt(sentence, MAX_SNIPPET);
-			const candidate = candidateFor(sentence);
-			if (found.some((prior) => prior.kind === cue.kind && prior.strong === candidate.explicit && prior.candidate === candidate.text)) break;
-			found.push({ snippet, kind: cue.kind, term: "session", strong: candidate.explicit, candidate: candidate.text });
+			if (REFUSAL.test(direct) || (direct !== sentence && !CUES.some(pattern => pattern.re.test(direct)))) {
+				if (mentions.length < 4) mentions.push({ snippet, kind: cue.kind, term: "session", strong: false, candidate: sentence, mentionOnly: true });
+				break;
+			}
+			const candidate = candidateFor(sentence, direct);
+			const strong = candidate.explicit && !/\?[!?]*$/.test(sentence);
+			if (found.some(prior => prior.kind === cue.kind && prior.strong === strong && prior.candidate === candidate.text)) break;
+			found.push({ snippet, kind: cue.kind, term: "session", strong, candidate: candidate.text });
 			break;
 		}
 		if (found.length >= 4) break;
 	}
-	return found;
+	return [...found, ...mentions].slice(0, 4);
 }
 
 /** The first durable cue in `userText`, or null. Returns the cued sentence + a suggested kind. */

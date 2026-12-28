@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -40,7 +40,7 @@ function makeToolHarness(activity?: MindActivityRunner) {
 	const mind = {
 		inspectionScope: () => ({ persona: "elite", projectRoot: "/work/project", ...(state.homeWorkspace ? { homeWorkspace: true as const } : {}) }),
 		remember: async (input: unknown) => { calls.nativeRememberInputs.push(input); return { ok: true, entry: nativeEntry }; },
-		recall: async (_query: string, scope: string) => { calls.mindRecall.push(scope); return { hits: [nativeEntry], locations: [{ targets: ["persona"], age: "today" }], total: 1, withheldUnsafe: 0 }; },
+		recall: async (_query: string, scope: string) => { calls.mindRecall.push(scope); return { hits: [nativeEntry], locations: [{ targets: ["persona"], age: "today" }], total: 1, withheldUnsafe: 0, incompleteTargets: [] }; },
 		readMemory: async (id: string, scope: string) => ({ ok: true, entries: [{ entry: { ...nativeEntry, id }, target: scope === "short" ? "project" : "persona" }], total: 1, withheld: 0 }),
 		forget: async () => { calls.nativeForget++; return { removed: 1 }; },
 		promote: async () => ({ ok: true, entry: nativeEntry }),
@@ -557,9 +557,37 @@ function realHarness(readClock: (now: number) => number = (now) => now) {
 	registerMemoryTool({ registerTool: (definition: unknown) => { tool = definition as typeof tool; } } as never, (() => mind) as never, sessionMemory);
 	const run = async (params: Record<string, unknown>) => tool!.execute("call", params, undefined, undefined, ctx);
 	const save = (text: string, extra: Record<string, unknown> = {}) => run({ action: "remember", term: "long", scope: "project", kind: "note", text, ...extra });
-	return { run, save, clock, mind, sessionMemory, ctx };
+	return { run, save, clock, mind, sessionMemory, ctx, paths: scope.paths };
 }
 const HOUR = 3_600_000;
+
+test("recall distinguishes an incomplete store from absence, without discarding healthy rows", async () => {
+	const h = realHarness();
+	const path = h.paths.projectLtm;
+	const search = (scope = "project") => h.run({ action: "recall", scope, query: "fixture" });
+	const missing = await search();
+	assert.match(missing.content[0]!.text, /No matches in scope=project/);
+	assert.equal(missing.details.incompleteTargets, undefined);
+	const valid = makeMemory({ term: "long", kind: "note", text: "Visible fixture" }, now);
+	const envelope = (entries: unknown[]) => JSON.stringify({ version: 1, sequence: 1, updatedAt: new Date(now).toISOString(), entries });
+	mkdirSync(join(path, ".."), { recursive: true });
+	for (const entries of [[], [valid]]) {
+		writeFileSync(path, envelope([...entries, { text: "INVALID_PRIVATE_ROW" }]));
+		const partial = await search();
+		assert.match(partial.content[0]!.text, /incomplete.*project\/long/i);
+		assert.doesNotMatch(partial.content[0]!.text, /No matches in scope|INVALID_PRIVATE_ROW/);
+		assert.deepEqual(partial.details.incompleteTargets, ["project-long"]);
+		assert.deepEqual(partial.details.ids, entries.map(e => e.id));
+		if (entries.length) assert.match(partial.content[0]!.text, /Visible fixture/);
+		assert.equal((await search("persona")).details.incompleteTargets, undefined);
+		assert.equal((await search("short")).details.incompleteTargets, undefined);
+	}
+	writeFileSync(path + ".bak", envelope([valid]));
+	writeFileSync(path, "{torn");
+	const restored = await search();
+	assert.deepEqual(restored.details.ids, [valid.id]);
+	assert.equal(restored.details.incompleteTargets, undefined);
+});
 
 test("a supersedes id that matches nothing keeps the save and says nothing was replaced; a real one carries its receipt", async () => {
 	const h = realHarness();

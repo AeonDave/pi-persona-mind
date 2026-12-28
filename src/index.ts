@@ -941,7 +941,7 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 		lifecycleGeneration: number,
 		inputGeneration: number,
 	): CaptureNotice | undefined => {
-		const cues = detectCaptureCues(text);
+		const cues = detectCaptureCues(text).filter(cue => !cue.mentionOnly);
 		if (cues.length === 0) return undefined;
 		const explicit = capturePolicy === "auto" ? cues.filter((cue) => cue.strong) : [];
 		const ownerCurrent = captureMemoryOwner(ctx);
@@ -976,7 +976,7 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 			const persistentSession = stored.every(({ storage }) => storage === "session");
 			const disposition = created === 0 ? "already retained" : "retained";
 			const lifetime = persistentSession ? "native active-branch session notes" : "session-only notes in memory, lost on restart";
-			hint = `⟢ pi-persona-mind — ${disposition} as ${lifetime}: ${ids.join(", ")}. No durable store was written; for broader retention, call memory remember with an explicit scope.`;
+			hint = `⟢ pi-persona-mind — ${disposition} as ${lifetime}: ${ids.join(", ")}. That covers this session's work. A new session will not see them. No durable save. If requested beyond this session, use memory remember: term=short for temporary project facts (ttlHours if specified), term=long with explicit scope for durable facts.`;
 			if (created > 0) {
 				const count = `${created} session note${created === 1 ? "" : "s"}`;
 				try {
@@ -1221,7 +1221,7 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 				} else if (nudgeEnabled && provenance !== "extension") {
 					// A current programmatic path may lack direct-input provenance: nudge only. Never auto-write
 					// here because an extension-authored follow-up is indistinguishable from direct user input.
-					const cue: CaptureCue | undefined = directInputPrompt === undefined ? undefined : detectCaptureCues(directInputPrompt)[0];
+					const cue: CaptureCue | undefined = directInputPrompt === undefined ? undefined : detectCaptureCues(directInputPrompt).find(candidate => !candidate.mentionOnly);
 					if (cue && !cueHinted.has(cueKey(cue.snippet))) {
 						suggest(ctx, `worth remembering? memory remember (${cue.kind})`);
 						if (cue.strong) {

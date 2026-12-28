@@ -3,7 +3,7 @@
 import type { BacklogEntry } from "./backlog.ts";
 import { DEFAULT_MEMORY_CONTEXT_TOKENS, estimateTokens, fitContextItems, type ContextBudgetCandidate } from "./context-budget.ts";
 import { ageLabel, compactMemoryText, type MemoryEntry, MAX_MEMORY_TEXT_CHARS, memoryContentKey, memoryExcerpt, nearExpiry } from "./memory.ts";
-import { bareContinuation, compareRelevance, rankMemoryEntries, rankRetrievalEntries, selectionOrder, type RetrievalRank } from "./retrieval.ts";
+import { bareContinuation, compareMemoryOrder, compareRelevance, exactSubjects, hasSpecificIdentifier, rankMemoryEntries, rankRetrievalEntries, selectionOrder, type RetrievalRank } from "./retrieval.ts";
 import { scanContent } from "./scanner.ts";
 
 // The lean label is part of the persisted worker prompt contract. Do not
@@ -79,6 +79,7 @@ interface InjectionItem {
 	hasTopic: boolean;
 	pinned: boolean;
 	priority: number;
+	supplement?: boolean;
 	fallback: boolean;
 }
 
@@ -222,11 +223,8 @@ function sameSubject(pool: readonly MemoryEntry[], text: string, accept: (entry:
  * probe. The reference ranks applicable scopes before age within a scope. This pairs
  * facts by wording; a correction in other words needs `supersedes`.
  */
-function laterFacts(matches: readonly RetrievalRank<MemoryEntry>[], all: readonly MemoryEntry[], shown: ReadonlySet<MemoryEntry>): Map<MemoryEntry, number> {
+function laterFacts(matches: readonly RetrievalRank<MemoryEntry>[], all: readonly MemoryEntry[], shown: ReadonlySet<MemoryEntry>) {
 	const matched = new Set(matches.map((row) => row.entry));
-	// A common term can match the entire store. There is then no candidate
-	// to pair, so avoid up to four additional rankings of the same pool.
-	if (all.every((entry) => matched.has(entry) || shown.has(entry))) return new Map();
 	// A fact stored in two tiers is one match and one later fact, not two.
 	const used = new Set<string>();
 	const probes: RetrievalRank<MemoryEntry>[] = [];
@@ -238,15 +236,56 @@ function laterFacts(matches: readonly RetrievalRank<MemoryEntry>[], all: readonl
 		probes.push(row);
 	}
 	const later = new Map<MemoryEntry, number>();
-	for (const { entry, score } of probes) {
+	// If all rows match, only the cap can hide a correction. Don't rank the full store again.
+	if (all.every(entry => matched.has(entry) || shown.has(entry))) return { later, unpaired: probes };
+	const unpaired: RetrievalRank<MemoryEntry>[] = [];
+	for (const probe of probes) {
+		const { entry, score } = probe;
 		if (later.size >= MAX_LATER_FACTS) break;
 		const since = timestamp(entry.lastSeenAt);
 		const hit = sameSubject(all, entry.text, (other) => !matched.has(other) && !shown.has(other) && timestamp(other.lastSeenAt) > since && !used.has(memoryContentKey(other)));
-		if (!hit) continue;
-		later.set(hit, score);
-		used.add(memoryContentKey(hit));
+		if (hit) {
+			later.set(hit, score);
+			used.add(memoryContentKey(hit));
+		} else unpaired.push(probe);
 	}
-	return later;
+	return { later, unpaired };
+}
+
+/** A more specific question can turn a correction into a weak match outside the cap.
+ * Reuse the query evidence rather than re-ranking the store. Only spend unused pairs
+ * on a newer match sharing a distinctive exact subject with a row actually selected. */
+function overflowPairs(matches: readonly RetrievalRank<MemoryEntry>[], probes: readonly RetrievalRank<MemoryEntry>[],
+	listed: ReadonlySet<string>, limit: number): MemoryEntry[] {
+	const subjects = new Map<string, MemoryEntry[]>();
+	const anchors = probes.filter(row => listed.has(memoryContentKey(row.entry)));
+	for (const row of anchors) for (const term of exactSubjects(row)) subjects.set(term, []);
+	for (const row of matches) {
+		if (!subjects.size) return [];
+		for (const term of exactSubjects(row)) {
+			const group = subjects.get(term);
+			if (!group) continue;
+			if (group.length === MAX_SUBJECT_SPREAD) subjects.delete(term);
+			else group.push(row.entry);
+		}
+	}
+	const extra = new Map<string, MemoryEntry>();
+	for (const row of anchors) {
+		const since = timestamp(row.entry.lastSeenAt);
+		// Prefer the most recent update across all qualifying terms. Query word order
+		// should not put an older setup detail ahead of the newer correction.
+		const candidates = exactSubjects(row).flatMap(term => subjects.get(term) ?? [])
+			.sort((a, b) => timestamp(b.lastSeenAt) - timestamp(a.lastSeenAt));
+		for (const entry of candidates) {
+			if (timestamp(entry.lastSeenAt) <= since) continue;
+			const key = memoryContentKey(entry);
+			if (listed.has(key) || extra.has(key)) continue;
+			extra.set(key, entry);
+			break;
+		}
+		if (extra.size >= limit) break;
+	}
+	return [...extra.values()];
 }
 
 /**
@@ -310,6 +349,7 @@ export function renderMindSelection(input: RenderMindInput): { text: string; top
 	const query = input.query ?? "";
 	// Rank once per query, then apply the same policy within each authorized tier.
 	const rank = (text: string) => ({
+		query: text,
 		durable: rankMemoryEntries([...ltm, ...projectLtm], text),
 		working: rankMemoryEntries(stm, text),
 		backlog: rankRetrievalEntries(backlog, text),
@@ -328,7 +368,7 @@ export function renderMindSelection(input: RenderMindInput): { text: string; top
 	const shortTerm = new Set(stm);
 	const common = input.shared ?? new Set<MemoryEntry>();
 	// Kind, then recency: the order of an empty query, and of every rendered section.
-	const canonical = [...rankMemoryEntries([...ltm, ...projectLtm], ""), ...rankMemoryEntries(stm, "")].map((row) => row.entry);
+	const canonical = [...ltm, ...projectLtm].sort(compareMemoryOrder).concat(stm.slice().sort(compareMemoryOrder));
 	const position = new Map(canonical.map((entry, index) => [entry, index]));
 	// Shared rules keep their own allowance: a newer persona rule cannot evict them.
 	const own = canonical.filter((entry) => identity.has(entry) && !common.has(entry));
@@ -336,7 +376,8 @@ export function renderMindSelection(input: RenderMindInput): { text: string; top
 	const goal = canonical.find((entry) => identity.has(entry) && entry.kind === "objective");
 	const cores = [standingCore([own, shared]), standingCore([canonical.filter((entry) => !identity.has(entry) && !shortTerm.has(entry))]), standingCore([canonical.filter((entry) => shortTerm.has(entry))])] as const;
 	const shown = new Set<MemoryEntry>([...cores.flatMap((core) => [...core.invariants, ...core.rules]), ...(goal ? [goal] : [])]);
-	const later = laterFacts([...durable, ...working].filter((row) => row.hasTopic).sort((a, b) => b.score - a.score), canonical, shown);
+	const topicalRows = [...durable, ...working].filter(row => row.hasTopic).sort((a, b) => b.score - a.score);
+	const { later, unpaired } = laterFacts(topicalRows, canonical, shown);
 	const lean = input.lean === true;
 	const ltmPick = pickTier(durable.filter((row) => identity.has(row.entry)), cores[0], goal, later, input.now, lean);
 	const projectPick = pickTier(durable.filter((row) => !identity.has(row.entry)), cores[1], undefined, later, input.now, lean);
@@ -347,6 +388,17 @@ export function renderMindSelection(input: RenderMindInput): { text: string; top
 	const selectedLtm = stable(chooseTier(ltmPick, cleanLimit(budget.ltm, DEFAULT_BUDGET.ltm), listed));
 	const selectedProject = stable(chooseTier(projectPick, cleanLimit(budget.projectLtm, DEFAULT_PROJECT_BUDGET), listed));
 	const selectedStm = stable(chooseTier(stmPick, cleanLimit(budget.stm, DEFAULT_BUDGET.stm), listed));
+	const supplements = new Set<MemoryEntry>();
+	if (!lean && unpaired.length && later.size < MAX_LATER_FACTS && listed.size < canonical.length && !hasSpecificIdentifier(ranks.query)) {
+		for (const entry of overflowPairs(topicalRows, unpaired, listed, MAX_LATER_FACTS - later.size)) {
+			const tier = identity.has(entry) ? selectedLtm : shortTerm.has(entry) ? selectedStm : selectedProject;
+			if (!tier.length) continue;
+			listed.add(memoryContentKey(entry));
+			supplements.add(entry);
+			tier.push(entry);
+			stable(tier);
+		}
+	}
 	// Taken, due and on-topic items take the backlog cap first; the block lists them in stored order.
 	const backlogOrder = new Map(backlog.map((entry, index) => [entry, index]));
 	const urgent = ranks.backlog.filter((row) => row.entry.state === "taken" || row.entry.dueAtEpochMs !== undefined || row.hasTopic).sort((a, b) =>
@@ -409,6 +461,7 @@ export function renderMindSelection(input: RenderMindInput): { text: string; top
 				score: scoreByEntry.get(entry) ?? 0,
 				hasTopic: topics.has(entry),
 				pinned: pins.has(entry),
+				supplement: supplements.has(entry),
 			});
 		}
 	};
@@ -432,7 +485,9 @@ export function renderMindSelection(input: RenderMindInput): { text: string; top
 
 	const candidates: ContextBudgetCandidate<InjectionItem>[] = pool
 		.slice()
-		.sort((a, b) => Number(b.pinned) - Number(a.pinned) || compareRelevance(a, b) || Number(a.fallback) - Number(b.fallback) || a.priority - b.priority || a.order - b.order)
+		// Overflow pairs may fill spare space, never displace a previously admitted row.
+		.sort((a, b) => Number(!!a.supplement) - Number(!!b.supplement) || Number(b.pinned) - Number(a.pinned)
+			|| compareRelevance(a, b) || Number(a.fallback) - Number(b.fallback) || a.priority - b.priority || a.order - b.order)
 		.map((value) => ({ value, ...(value.pinned ? { pinned: true } : {}) }));
 
 	// A supervisor may receive separate session notes alongside this block.
@@ -468,7 +523,8 @@ export function renderMindSelection(input: RenderMindInput): { text: string; top
 	// Preserve the complete, query-independent projection where possible. Under
 	// pressure, spare slots are not a reason to fill the reference with unrelated
 	// rows. Bound the fallback lines together; the hard fit still counts everything.
-	const crowded = !lean && (Object.values(hiddenBeforeTokenFit).some(Boolean)
+	// A supplement means the entry cap was binding, even if it fills the last gap.
+	const crowded = !lean && (supplements.size > 0 || Object.values(hiddenBeforeTokenFit).some(Boolean)
 		|| estimateTokens([...(input.fixedBlocks ?? []), render(pool)]) > maxTokens);
 	let allowance = maxTokens / 4;
 	const admitted = !crowded ? candidates : candidates.filter(({ value }) => {

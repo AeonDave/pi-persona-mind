@@ -160,7 +160,7 @@ export function registerMemoryTool(pi: MindToolRegistrar, getMind: GetMind, sess
 		promptGuidelines: [
 			"Cross-session task handoff: action=handoff, operation save/list/read/complete/forget. Explicit, bounded, possibly stale snapshots, never auto-injected; complete needs a resolution; pending items are historical.",
 			"Incomplete reference? Recall distinctive words, tags or paths (scope=session for branch notes); read full IDs and recheck stale or conflicting facts.",
-			"Save a fact only if useful later and wanted; skip secrets, declined saves and repo-derived facts. Choose lifetime and scope from meaning; users need not name them. Narrowest fit: session = uncertain or one task (models, strategies, constraints); short = temporary project facts; long = durable. Same repo across personas → project, not shared. Clarify ambiguous wider intent. AUTO saves only a session note; don't duplicate it. Changed fact: recall it, save with supersedes=<old id>; session note: forget it, then save; otherwise both stay. Unfinished work → backlog.",
+			"Save a fact only if useful later and wanted; skip secrets, declined saves and repo-derived facts. Choose lifetime and scope from meaning; users need not name them. Narrowest fit: session = uncertain or one task (models, strategies, constraints); short = temporary project facts; long = durable. Same repo across personas → project, not shared. Clarify ambiguous wider intent. AUTO saves only a session note, not a durable fact. Changed fact: recall it, save with supersedes=<old id>; session note: forget it, then save; otherwise both stay. Unfinished work → backlog.",
 			"Local overrides win: session > working > project > persona > shared, then age. For a memory audit: optimize inspect scope=session lists branch saves. Read related facts across scopes. Judge by intent, keep local overrides, ask if unclear. Verify the destination before any authorized scoped removal. Consolidate: inspect, read full facts, check evidence, stage with exceptions and provenance, review before/after. Apply only as authorized.",
 		],
 		description: [
@@ -405,9 +405,13 @@ async function runMemoryAction(mind: MindService, params: MemoryToolParams, ctx:
 			return say(`${result.hits.length} session note(s)${result.withheld ? ` of ${result.total}` : ""}:\n${lines.join("\n")}${result.withheld ? `\n… +${result.withheld} more; narrow the query or raise max.` : ""}`, { ok: true, storage: result.storage, count: result.hits.length, total: result.total, withheld: result.withheld, max: result.max, ids: result.hits.map((note) => note.id) });
 		}
 		const nativeScope = params.scope ?? "both";
-		const { hits, locations, total, withheldUnsafe } = await mind.recall(query, nativeScope, max);
+		const { hits, locations, total, withheldUnsafe, incompleteTargets } = await mind.recall(query, nativeScope, max);
 		const targets = locations.map((location) => location.targets);
-		if (hits.length === 0) {
+		// Only disclose trusted scope labels. Store diagnostics can contain paths or invalid data.
+		const warning = incompleteTargets.length
+			? `Incomplete recall (${incompleteTargets.map(locationLabel).join(", ")}): only readable records were searched. Missing results do not prove absence.\n`
+			: "";
+		if (hits.length === 0 && !warning) {
 			const hint = nativeScope === "both" ? " Search active-branch notes separately with scope=session." : "";
 			return say(`No ${query ? "matches" : "facts"} in scope=${nativeScope}.${hint}`, { ok: true, count: 0, total, max, withheld: 0, withheldUnsafe, ids: [], targets });
 		}
@@ -425,8 +429,10 @@ async function runMemoryAction(mind: MindService, params: MemoryToolParams, ctx:
 				: locationLabel(target));
 			return `- [${entry.id}] (${labels.join(", ")} · ${entry.kind} · ${age}) ${compactMemoryText(entry.text, 80)}`;
 		});
-		return say(`${hits.length} recalled${withheld > 0 ? ` of ${total}` : ""}:\n${lines.join("\n")}${more ? `\n${more}` : ""}`, {
+		const count = `${hits.length} recalled${withheld > 0 ? ` of ${total}` : ""}`;
+		return say(`${warning}${count}${lines.length ? `:\n${lines.join("\n")}` : "."}${more ? `\n${more}` : ""}`, {
 			ok: true,
+			...(warning ? { incompleteTargets } : {}),
 			targets,
 			count: hits.length,
 			total,

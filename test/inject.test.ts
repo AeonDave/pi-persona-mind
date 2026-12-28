@@ -476,6 +476,15 @@ test("a later fact sits beside the cap, is not displaced by a rule already shown
 	// Four matches fill the cap: the later fact is still listed beside it and nothing is counted as hidden.
 	const full = render([stale, correction, ...others]);
 	assert.match(full, /moved to 9090/);
+	// A weak topic match outside the cap should not lose its eligibility as a later fact.
+	const one = render([stale, correction, others[0]!], "restart the dev server port", 1);
+	assert.match(one, /port 8080/);
+	assert.match(one, /moved to 9090/, "prefer the most recent matching update, not the earliest query word");
+	assert.doesNotMatch(one, /NODE_ENV/);
+	const precise = render([stale, correction, ...others], "restart the dev server port");
+	assert.equal(precise, full, "naming port must not remove its correction or move the reference");
+	const old = fact("note", "Local HTTP port was 7070.", 310);
+	assert.doesNotMatch(render([stale, old, ...others], "restart the dev server port"), /7070/);
 	assert.match(full, /port 8080/);
 	assert.doesNotMatch(full, /not shown/);
 	// With a slot left, the matches take the cap and the next row fills what remains; the later fact adds its own row.
@@ -498,6 +507,69 @@ test("a later fact sits beside the cap, is not displaced by a rule already shown
 	const pair = render([warmup, moved, unrelated, ...prose], "is the staging service up?", 2);
 	assert.match(pair, /five minutes after a deploy/);
 	assert.ok(!pair.includes("Gateway cache"));
+});
+
+test("adding the last hidden update cannot reopen the allowance for unrelated rows", () => {
+	const input = {
+		persona: "dev", now: T0, query: "restart the dev server port", stm: [], backlog: [],
+		ltm: [0, 1].map(i => fact("note", `Invoice ${i} ${"regional invoice. ".repeat(18)}`, 10 + i)),
+		projectLtm: [
+			fact("note", "The dev server listens on port 8080.", 180),
+			fact("note", "Local HTTP port moved to 9090.", 3),
+		],
+		budget: { tokens: 600, ltm: 3, projectLtm: 1, stm: 5, backlog: 6 },
+	};
+	const block = renderMind(input);
+	assert.equal(block.match(/Invoice [01]/g)?.length, 1, "the overflow slot is for the update, not extra fallback");
+	assert.match(block, /9090/);
+	assert.match(block, /8080/);
+	assert.match(block, /\+1 long-term/);
+});
+
+test("overflow corrections use spare pairing and token slots, not a worker slot or another visible fact", () => {
+	const old = fact("note", "Orchid export socket was 7070", 40);
+	const moved = fact("note", "Socket moved to 9090. The value comes from the current regional proxy configuration.", 2);
+	const queued = fact("note", "Orchid export must finish before backup", 30);
+	const other = fact("note", "Orchid export supports local formats", 20);
+	const input = { persona: "dev", ltm: [old, queued, other, moved], stm: [], backlog: [], now: T0, query: "orchid export socket" };
+	const budget = { ltm: 3, stm: 2, backlog: 2 };
+	const block = renderMind({ ...input, budget });
+	for (const entry of input.ltm) assert.ok(block.includes(entry.text), entry.text);
+	assert.equal(renderMind({ ...input, query: "ok", fallbackQuery: input.query, budget }), block);
+	assert.doesNotMatch(renderMind({ ...input, lean: true, budget }), /9090/);
+	assert.doesNotMatch(renderMind({ ...input, budget: { ...budget, ltm: 0 } }), /7070|9090/);
+	const tight = renderMind({ ...input, budget: { ...budget, tokens: estimateTokens(block) - 1 } });
+	assert.doesNotMatch(tight, /9090/);
+	for (const entry of [old, queued, other]) assert.ok(tight.includes(entry.text), entry.text);
+	assert.match(tight, /\+1 long-term/);
+
+	const oldProject = fact("note", "Orchid export socket was 7070", 40);
+	const project = renderMind({ ...input, ltm: [oldProject], projectLtm: [queued, other, moved], budget: { ...budget, projectLtm: 2 } });
+	assert.match(project, /9090/);
+	const copy = fact("note", old.text, 10);
+	const copies = renderMind({ ...input, ltm: [old], projectLtm: [copy, queued, other, moved], budget: { ...budget, projectLtm: 2 } });
+	assert.equal(copies.match(/7070/g)?.length, 1, "content shared across tiers counts as one probe");
+	assert.match(copies, /9090/);
+	const unrelated = fact("note", "Never replace unrelated details", 1);
+	const negated = renderMind({ ...input, ltm: [fact("note", "Never change orchid export", 30), unrelated],
+		query: "never change orchid export details", budget: { ...budget, ltm: 1 } });
+	assert.doesNotMatch(negated, /unrelated details/);
+});
+
+test("overflow pairing never widens a precise path, release or numbered identifier to another subject", () => {
+	for (const [query, expected, unrelated] of [
+		["quasar 2.8.1 handshake", "Quasar 2.8.1 uses handshake A", "Quasar 2.8.2 uses B"],
+		["quasar 2.8.1 handshake", "Quasar handshake requires mTLS", "Quasar 2.8.2 permits plaintext"],
+		["orbit service src/main.ts", "Orbit service in src/main.ts", "Orbit task in tests/main.ts"],
+		["project aurora node42", "Aurora node42 uses cobalt", "Aurora node43 uses green"],
+	] as const) {
+		const block = renderMind({
+			persona: "dev", ltm: [fact("note", expected, 40), fact("note", unrelated, 1)],
+			stm: [], backlog: [], now: T0, query, budget: { ltm: 1, stm: 0, backlog: 0 },
+		});
+		assert.ok(block.includes(expected), query);
+		assert.ok(!block.includes(unrelated), query);
+	}
 });
 
 test("a delegated worker's block stays within its entry cap: matches first, then standing rules", () => {
