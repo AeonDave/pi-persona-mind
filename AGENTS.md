@@ -11,6 +11,7 @@ coupled through a versioned local companion handshake to
 - Hermetic choke point: `node --import tsx --import ./test/setup/hermetic-env.ts --test test/*.test.ts`
 - Installed Pi 1.12.0 qualification: `node --import tsx scripts/qualify-host.mjs <absolute-pi-package-root> <absolute-pi-persona-extension-path> [<absolute-packed-mind-extension-path>]`
   (isolated profile, offline synthetic provider; no cloud authentication/model-quality claim).
+- With a Persona checkout supporting `/target`: `node --import tsx --import ./test/setup/hermetic-env.ts scripts/qualify-supervision.mjs <absolute-pi-persona-extension-path> [<absolute-packed-mind-extension-path>]`. Run against both source and extracted package when changing supervision.
 
 ## Conventions
 
@@ -127,7 +128,10 @@ coupled through a versioned local companion handshake to
   Text for one run that is not memory (capture receipt, cue nudge, empty-mind announcement) never
   enters the reference: `before_agent_start` appends it as the hidden `pi-persona-mind-notice`
   message. The carried request is cleared with `forgetReferenceContext` (session start or resume,
-  branch navigation, owner or scope change); compaction and a lost anchor leave it. Rules, costs and
+  branch navigation, owner or scope change); compaction and a lost anchor leave it. A worker wake
+  carries the subject, not a previously typed input or the report. Refresh a stale projection before
+  the next dispatch after a write or an extra round, not for each read. Do not restore an active
+  tool snapshot over Persona's grants or recommend unavailable tools. Rules, costs and
   figures: [DESIGN](docs/DESIGN.md#ranking-and-selection).
 - Memory is multilingual: a prompt or a stored fact can be in any language or script. Saved facts are
   guided to English, but nothing enforces it and automatic captures keep the user's words. A

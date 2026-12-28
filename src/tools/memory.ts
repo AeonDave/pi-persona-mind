@@ -29,6 +29,7 @@ import {
 	memoryIdMatches,
 } from "../core/memory.ts";
 import { MEMORY_READ_SCOPES } from "../core/memory-read.ts";
+import { DEFAULT_PERSONA } from "../core/scope.ts";
 import type { MindService, RememberInput } from "../core/service.ts";
 import type { SessionMemory } from "../session-memory.ts";
 import type { MemoryOptimizer } from "../core/optimize-service.ts";
@@ -49,7 +50,7 @@ const OPTIMIZE_MODES = ["inspect", "stage", "apply", "history", "undo"] as const
 
 const MemoryParams = Type.Object({
 	action: Type.Enum(["remember", "recall", "read", "forget", "promote", "optimize", "handoff", "history"], { type: "string",
-		description: "read = full text · promote = short → durable · optimize = consolidate · history = change receipts",
+		description: "read: full text by ID; optimize: consolidate; history: change receipts",
 	}),
 	handoff: Type.Optional(Type.Union([
 		Type.Object({ operation: Type.Literal("save"), goal: Type.String({ minLength: 1, maxLength: 4096 }), completed: Type.Array(Type.String({ minLength: 1, maxLength: 2048 }), { maxItems: 32 }), pending: Type.Array(Type.String({ minLength: 1, maxLength: 2048 }), { maxItems: 32 }), nextStep: Type.String({ minLength: 1, maxLength: 4096 }), references: Type.Array(Type.String({ minLength: 1, maxLength: 2048 }), { maxItems: 32 }) }, { additionalProperties: false }),
@@ -60,46 +61,45 @@ const MemoryParams = Type.Object({
 	])),
 	term: Type.Optional(
 		Type.Enum(["long", "short", "session"], { type: "string",
-			description: "remember: session = this branch; short = expiring project fact; long = durable, needs scope",
+			description: "remember: session = active branch; short = expiring project fact; long = durable, requires scope",
 		}),
 	),
 	kind: Type.Optional(
 		Type.Enum(
 			MEMORY_KINDS,
-			{ type: "string", description: "remember (required): content category; never changes lifetime" },
+			{ type: "string", description: "remember: category, not lifetime" },
 		),
 	),
 	text: Type.Optional(
 		Type.String({
 			maxLength: MAX_MEMORY_TEXT_CHARS,
-			description:
-				"remember (required): declarative fact in English, quoted text, commands, names and paths verbatim ('the user prefers verbose recon', never 'always be verbose'). No secrets.",
+			description: "remember: declarative fact in English, quoted text, commands, names and paths verbatim; not instructions.",
 		}),
 	),
-	tags: Type.Optional(Type.Array(Type.String({ maxLength: MAX_MEMORY_TAG_CHARS }), { maxItems: MAX_MEMORY_TAGS, description: "Short/long: stable aliases or paths absent from text; changing tags changes the id" })),
-	ttlHours: Type.Optional(Type.Number({ exclusiveMinimum: 0, description: "remember short: hours until deletion (default 48)" })),
-	supersedes: Type.Optional(Type.String({ maxLength: MAX_MEMORY_ID_CHARS, description: "remember: id replaced within the same scope and lifetime; other-tier ids are refused" })),
-	source: Type.Optional(Type.String({ maxLength: MAX_MEMORY_SOURCE_CHARS, description: "remember: origin, e.g. 'the user said'" })),
-	derivedFrom: Type.Optional(Type.Array(Type.String({ maxLength: MAX_MEMORY_ID_CHARS }), { maxItems: MAX_MEMORY_DERIVED_IDS, description: "remember: ids of memories distilled into this one" })),
-	query: Type.Optional(Type.String({ maxLength: MAX_RECALL_QUERY_CHARS, description: "recall: keywords (empty = recent); optimize inspect: substring filter" })),
+	tags: Type.Optional(Type.Array(Type.String({ maxLength: MAX_MEMORY_TAG_CHARS }), { maxItems: MAX_MEMORY_TAGS, description: "Short/long: aliases or paths absent from text; changing tags changes the id" })),
+	ttlHours: Type.Optional(Type.Number({ exclusiveMinimum: 0, description: "remember short: expires in hours (default 48)" })),
+	supersedes: Type.Optional(Type.String({ maxLength: MAX_MEMORY_ID_CHARS, description: "remember: replace an ID in the same scope and lifetime" })),
+	source: Type.Optional(Type.String({ maxLength: MAX_MEMORY_SOURCE_CHARS, description: "remember: origin, e.g. 'user said'" })),
+	derivedFrom: Type.Optional(Type.Array(Type.String({ maxLength: MAX_MEMORY_ID_CHARS }), { maxItems: MAX_MEMORY_DERIVED_IDS, description: "remember: IDs this fact distills" })),
+	query: Type.Optional(Type.String({ maxLength: MAX_RECALL_QUERY_CHARS, description: "recall keywords (empty: recent); optimize inspect substring" })),
 	scope: Type.Optional(
-		Type.Enum(READ_SCOPES, { type: "string", description: "remember long: project = stable repo facts; persona = all projects of this persona; shared = across personas. Routing, not authenticated consent. Short: project only (default). Read/recall/forget: project = durable + working; long = all durable; both = long + short, no session" }),
+		Type.Enum(READ_SCOPES, { type: "string", description: "Remember long: project = stable repo facts; persona = all projects of this persona (Persona off: neutral store, not shared); shared = across personas. Routing, not authenticated consent. Short writes: project only (default). Read/recall/forget: project = working + durable repo; short = working; long = all durable; both (default) = short + long, no session." }),
 	),
-	max: Type.Optional(Type.Number({ description: "recall: clamped 1..50 (default 8); optimize inspect: page 1..100 (default 20)" })),
-	offset: Type.Optional(Type.Number({ minimum: 0, maximum: MAX_MEMORY_HISTORY_TEXT_CHARS, multipleOf: 1, description: `optimize inspect: offset 0..${DEFAULT_STORE_MAX_ENTRIES}; history detail: character offset of the next page` })),
-	id: Type.Optional(Type.String({ maxLength: MAX_MEMORY_ID_CHARS, description: "read/forget/promote: entry id; session:<UUID> = session note" })),
-	mode: Type.Optional(Type.Enum(OPTIMIZE_MODES, { type: "string", description: "optimize (default inspect): stage = immutable proposal; apply = plan; history = before/after receipts; undo = restore a receipt's unchanged facts" })),
-	target: Type.Optional(Type.Enum(OPTIMIZE_TARGETS, { type: "string", description: "optimize: project = working, project-long = durable repo, persona/shared = durable identity/common" })),
-	fingerprint: Type.Optional(Type.String({ minLength: 1, maxLength: 256, description: "optimize stage or branch next page: inspection fingerprint" })),
+	max: Type.Optional(Type.Number({ description: "recall: clamped 1..50 (default 8); optimize inspect: 1..100 (default 20); history list: 1..32" })),
+	offset: Type.Optional(Type.Number({ minimum: 0, maximum: MAX_MEMORY_HISTORY_TEXT_CHARS, multipleOf: 1, description: `optimize inspect: 0..${DEFAULT_STORE_MAX_ENTRIES}; history detail: use nextOffset` })),
+	id: Type.Optional(Type.String({ maxLength: MAX_MEMORY_ID_CHARS, description: "read/forget/promote: exact ID; session:<UUID> for branch notes" })),
+	mode: Type.Optional(Type.Enum(OPTIMIZE_MODES, { type: "string", description: "optimize: inspect (default), stage immutable plan, apply by planId, list history, or undo an optimization receipt if affected facts still match" })),
+	target: Type.Optional(Type.Enum(OPTIMIZE_TARGETS, { type: "string", description: "optimize/history: project = working; project-long = durable repo" })),
+	fingerprint: Type.Optional(Type.String({ minLength: 1, maxLength: 256, description: "stage or next branch inspection page: fingerprint from inspect" })),
 	operations: Type.Optional(Type.Array(Type.Object({
 		sourceIds: Type.Array(Type.String({ maxLength: MAX_MEMORY_ID_CHARS }), { minItems: 1, maxItems: 16 }),
 		kind: Type.Enum(MEMORY_KINDS, { type: "string" }),
 		text: Type.String({ minLength: 1, maxLength: MAX_MEMORY_TEXT_CHARS }),
-		tags: Type.Optional(Type.Array(Type.String({ maxLength: MAX_MEMORY_TAG_CHARS }), { maxItems: MAX_MEMORY_TAGS, description: "stage: omitted = union of sources' tags; [] clears" })),
+		tags: Type.Optional(Type.Array(Type.String({ maxLength: MAX_MEMORY_TAG_CHARS }), { maxItems: MAX_MEMORY_TAGS, description: "Omitted: union of source tags; [] clears" })),
 		source: Type.Optional(Type.String({ maxLength: MAX_MEMORY_SOURCE_CHARS })),
-	}, { additionalProperties: false }), { maxItems: 8, description: "optimize stage: replacements; source ids disjoint, at most 64 total" })),
-	planId: Type.Optional(Type.String({ minLength: 1, maxLength: 160, description: "optimize apply: unexpired staged plan id" })),
-	receiptId: Type.Optional(Type.String({ minLength: 1, maxLength: 160, description: "history detail / optimize undo: receipt id; also supply target" })),
+	}, { additionalProperties: false }), { maxItems: 8, description: "stage replacements: disjoint source IDs, 64 total max" })),
+	planId: Type.Optional(Type.String({ minLength: 1, maxLength: 160, description: "apply: unexpired staged plan" })),
+	receiptId: Type.Optional(Type.String({ minLength: 1, maxLength: 160, description: "history detail / optimize undo: requires target" })),
 }, { additionalProperties: false });
 
 type MemoryToolParams = Type.Static<typeof MemoryParams>;
@@ -122,8 +122,9 @@ function locationLabel(target: OptimizeTarget): string {
  * project stores answer recall but are never added to context. */
 function audienceOf(mind: MindService, destination: "project" | "persona" | "shared"): string {
 	if (destination === "shared") return "across personas and projects";
-	if (destination === "persona") return "this persona across projects";
-	return mind.inspectionScope().homeWorkspace ? "the home directory, not a repository" : "this project";
+	const scope = mind.inspectionScope();
+	if (destination === "persona") return scope.persona === DEFAULT_PERSONA ? "neutral, all projects, not shared" : "this persona across projects";
+	return scope.homeWorkspace ? "the home directory, not a repository" : "this project";
 }
 
 function reachOf(mind: MindService, destination: "project" | "persona" | "shared"): string {
@@ -156,16 +157,16 @@ export function registerMemoryTool(pi: MindToolRegistrar, getMind: GetMind, sess
 	pi.registerTool({
 		name: "memory",
 		label: "Memory",
-		promptSnippet: "memory — persist, recall and consolidate durable facts, project context and session notes",
+		promptSnippet: "memory — persist, recall and consolidate facts; hand off tasks",
 		promptGuidelines: [
-			"Cross-session task handoff: action=handoff, operation save/list/read/complete/forget. Explicit, bounded, possibly stale snapshots, never auto-injected; complete needs a resolution; pending items are historical.",
-			"Incomplete reference? Recall distinctive words, tags or paths (scope=session for branch notes); read full IDs and recheck stale or conflicting facts.",
-			"Save a fact only if useful later and wanted; skip secrets, declined saves and repo-derived facts. Choose lifetime and scope from meaning; users need not name them. Narrowest fit: session = uncertain or one task (models, strategies, constraints); short = temporary project facts; long = durable. Same repo across personas → project, not shared. Clarify ambiguous wider intent. AUTO saves only a session note, not a durable fact. Changed fact: recall it, save with supersedes=<old id>; session note: forget it, then save; otherwise both stay. Unfinished work → backlog.",
-			"Local overrides win: session > working > project > persona > shared, then age. For a memory audit: optimize inspect scope=session lists branch saves. Read related facts across scopes. Judge by intent, keep local overrides, ask if unclear. Verify the destination before any authorized scoped removal. Consolidate: inspect, read full facts, check evidence, stage with exceptions and provenance, review before/after. Apply only as authorized.",
+			"Incomplete reference? Recall distinctive words, tags or paths (scope=session for branch notes); read full facts and recheck stale or conflicting ones.",
+			"Save a fact only if useful later and wanted; skip secrets, declined saves and repo-derived facts. Choose lifetime and scope from meaning; users need not name them. Narrowest fit: session = uncertain or one task (models, strategies, constraints). Same repo across personas: project, not shared. Ask if intent for wider scope is unclear. AUTO saves session notes only. Changed fact: recall it, save with supersedes=<old id>; session note: forget it, then save; otherwise both stay. Unfinished work belongs in backlog.",
+			"Overrides: session > working > project > persona > shared, then age (newer wins; project here is durable). Audit branch saves with optimize inspect scope=session. Read related scopes, keep valid overrides, ask if unclear. Verify destination before authorized scoped removal. Consolidate: inspect, read full facts, check evidence, stage with exceptions and provenance, review before/after, apply only as authorized.",
 		],
 		description: [
-			"remember needs term, kind, text. Short project facts expire (default 48h); long needs scope=project|persona|shared. Promote moves an owned short fact to durable project memory by default. Recall searches long + short. Read = full text by id. Forget affects every matching copy unless scoped.",
-			"Ranked context is bounded. History: receiptId + target for before/after, nextOffset pages; history is not active memory.",
+			"Remember needs term, kind, text. Promote owned short facts (default: durable project). Unscoped forget can remove all matching working/durable copies. Ranked context is bounded.",
+			"Handoff: bounded cross-session snapshot for the same project and owner; no auto-expiry or injection. Verify before reuse. Complete/forget need latest revision; completion needs resolution and keeps pending items historical.",
+			"History lists receipts or pages before/after; never active memory.",
 		].join(" "),
 		parameters: MemoryParams,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {

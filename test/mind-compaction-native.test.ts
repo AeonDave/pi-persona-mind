@@ -51,6 +51,85 @@ test("unchanged Mind input keeps the prior request prefix, but replacement reanc
   } finally { await h?.dispose(); await rm(root, { recursive: true, force: true }); }
 });
 
+test("an admitted extra round rereads the same request's sources without asking for a second user prompt", async () => {
+  const root = await mkdtemp(join(tmpdir(), "mind-continued-reference-"));
+  let starts = 0, rounds = 0;
+  let replace: () => Promise<void>;
+  const fixture: ExtensionFactory = pi => {
+    pi.on("before_agent_start", () => { starts++; });
+    pi.registerTool({
+      name: "ask_again", label: "Recheck", description: "Request another round", parameters: Type.Object({}),
+      execute: async () => ({ content: [{ type: "text", text: "Recheck." }], details: {}, terminate: true }),
+    });
+    pi.on("agent_before_settle", async event => {
+      if (++rounds !== 1 || !event.context.canContinue) return;
+      await replace();
+      return { continue: true };
+    });
+  };
+  const h = await runtimeHarness(root, createExtension, [fixture]);
+  try {
+    await h.bind();
+    const store = new MindService(resolveScope(h.agentDir, h.cwd, { persona: null }));
+    const destination = { term: "long", scope: "project", kind: "convention" } as const;
+    const saved = await store.remember({ ...destination, text: "Initial count MARBLE-428." });
+    assert.ok(saved.ok);
+    replace = async () => {
+      assert.ok((await store.remember({ ...destination, supersedes: saved.entry.id, text: "Revised count TOPAZ-965." })).ok);
+    };
+    const seen: string[] = [];
+    h.faux.setResponses([
+      ctx => { seen.push(JSON.stringify(ctx.messages.filter(isReference))); return fauxAssistantMessage(fauxToolCall("ask_again", {}), { stopReason: "toolUse" }); },
+      ctx => { seen.push(JSON.stringify(ctx.messages.filter(isReference))); return fauxAssistantMessage("Checked."); },
+    ]);
+    await h.session.prompt("Review the count.");
+    await h.session.waitForIdle();
+    assert.equal(starts, 1);
+    assert.equal(seen.length, 2);
+    assert.match(seen[0]!, /MARBLE-428/);
+    assert.match(seen[1]!, /TOPAZ-965/);
+    assert.doesNotMatch(seen[1]!, /MARBLE-428/);
+  } finally { await h.dispose(); await rm(root, { recursive: true, force: true }); }
+});
+
+test("changes refresh the active reference once per batch; read-only continuations reuse it", async t => {
+  const root = await mkdtemp(join(tmpdir(), "mind-refresh-reference-"));
+  const build = t.mock.method(MindService.prototype, "buildInjection");
+  const h = await runtimeHarness(root, createExtension);
+  try {
+    await h.bind();
+    const store = new MindService(resolveScope(h.agentDir, h.cwd, { persona: null }));
+    const saved = await store.remember({ term: "long", scope: "project", kind: "convention", text: "Old ledger code INDIGO-476." });
+    assert.ok(saved.ok);
+    const refs: string[] = [];
+    const step = (...calls: ReturnType<typeof fauxToolCall>[]) => (context: { messages: Message[] }) => {
+      const blocks = context.messages.filter(isReference);
+      refs.push(JSON.stringify(blocks));
+      assert.ok(blocks.length <= 1);
+      return calls.length ? fauxAssistantMessage(calls, { stopReason: "toolUse" }) : fauxAssistantMessage("Checked.");
+    };
+    h.faux.setResponses([
+      step(fauxToolCall("memory", { action: "remember", term: "long", scope: "project", kind: "convention", supersedes: saved.entry.id, text: "Current ledger code BRASS-824." }),
+        fauxToolCall("backlog", { action: "add", text: "Review parcels VIOLET-344." })),
+      step(fauxToolCall("memory", { action: "recall", scope: "project", query: "ledger" })),
+      step(fauxToolCall("backlog", { action: "list" })),
+      step(fauxToolCall("memory", { action: "remember", term: "session", kind: "note", text: "Test checklist GOLD-416." })),
+      step(),
+    ]);
+    await h.session.prompt("Review ledger and parcels.");
+    assert.equal(refs.length, 5);
+    assert.match(refs[0]!, /INDIGO-476/);
+    assert.doesNotMatch(refs[1]!, /INDIGO-476/);
+    assert.match(refs[1]!, /BRASS-824/);
+    assert.match(refs[1]!, /VIOLET-344/);
+    assert.equal(refs[2], refs[1]);
+    assert.equal(refs[3], refs[1]);
+    assert.match(refs[4]!, /GOLD-416/);
+    assert.equal(build.mock.callCount(), 3, "one initial build and one per changing batch");
+    assert.doesNotMatch(JSON.stringify(h.session.sessionManager.getBranch()), /\[Mind reference data/);
+  } finally { await h.dispose(); await rm(root, { recursive: true, force: true }); }
+});
+
 test("reference stays before the accepting trigger across tool calls and moves after prior history on the next prompt", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "mind-request-prefix-"));
   const requests: Message[][] = [];

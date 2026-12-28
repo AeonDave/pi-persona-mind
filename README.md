@@ -12,7 +12,7 @@ Press **F10** to see what Mind saved and what it last prepared for the model.
 [![npm version](https://img.shields.io/npm/v/@aeondave/pi-persona-mind?logo=npm)](https://www.npmjs.com/package/@aeondave/pi-persona-mind)
 [![License](https://img.shields.io/github/license/AeonDave/pi-persona-mind)](LICENSE)
 
-[Quick start](#quick-start) · [Features](#features) · [Benchmarks](#quality-and-benchmarks) · [Storage](#choose-what-persists)
+[Quick start](#quick-start) · [Features](#features) · [Persona and `/target`](#with-persona-and-target) · [Benchmarks](#quality-and-benchmarks) · [Storage](#choose-what-persists)
 
 ## Quick start
 
@@ -42,11 +42,53 @@ Restart Pi or run `/reload`. Try this in a repository:
 | **Check a missing fact** | If recall reports an incomplete store, the matches are still usable, but a missing result doesn't mean the fact was never saved. |
 | **Correct a fact** | Ask the agent to correct it. `/mind history project-long` keeps recent replaced versions. Only changes made by consolidation or `/mind review` can be undone. |
 
+## With Persona and `/target`
+
+With `/persona off`, Mind still works. A **persona** save belongs to the neutral
+profile (`_default`) across projects. It is not shared with named personas. Branch notes
+and project facts keep their usual scope when you switch.
+
+Persona decides which tools the agent can use. Denying `memory` or `backlog` **does not**
+turn off reference injection or automatic capture. To stop automatic capture, set
+`PI_PERSONA_MIND_CAPTURE=off` before starting Pi. To work without memory context,
+disable the Mind extension.
+
+### Try a target with a project rule
+
+In a repository where the CSV format matters, send these as **two separate requests**:
+
+```text
+Remember for this repository: CSV exports must keep the original column order.
+/target Check the CSV exporter against the saved rule and report any mismatch.
+```
+
+Before starting the target, check **F10 → Project** for the rule. During the review, **F10 → Context**
+shows what Mind last prepared. If a worker needs the rule, include it in the assignment: workers
+receive persona and shared facts, not the project's memory.
+
+When a worker reports back, Mind keeps the target's subject. If the agent corrects a fact,
+the next request can use the correction. Neither the objective nor a report or automatic
+reassessment triggers an automatic save. Persona controls [target mode](https://github.com/AeonDave/pi-persona#target-mode)
+(experimental), including pauses and extra rounds. A saved fact never restarts a target.
+
+### Resuming a worker
+
+Persona checks the prompt of a saved worker before resuming it. If you see
+`Worker session contract changed: prompt configuration`, a selected memory or another part
+of the prompt may have changed. Start a new worker with the current task and evidence.
+This update changes how workers see saved objectives and excerpts, so affected older
+conversations may need a fresh worker too.
+
 ## Quality and benchmarks
 
+The [supervision checks](docs/DESIGN.md#supervision-and-cost-checks) cover both extension load
+orders, restricted tools, worker reports and saved conversations. Against the previous development
+build, the two tool declarations shrank from 7,487 to 7,076 UTF-8 bytes with the same argument
+schemas. This measures the declarations, not the whole prompt or the provider's bill.
+
 In a [comparison with 2.0.1](docs/DESIGN.md#capture-and-correction-checks--2026-12-28), 362 of
-7,108 synthetic contexts gained a missing port correction. None lost an existing line. The extra
-context cost 0.16% more by Mind's estimate. The same study checks unwanted saves, scopes and
+7,088 synthetic supervisor contexts gained a missing port correction. None lost an existing line.
+The extra context cost 0.16% more by Mind's estimate. The same study checks unwanted saves, scopes and
 expiry with two models.
 
 In a **Sonnet 5.5** development comparison, two synthetic profiles tested repeated questions,
@@ -74,8 +116,9 @@ plain language. You can check the result in **F10**.
 | “As reviewer, lead with the failing test in every repo.” | Persona preference | This persona across projects |
 | “Use UTC for me everywhere.” | Shared preference | Every persona and project in this Pi profile |
 
-When a sentence starts with words such as “remember” or “from now on” (English or Italian), Mind
-also saves it as a **session note** by itself. The agent saves anything that must outlast the session.
+In automatic mode, a direct request such as “remember” or “from now on” (English or Italian)
+can create a **session note**. To keep the fact beyond this session, the agent must also save it
+to the intended destination. A session receipt alone does not confirm a durable save.
 Mind stores facts locally in your Pi profile. Selected facts enter the model's context.
 Search matches words and identifiers, not arbitrary synonyms.
 

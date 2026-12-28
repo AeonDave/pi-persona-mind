@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+- Mind no longer restores a stale tool selection over Persona's restrictions at startup or
+  reload. New hints respect the selected tools. Automatic session capture remains a separate setting.
+- A tool correction now refreshes the reference on the next request, including during
+  `/target`. A returning worker keeps the current subject rather than an earlier typed prompt.
+- Worker prompts mark saved objectives as historical and no longer suggest unavailable
+  tools for excerpts. Affected saved workers can require a fresh start: unchanged prompt
+  checks still apply. Neutral persona receipts distinguish their store from shared memory.
+- Shorter tool descriptions preserve the argument schemas. Ranking skips full-store searches
+  for newer corrections when none can exist.
+
 - A quoted example or an immediately withdrawn request could leave an unwanted session note.
   Mind now distinguishes those cases from a direct request, keeps qualifications after a quoted
   value and no longer drops the start of words like “diritto” after “Ricorda”.

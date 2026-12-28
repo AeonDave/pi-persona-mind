@@ -42,8 +42,9 @@ if (parentEntry) {
 // Scrub every Pi/provider/auth variable before loading extensions; retain only ordinary process
 // plumbing. Pi receives an in-memory credential store below and a private agent directory.
 const savedEnv = { ...process.env };
-const envWhitelist = new Set(["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "COMSPEC"]);
-for (const key of Object.keys(process.env)) if (!envWhitelist.has(key)) delete process.env[key];
+// Windows names are case-insensitive (Git Bash exports SYSTEMROOT); without it a spawned Node cannot start.
+const envWhitelist = new Set(["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "COMSPEC"].map((key) => key.toUpperCase()));
+for (const key of Object.keys(process.env)) if (!envWhitelist.has(key.toUpperCase())) delete process.env[key];
 process.env.PI_OFFLINE = "1";
 
 const tempRoot = await mkdtemp(join(tmpdir(), "pi-persona-mind-host-qualification-"));
@@ -60,6 +61,11 @@ const workerSkillPath = join(workerSkillDir, "SKILL.md");
 const workerSkill = `---\nname: ${workerSkillName}\ndescription: Offline qualification fixture skill\n---\n\n${workerSkillBody}\n`;
 const extensionPaths = [mindEntry, ...(parentEntry ? [parentEntry] : [])];
 const hostProbeEntry = join(tempRoot, "pi-host-identity-probe.ts");
+const childProviderEntry = join(tempRoot, "child-worker-provider.ts");
+const childReceipts = join(tempRoot, "child-worker-receipts.jsonl");
+// Spawned workers are real Pi processes: keep home-relative discovery out of the operator's profile.
+process.env.HOME = process.env.USERPROFILE = join(tempRoot, "home");
+const savedArgv1 = process.argv[1];
 const loaderExtensionPaths = [...extensionPaths, hostProbeEntry];
 let session;
 let fetchBefore;
@@ -95,6 +101,13 @@ function systemToolNames(context) {
 		}
 	}
 	return [...new Set(names)];
+}
+
+/** Requests and fetch attempts recorded by spawned workers' offline provider. */
+async function childEvents(event) {
+	if (!existsSync(childReceipts)) return [];
+	const rows = (await readFile(childReceipts, "utf8")).split("\n").filter(Boolean).map((line) => JSON.parse(line));
+	return rows.filter((row) => row.event === event);
 }
 
 function textOf(content) {
@@ -164,6 +177,22 @@ async function scaffold() {
 const providerId = "mind-host-qualification";
 const modelId = "local";
 const mainRef = `${providerId}/${modelId}`;
+
+/** Only the model is scripted: the child engine still spawns the installed Pi CLI with both extensions. */
+const childProvider = `import { appendFileSync } from "node:fs";
+import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
+const record = (row) => appendFileSync(${JSON.stringify(childReceipts)}, JSON.stringify({ pid: process.pid, child: process.env.PI_PERSONA_CHILD, ...row }) + "\\n");
+export default function (pi) {
+  globalThis.fetch = async () => { record({ event: "fetch" }); throw new Error("Offline qualification tripwire"); };
+  const faux = fauxProvider({ provider: ${JSON.stringify(providerId)}, models: [{ id: ${JSON.stringify(modelId)} }] });
+  const stream = (model, context, options) => {
+    record({ event: "request", context: { messages: context.messages } });
+    faux.appendResponses([fauxAssistantMessage(process.env.MIND_QUALIFICATION_REPLY)]);
+    return faux.provider.streamSimple(model, context, options);
+  };
+  pi.registerProvider({ ...faux.provider, stream, streamSimple: stream });
+}
+`;
 
 registerHooks({
 	resolve(specifier, context, nextResolve) {
@@ -333,7 +362,7 @@ try {
 	const shortTerm = "Alpha STM marker: workspace review is in progress.";
 	const backlogText = "Alpha backlog marker: inspect the qualification fixture once.";
 	await runTool("memory", { action: "remember", term: "long", scope: "persona", kind: "convention", text: alphaPrivate });
-	await runTool("memory", { action: "remember", term: "long", kind: "convention", text: sharedLtm, scope: "shared" });
+	let sharedId = (await runTool("memory", { action: "remember", term: "long", kind: "convention", text: sharedLtm, scope: "shared" })).result.details.id;
 	await runTool("memory", { action: "remember", term: "short", kind: "note", text: shortTerm });
 	await runTool("backlog", { action: "add", text: backlogText, dueInSeconds: 0.01 });
 
@@ -414,30 +443,37 @@ try {
 		// Interactive delegation is always background in current pi-persona. Qualify the joined
 		// headless contract in a fresh native session, rather than passing a removed sync flag or
 		// pretending an RPC session loses its UI when rebound to print mode.
-		await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
-		await session.abort();
-		await session.agent.waitForIdle();
-		session.dispose();
-		session = undefined;
-		const headlessLoader = new host.DefaultResourceLoader({
-			cwd: workspace, agentDir, settingsManager, additionalExtensionPaths: loaderExtensionPaths,
-			noContextFiles: true, noSkills: true, noPromptTemplates: true, noThemes: true,
-		});
-		await headlessLoader.reload();
-		assert.deepEqual(headlessLoader.getExtensions().errors, []);
-		const headless = await host.createAgentSession({ cwd: workspace, agentDir, resourceLoader: headlessLoader,
-			settingsManager, modelRuntime: runtime, model: runtime.getModel(providerId, modelId),
-			sessionManager: host.SessionManager.create(workspace, join(tempRoot, "sessions")) });
-		session = headless.session;
-		await session.bindExtensions({ mode: "print" });
-		await session.prompt("/persona alpha");
-		session.setActiveToolsByName(activeTools);
+		const openHeadless = async () => {
+			await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+			await session.abort();
+			await session.agent.waitForIdle();
+			session.dispose();
+			session = undefined;
+			const headlessLoader = new host.DefaultResourceLoader({
+				cwd: workspace, agentDir, settingsManager, additionalExtensionPaths: loaderExtensionPaths,
+				noContextFiles: true, noSkills: true, noPromptTemplates: true, noThemes: true,
+			});
+			await headlessLoader.reload();
+			assert.deepEqual(headlessLoader.getExtensions().errors, []);
+			const headless = await host.createAgentSession({ cwd: workspace, agentDir, resourceLoader: headlessLoader,
+				settingsManager, modelRuntime: runtime, model: runtime.getModel(providerId, modelId),
+				sessionManager: host.SessionManager.create(workspace, join(tempRoot, "sessions")) });
+			session = headless.session;
+			await session.bindExtensions({ mode: "print" });
+			await session.prompt("/persona alpha");
+			session.setActiveToolsByName(activeTools);
+		};
+		await openHeadless();
+		let engine = "inproc";
 		const sessionFact = "The headless supervisor alone sees the sandstone badge.";
 		fauxModel.setResponses([faux.fauxAssistantMessage("Recorded the session note.")]);
 		await session.prompt(`Remember that ${sessionFact}`, { source: "interactive" });
 		const delegateTurn = async (label, args, workerReply) => {
 			const toolCallId = `mind-host-delegate-${label}`;
 			const before = fauxModel.state.callCount;
+			const childBefore = (await childEvents("request")).length;
+			const spawned = engine === "child";
+			if (spawned) process.env.MIND_QUALIFICATION_REPLY = workerReply ?? "A refused worker must not reach its model.";
 			let supervisorContext;
 			let workerContext;
 			fauxModel.setResponses([
@@ -445,7 +481,7 @@ try {
 					supervisorContext = contextText(context);
 					return faux.fauxAssistantMessage(faux.fauxToolCall("delegate", args, { id: toolCallId }), { stopReason: "toolUse" });
 				},
-				...(workerReply ? [(context) => {
+				...(workerReply && !spawned ? [(context) => {
 					workerContext = context;
 					return faux.fauxAssistantMessage(workerReply);
 				}] : []),
@@ -458,7 +494,14 @@ try {
 			assert.ok(result, `Missing native delegate result for ${label}`);
 			const output = textOf(result.content);
 			assert.equal(result.isError, !workerReply, `${label} delegate result: ${output}`);
-			assert.equal(fauxModel.state.callCount, before + (workerReply ? 3 : 2), `${label} provider request count`);
+			assert.equal(fauxModel.state.callCount, before + (workerReply && !spawned ? 3 : 2), `${label} provider request count`);
+			const childRequests = (await childEvents("request")).slice(childBefore);
+			assert.equal(childRequests.length, workerReply && spawned ? 1 : 0, `${label} spawned worker request count`);
+			if (childRequests.length) {
+				assert.equal(childRequests[0].child, "1");
+				assert.notEqual(childRequests[0].pid, process.pid, `${label} must run in a separate Pi process`);
+				workerContext = childRequests[0].context;
+			}
 			return { result, output, supervisorContext, workerContext };
 		};
 		const assertWorkerPrompt = (context, label) => {
@@ -469,7 +512,56 @@ try {
 			assert.equal(text.split(workerSkillBody).length - 1, 1, `${label} selected skill body count`);
 			for (const expected of ["<persona-mind", alphaPrivate, sharedLtm]) mustContain(text, expected, `${label} lean prompt`);
 			for (const omitted of [shortTerm, backlogText, sessionFact]) mustOmit(text, omitted, `${label} lean prompt`);
-			assert.deepEqual(systemToolNames(context), ["read"], `${label} worker tool grant`);
+			// The child engine's cross-process broker adds its own supervisor channel to the grant.
+			assert.deepEqual(systemToolNames(context).sort(), engine === "child" ? ["contact_supervisor", "read"] : ["read"], `${label} worker tool grant`);
+		};
+		// A refusal names the changed group only: no other group, private path or stored text.
+		const assertRefused = ({ result, output }, group, privateTexts, label) => {
+			assert.equal(output.match(/Worker session contract changed: ([^\n]*)/)?.[1]?.trim(), group, `${label} refusal reason: ${output}`);
+			const everything = `${output}\n${JSON.stringify(result)}`.replaceAll("\\", "/").replace(/\/+/g, "/").toLowerCase();
+			for (const text of [tempRoot.replaceAll("\\", "/"), "persona-mind", ...privateTexts]) mustOmit(everything, text.toLowerCase(), `${label} refusal`);
+		};
+		const runIdOf = ({ result }) => result.details?.settledRuns?.[0]?.id;
+		const qualifyWorkerMemory = async () => {
+			const opening = "Finish the cobalt manifest migration before the winter audit.";
+			const hiddenTail = "Tail marker: walnut lattice.";
+			const objective = `${opening} ${"Compare every archived ledger page with its source. ".repeat(16)}${hiddenTail}`;
+			const objectiveId = (await runTool("memory", { action: "remember", term: "long", scope: "persona", kind: "objective", text: objective })).result.details.id;
+			const start = await delegateTurn(`${engine}-memory-start`, {
+				agent: "mind-worker", task: "Report how the Alpha-private convention applies.", skills: [workerSkillName], tools: ["read"], thinking: "low",
+			}, "Memory baseline observed.");
+			assertWorkerPrompt(start.workerContext, `${engine} memory start`);
+			const memoryBlock = (context) => contextText(context).match(/<persona-mind persona=.*?<\/persona-mind>/)?.[0] ?? "";
+			const block = memoryBlock(start.workerContext);
+			const row = block.split("\\n").find((line) => line.startsWith(`- ${opening}`)) ?? "";
+			assert.match(row, /… \[excerpt\] \(recorded \d{4}-\d{2}-\d{2}; not a current task assignment\)$/, `${engine} worker objective row`);
+			mustOmit(contextText(start.workerContext), hiddenTail, `${engine} worker objective excerpt`);
+			assert.doesNotMatch(block, /memory recall|recall\/read|backlog list/, `${engine} worker must not be pointed at a tool it lacks`);
+			// Positive control: the supervisor reads the same cut row with its tool hint.
+			assert.match(start.supervisorContext, /… \[excerpt; use memory recall\/read\] \(recorded \d{4}-\d{2}-\d{2}; not a current task assignment\)/);
+
+			const unchanged = await delegateTurn(`${engine}-memory-unchanged`, { resume: runIdOf(start), task: "Name the gauge again." }, "Unchanged memory observed.");
+			assertWorkerPrompt(unchanged.workerContext, `${engine} unchanged resume`);
+			assert.equal(memoryBlock(unchanged.workerContext), block, `${engine} unchanged resume must keep the memory bytes`);
+
+			const changedShared = "Shared convention: the rotating remote fixture is the source of truth.";
+			const replaceShared = async (text) => {
+				sharedId = (await runTool("memory", { action: "remember", term: "long", scope: "shared", kind: "convention", text, supersedes: sharedId })).result.details.id;
+			};
+			await replaceShared(changedShared);
+			const refusedTask = "Confirm the shared source of truth.";
+			const refused = await delegateTurn(`${engine}-shared-changed`, { resume: runIdOf(unchanged), task: refusedTask });
+			mustContain(refused.supervisorContext, changedShared, `${engine} supervisor after the shared change`);
+			assertRefused(refused, "prompt configuration", [opening, "archived ledger page", hiddenTail, changedShared, sharedLtm, alphaPrivate], `${engine} shared change`);
+
+			await replaceShared(sharedLtm);
+			const recovered = await delegateTurn(`${engine}-shared-restored`, { resume: runIdOf(unchanged), task: "Check the restored convention." }, "Restored memory observed.");
+			assertWorkerPrompt(recovered.workerContext, `${engine} restored resume`);
+			assert.equal(memoryBlock(recovered.workerContext), block, `${engine} restoration must return the saved memory bytes`);
+			const transcript = JSON.stringify(recovered.workerContext.messages);
+			for (const kept of ["Memory baseline observed.", "Unchanged memory observed."]) mustContain(transcript, kept, `${engine} restored conversation`);
+			for (const absent of [changedShared, refusedTask]) mustOmit(transcript, absent, `${engine} restored conversation`);
+			await runTool("memory", { action: "forget", scope: "persona", id: objectiveId });
 		};
 		const firstTask = "Report how the Alpha-private convention applies to these fixture notes.";
 		const firstReply = "The first worker observation is verified.";
@@ -484,7 +576,7 @@ try {
 
 		await writeFile(workerSkillPath, workerSkill.replace(workerSkillBody, "Use the scarlet gauge when reviewing a qualification fixture."), "utf8");
 		const changedSkill = await delegateTurn("changed-skill", { resume: initialRunId, task: "Check the updated fixture instructions." });
-		assert.match(changedSkill.output, /worker session contract changed/i);
+		assertRefused(changedSkill, "selected skill instructions", ["scarlet gauge", alphaPrivate, sharedLtm], "changed skill");
 		await writeFile(workerSkillPath, workerSkill, "utf8");
 
 		const resumedTask = "Check the shared convention about the stable local fixture.";
@@ -502,7 +594,7 @@ try {
 		assert.equal(savedObjective.result?.details?.ok, true, "The updated objective must be stored before the resume attempt");
 		const changedMemory = await delegateTurn("changed-memory", { resume: resumedRunId, task: "Confirm the status of the original fixture." });
 		mustContain(changedMemory.supervisorContext, changedObjective, "supervisor prompt after objective update");
-		assert.match(changedMemory.output, /worker session contract changed/i);
+		assertRefused(changedMemory, "prompt configuration", [changedObjective, alphaPrivate, sharedLtm], "changed memory");
 
 		// The refused attempt did not earn a new turn. Restore only our own fixture
 		// memory and prove the prior successful run ID is still usable end to end.
@@ -516,6 +608,8 @@ try {
 		for (const absent of [changedObjective, "Check the updated fixture instructions.", "Confirm the status of the original fixture."]) {
 			mustOmit(history, absent, "a rejected first start must not remain in the worker transcript");
 		}
+
+		await qualifyWorkerMemory();
 
 		// The Mind review worker is built without a memory owner: a loaded Mind stays inactive inside it.
 		let reviewContext;
@@ -535,6 +629,20 @@ try {
 		assert.ok(reviewContext, "Missing Mind review worker provider context");
 		assert.ok(systems(reviewContext).length > 0, "Mind review worker request carried no system prompt");
 		mustOmit(JSON.stringify(systems(reviewContext)), "<persona-mind", "Mind review worker system prompt");
+
+		// Same checks through spawned workers. Persona re-invokes argv[1], which in a real session is
+		// the Pi CLI; this script embeds the SDK, so name the installed CLI there explicitly.
+		await writeFile(childProviderEntry, childProvider, "utf8");
+		await writeFile(join(agentDir, "settings.json"), JSON.stringify({ extensions: [...extensionPaths, childProviderEntry] }, null, 2), "utf8");
+		process.argv[1] = join(hostRoot, hostPackage.bin.pi);
+		process.env.PI_PERSONA_ENGINE = engine = "child";
+		await openHeadless();
+		// Pi runs a tool outside a request only after an assistant message exists to own the call.
+		fauxModel.setResponses([faux.fauxAssistantMessage("Ready.")]);
+		await session.prompt("Prepare the spawned worker checks.", { source: "interactive" });
+		await qualifyWorkerMemory();
+		assert.equal((await childEvents("request")).length, 3, "Only the three accepted spawned turns reach a model");
+		assert.equal((await childEvents("fetch")).length, 0, "Spawned worker fetch tripwire fired");
 	}
 
 	assert.equal(existsSync(unusedAliasDir), false, "Persona and Mind must keep writes in the selected Pi profile");
@@ -566,10 +674,11 @@ try {
 			delegatedSavedWorkerContinuation: true,
 			changedSkillAndMemoryRefusedBeforeWorkerRequest: true,
 			resumedAfterMemoryRestored: true,
+			workerMemoryContractEngines: ["inproc", "child"],
 			workerMindWriteTools: false,
 		} : {}),
 	};
-	report.requests = { faux: fauxModel.state.callCount, fetch: fetchRequests };
+	report.requests = { faux: fauxModel.state.callCount, spawnedWorkers: (await childEvents("request")).length, fetch: fetchRequests };
 	process.stdout.write(`${JSON.stringify(report)}\n`);
 } catch (error) {
 	process.stderr.write(`${JSON.stringify({ ...report, status: "FAIL", error: error instanceof Error ? error.message : String(error) })}\n`);
@@ -585,6 +694,7 @@ try {
 		catch (error) { teardownError ??= error; }
 	}
 	if (fetchBefore) globalThis.fetch = fetchBefore;
+	process.argv[1] = savedArgv1;
 	try {
 		assertOwnTempRoot();
 		await rm(tempRoot, { recursive: true, force: true });

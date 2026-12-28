@@ -68,12 +68,16 @@ export interface MindToolRegistrar {
 /** Active tool selection is discovery only; admission and settlement also cover programmatic calls. */
 export function personaGuardedTools(
 	pi: Pick<ExtensionAPI, "registerTool">,
+	ready: () => boolean,
 	unavailableReason: (ctx: ExtensionContext) => string | undefined,
 	captureOwner: (ctx: ExtensionContext) => () => boolean,
 ): MindToolRegistrar {
 	return {
 		registerTool: (definition) => pi.registerTool({
 			...definition,
+			// While the owner is starting, keep Pi's selection intact so Persona can
+			// apply its grants. Visibility is not authorization: execute rechecks both.
+			prepareLoadout: () => ready() ? undefined : { hiddenDeclarations: [definition.name] },
 			async execute(...args) {
 				const ctx = args[4];
 				const reason = unavailableReason(ctx);

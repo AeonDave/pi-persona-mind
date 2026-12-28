@@ -22,20 +22,20 @@ export type GetMind = (ctx: ExtensionContext) => MindService;
 
 const BacklogParams = Type.Object({
 	action: Type.Enum(["add", "list", "take", "done", "drop"], { type: "string",
-		description: "add = queue · list = show · take = claim · done / drop = close",
+		description: "add queues; take claims; done/drop close",
 	}),
-	text: Type.Optional(Type.String({ maxLength: MAX_BACKLOG_TEXT_CHARS, description: "add (required): the lead/task to defer" })),
+	text: Type.Optional(Type.String({ maxLength: MAX_BACKLOG_TEXT_CHARS, description: "add: required task or lead" })),
 	tags: Type.Optional(Type.Array(Type.String({ maxLength: MAX_BACKLOG_TAG_CHARS }), { maxItems: MAX_BACKLOG_TAGS, description: "add: tags" })),
-	dueInSeconds: Type.Optional(Type.Number({ exclusiveMinimum: 0, description: "add: wake me after N seconds (durable alarm; extends the 48h life so it can fire)" })),
-	ttlHours: Type.Optional(Type.Number({ exclusiveMinimum: 0, description: "add: hours until deletion (default 48); a later dueInSeconds wins" })),
-	id: Type.Optional(Type.String({ maxLength: MAX_BACKLOG_ID_CHARS, description: "take/done/drop: item id (see list)" })),
-	note: Type.Optional(Type.String({ maxLength: MAX_BACKLOG_NOTE_CHARS, description: "done/drop: optional reason" })),
+	dueInSeconds: Type.Optional(Type.Number({ exclusiveMinimum: 0, description: "add: persistent UI-only reminder in N seconds, no model turn; extends TTL if needed" })),
+	ttlHours: Type.Optional(Type.Number({ exclusiveMinimum: 0, description: "add: hours until deletion (default 48)" })),
+	id: Type.Optional(Type.String({ maxLength: MAX_BACKLOG_ID_CHARS, description: "take/done/drop: ID from list" })),
+	note: Type.Optional(Type.String({ maxLength: MAX_BACKLOG_NOTE_CHARS, description: "done/drop: reason" })),
 	state: Type.Optional(
 		Type.Enum(BACKLOG_STATES, { type: "string",
-			description: "list: filter; omitted = open/taken",
+			description: "list: defaults to open/taken",
 		}),
 	),
-	all: Type.Optional(Type.Boolean({ description: "list: every persona's items (default: this persona's)" })),
+	all: Type.Optional(Type.Boolean({ description: "list: all project personas (default: current owner)" })),
 	max: Type.Optional(Type.Number({ description: "list: clamped 1..50 (default 20)" })),
 }, { additionalProperties: false });
 
@@ -71,15 +71,11 @@ export function registerBacklogTool(pi: MindToolRegistrar, getMind: GetMind): vo
 	pi.registerTool({
 		name: "backlog",
 		label: "Backlog",
-		promptSnippet: "backlog — persist unfinished or blocked project intent across compaction and restart",
+		promptSnippet: "backlog — defer unfinished project work",
 		promptGuidelines: [
-			"Record one actionable `backlog add` for deferred, blocked or incomplete work; close it with done/drop. Promote anything that must outlive ~48h into long-term `memory`. Don't queue steps you'll finish this turn.",
+			"Queue actionable deferred or blocked work, not this turn's steps. Close items with done/drop. Keep durable facts in memory.",
 		],
-		description: [
-			"Per-project deferred-intent backlog. `add` a lead or task so it survives compaction and restart for about",
-			"48 hours, optionally with a wake time; `take` claims, `done`/`drop` close, `list` reviews. Park a blocked",
-			"vector here instead of abandoning it.",
-		].join(" "),
+		description: "Project tasks survive compaction and restart until expiry (48h default).",
 		parameters: BacklogParams,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			// Direct SDK callers can bypass Pi's argument validation.

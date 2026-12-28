@@ -816,7 +816,7 @@ export class MindService {
 	 * persona, so it inherits who the persona IS but not the supervisor's project state or deferred
 	 * intent. (The caller also withholds the write tools + wakes from a leg — see index.ts.)
 	 */
-	async buildInjection(opts: { lean?: boolean; query?: string; fallbackQuery?: string; onTopical?: () => void; fixedBlocks?: readonly string[]; cleanup?: boolean; leanReferenceTime?: number } = {}): Promise<string> {
+	async buildInjection(opts: { lean?: boolean; tools?: readonly string[]; query?: string; fallbackQuery?: string; onTopical?: () => void; fixedBlocks?: readonly string[]; cleanup?: boolean; leanReferenceTime?: number } = {}): Promise<string> {
 		// Workers inherit a read-only lean block; they must not mutate the supervisor's stores.
 		// A background import may own the profile lock while awaiting another store writer. Reads
 		// already filter expiry; defer disk hygiene until a later turn rather than joining that import.
@@ -845,6 +845,7 @@ export class MindService {
 			backlog: this.safeBacklog(orderBacklog(this.liveBacklog(backlogRaw?.entries ?? [], now), now)),
 			now: opts.lean ? opts.leanReferenceTime ?? now : now,
 			...(opts.lean ? { lean: true } : {}),
+			...(opts.tools ? { tools: opts.tools } : {}),
 			...(opts.query === undefined ? {} : { query: opts.query }),
 			...(opts.fallbackQuery === undefined ? {} : { fallbackQuery: opts.fallbackQuery }),
 			...(opts.fixedBlocks === undefined ? {} : { fixedBlocks: opts.fixedBlocks }),

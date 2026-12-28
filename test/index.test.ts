@@ -50,6 +50,7 @@ test("handoff ownership survives ordinary appends but is revoked by branch navig
 // A minimal ExtensionAPI stand-in that records what the factory wires up and lets tests drive it.
 interface ToolLike {
 	name: string;
+	prepareLoadout?: () => { hiddenDeclarations: string[] } | undefined;
 	promptSnippet?: string;
 	promptGuidelines?: string[];
 	execute: (id: string, params: unknown, signal: unknown, onUpdate: unknown, ctx: unknown) => Promise<{ content: { type: string; text: string }[]; details: Record<string, unknown> }>;
@@ -492,7 +493,7 @@ test("late factory registration qualifies at session start and unloading revokes
 	await m.handlers.get("session_shutdown")?.({}, ctx);
 });
 
-test("Mind waits without IO for the live owner, then restores only tools that were previously active", async () => {
+test("Mind waits without IO for the live owner, without taking over Pi's active tools", async () => {
 	const m = mockPi();
 	m.setOwnerReady(false);
 	const agentDir = join(dir, "owner-readiness", "agent");
@@ -500,16 +501,36 @@ test("Mind waits without IO for the live owner, then restores only tools that we
 	createExtension(m.pi, { agentDir });
 	(m.pi as unknown as { setActiveTools(names: string[]): void }).setActiveTools(["read", "memory"]);
 	await m.handlers.get("session_start")?.({}, ctx);
-	assert.deepEqual(m.activeTools(), ["read"]);
+	const visibility = () => m.activeTools().filter(name => !m.tools.get(name)?.prepareLoadout?.()?.hiddenDeclarations.includes(name));
+	assert.deepEqual(visibility(), ["read"]);
+	assert.deepEqual(m.activeTools(), ["read", "memory"]);
+	await assert.rejects(m.tools.get("memory")!.execute("early", { action: "recall" }, undefined, undefined, ctx), /waiting/);
 	assert.equal(existsSync(join(agentDir, "persona-mind")), false);
 	m.setOwnerReady(true);
 	m.events.emit("pi-persona:memory-owner-changed:v1", { version: 1, provider: "pi-persona", sessionId: ctx.sessionManager.getSessionId(), ready: true, persona: null });
-	await waitForCondition("owner readiness restores opted-in tools", () => m.activeTools().includes("memory"));
+	await waitForCondition("owner readiness reveals opted-in tools", () => visibility().includes("memory"));
 	assert.equal(m.activeTools().includes("backlog"), false, "readiness cannot override an explicit tool exclusion");
 	const result = await m.tools.get("memory")!.execute("ready", { action: "remember", term: "session", kind: "note", text: "ready owner" }, undefined, undefined, ctx);
 	// This fixture deliberately has no persisted branch; activation itself is what is being checked.
 	assert.equal(result.details.ok, true);
 	await m.handlers.get("session_shutdown")?.({}, ctx);
+});
+
+test("owner readiness must not undo the active tool policy selected during startup", async () => {
+	const m = mockPi();
+	const agentDir = join(dir, "pending-owner-policy", "agent");
+	const ctx = ctxFor(join(dir, "pending-owner-policy", "workspace"));
+	m.setOwnerReady(false);
+	createExtension(m.pi, { agentDir });
+	await m.handlers.get("session_start")?.({}, ctx);
+	try {
+		// Persona (or another extension) finishes applying a restricted tool set before publishing readiness.
+		(m.pi as unknown as { setActiveTools(names: string[]): void }).setActiveTools(["read", "external"]);
+		m.setOwnerReady(true);
+		m.events.emit("pi-persona:memory-owner-changed:v1", { version: 1, provider: "pi-persona", sessionId: ctx.sessionManager.getSessionId(), ready: true, persona: "desk" });
+		await waitForCondition("ready supervisor contributes settings", () => m.events.listenerCount("pi-persona:settings:collect:v1") === 1);
+		assert.deepEqual(m.activeTools(), ["read", "external"]);
+	} finally { await m.handlers.get("session_shutdown")?.({}, ctx); }
 });
 
 test("a loaded Persona without its live-owner protocol never falls back to saved selection", async () => {
@@ -2054,20 +2075,29 @@ test("a terse follow-up keeps the last matching request's memory until the branc
 	const unselected = await reference("ok");
 	assert.doesNotMatch(unselected, /Astronomy|Palette/, "nothing matched yet and nothing is carried: every tier is listed by recency");
 	assert.equal((unselected.match(/Zephyr relay/g) ?? []).length, 8);
-	const palette = await reference("Review the palette paintings.");
+	const direct = "Review the palette paintings.";
+	await m.handlers.get("input")?.({ text: direct, source: "interactive" }, ctx);
+	const palette = await reference(direct);
 	assert.equal((palette.match(/Zephyr relay/g) ?? []).length, 7, "a request moves a row into the cap, never adds one");
 	assert.match(palette, /Palette paintings/);
 	assert.doesNotMatch(palette, /Astronomy/);
 	for (const terse of ["ok", "procedi", "давай дальше"]) assert.equal(await reference(terse), palette, `${terse} renders the same bytes`);
-	const astronomy = await reference("Now the astronomy meteor observations.");
+	const objective = "Now the astronomy meteor observations.";
+	await m.handlers.get("input")?.({ text: objective, source: "extension" }, ctx);
+	const astronomy = await reference(objective);
 	assert.match(astronomy, /Astronomy meteor/);
 	assert.doesNotMatch(astronomy, /Palette/);
+	const wake = () => m.prepareReference({ messageType: "custom", systemPrompt: "BASE", message: {
+		role: "custom", customType: "pi-persona", content: "Remember the palette paintings.", timestamp: 2, display: true,
+	} }, ctx);
+	assert.equal(await wake(), astronomy, "a worker wake keeps the target, not its own report or the earlier input");
 	assert.equal(await reference("ok"), astronomy, "the carried request is the latest one that matched");
 	await m.handlers.get("session_tree")?.({}, ctx);
 	assert.equal(await reference("ok"), unselected, "another branch starts without a carried request");
 	// A request with words of its own that matches nothing ends the carried request: the task changed.
 	assert.equal(await reference("Review the palette paintings."), palette);
 	assert.equal(await reference("Please summarise the quarterly spreadsheet totals."), unselected, "nothing matched, nothing is hidden or widened");
+	assert.equal(await wake(), unselected, "a worker report does not resurrect a previous task");
 	assert.equal(await reference("ok"), unselected, "the earlier request is no longer carried");
 });
 

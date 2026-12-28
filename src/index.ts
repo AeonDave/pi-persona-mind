@@ -263,16 +263,17 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 	let capturePolicy: "auto" | "prompt" | "off" = "auto";
 	let nudgeEnabled = true;
 	let currentSessionContext: ExtensionContext | undefined;
-	const suspendedMindTools = new Set<string>();
 	let personaUnavailable = false;
-	let onPersonaUnavailable = (_ctx?: ExtensionContext): void => {};
+	let onPersonaUnavailable = (_ctx?: ExtensionContext, _pending?: boolean): void => {};
 	const unavailableReason = (ctx = currentSessionContext): string | undefined => {
 		const dependency = queryPersonaDependency(pi);
-		if (!dependency.ok) onPersonaUnavailable(ctx);
-		if (!dependency.ok) return dependency.reason;
+		if (!dependency.ok) {
+			onPersonaUnavailable(ctx);
+			return dependency.reason;
+		}
 		const owner = ctx ? queryPersonaMemoryOwner(pi, ctx) : undefined;
 		if (!owner?.ready) {
-			onPersonaUnavailable(ctx);
+			onPersonaUnavailable(ctx, owner !== undefined);
 			return owner ? "Mind is waiting for Persona's session memory owner." : "Mind is inactive: compatible pi-persona memory owner is unavailable; /reload.";
 		}
 		personaUnavailable = false;
@@ -592,7 +593,7 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 	// Withhold the write tools from a worker: a leg reading/writing the supervisor persona's LTM/STM/
 	// backlog is exactly the bleed we prevent. It still INHERITS the lean block below (read-only, curated).
 	if (!isDelegatedLeg) {
-		const guardedTools = personaGuardedTools(pi, unavailableReason, (ctx) => {
+		const guardedTools = personaGuardedTools(pi, () => sessionActive, unavailableReason, (ctx) => {
 			const owner = captureMemoryOwner(ctx);
 			const branch = sessionMemory.isCurrent(ctx) ? sessionMemory.captureOwner(ctx) : undefined;
 			return () => owner() && (branch?.() ?? true);
@@ -635,9 +636,16 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 		}
 		ownerPath = undefined;
 	};
-	onPersonaUnavailable = (ctx): void => {
+	onPersonaUnavailable = (ctx, pending = false): void => {
 		// A stale context can be refused without revoking a different currently active native owner.
 		if (ctx && currentSessionContext && ctx.sessionManager !== currentSessionContext.sessionManager) return;
+		// A missing companion is inactive. A compatible owner still binding is different:
+		// never replay an earlier active set over the policy Pi and Persona just applied.
+		if (!pending) {
+			const active = pi.getActiveTools();
+			const keep = active.filter(name => name !== "memory" && name !== "backlog");
+			if (active.length !== keep.length) pi.setActiveTools(keep);
+		}
 		if (personaUnavailable) return;
 		personaUnavailable = true;
 		memoryOwnerGeneration++;
@@ -656,9 +664,6 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 		releaseWakeOwner();
 		settingsCollectUnsubscribe?.();
 		settingsCollectUnsubscribe = undefined;
-		const active = pi.getActiveTools();
-		for (const name of active) if (name === "memory" || name === "backlog") suspendedMindTools.add(name);
-		pi.setActiveTools(active.filter((name) => name !== "memory" && name !== "backlog"));
 	};
 	const armWakes = async (ctx: ExtensionContext, deliverPastDue = true, newlyQueuedId?: string): Promise<void> => {
 		if (!available(ctx)) return;
@@ -969,6 +974,7 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 
 		let hint = "";
 		let acknowledged: string[] = [];
+		const canRemember = pi.getActiveTools().includes("memory");
 		// Repeating an acknowledged cue that saved nothing new has nothing new to say.
 		if (stored.length > 0 && (created > 0 || stored.some(({ key }) => !cueHinted.has(key)))) {
 			acknowledged = stored.map(({ key }) => key);
@@ -976,7 +982,8 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 			const persistentSession = stored.every(({ storage }) => storage === "session");
 			const disposition = created === 0 ? "already retained" : "retained";
 			const lifetime = persistentSession ? "native active-branch session notes" : "session-only notes in memory, lost on restart";
-			hint = `⟢ pi-persona-mind — ${disposition} as ${lifetime}: ${ids.join(", ")}. That covers this session's work. A new session will not see them. No durable save. If requested beyond this session, use memory remember: term=short for temporary project facts (ttlHours if specified), term=long with explicit scope for durable facts.`;
+			hint = `⟢ pi-persona-mind — ${disposition} as ${lifetime}: ${ids.join(", ")}. That covers this session's work. A new session will not see them. No durable save.`;
+			if (canRemember) hint += " If requested beyond this session, use memory remember: term=short for temporary project facts (ttlHours if specified), term=long with explicit scope for durable facts.";
 			if (created > 0) {
 				const count = `${created} session note${created === 1 ? "" : "s"}`;
 				try {
@@ -988,11 +995,12 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 		}
 		if (failures.length > 0) {
 			const reason = failures[0] ?? "unknown session append failure";
-			const retryHint = `⚠ pi-persona-mind could not append a session-only note: ${reason}. No durable write was attempted; do not fall back to one. To retain it, retry with term=session, or use term=long with an explicit scope only if the user meant it.`;
+			const retryHint = `⚠ pi-persona-mind could not append a session-only note: ${reason}. No durable write was attempted; do not fall back to one.` +
+				(canRemember ? " To retain it, retry with term=session, or use term=long with an explicit scope only if the user meant it." : "");
 			hint = [hint, retryHint].filter(Boolean).join("\n\n");
 			surfaceWarning(ctx, `session-only automatic capture failed: ${reason}`);
 		}
-		if (!hint && nudgeEnabled) {
+		if (!hint && nudgeEnabled && canRemember) {
 			const cue = cues.find((candidate) => !cueHinted.has(cueKey(candidate.snippet)));
 			if (cue) {
 				acknowledged = [cueKey(cue.snippet)];
@@ -1093,7 +1101,7 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 	interface SupervisorReference { query: string; fallback?: string; projection?: { text: string; current: () => boolean }; anchor: ReferenceAnchor }
 	let supervisorReference: SupervisorReference | undefined;
 	const referencePrefix = new ReferencePrefix();
-	// The last direct request whose text matched a stored subject. A later bare continuation that
+	// The last request whose text matched a stored subject. A later bare continuation that
 	// matches nothing ("ok", "procedi") keeps its ranking; a request with words of its own that the
 	// store ranked and found matching nothing ends it (a timed-out or failed injection leaves it as it
 	// was). Same owner and session only: cleared with the placement hint, except by compaction.
@@ -1116,12 +1124,13 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 		let ranked = false;
 		const carried = fallback === undefined ? {} : { fallbackQuery: fallback };
 		const onTopical = (): void => { topical = true; };
-		const sessionBlock = isDelegatedLeg ? "" : sessionMemory.injection(ctx, { query, maxTokens: 600, ...carried, onTopical });
+		const tools = isDelegatedLeg ? [] : pi.getActiveTools();
+		const sessionBlock = isDelegatedLeg ? "" : sessionMemory.injection(ctx, { canRead: tools.includes("memory"), query, maxTokens: 600, ...carried, onTopical });
 		try {
 			// A worker inherits the LEAN mind (identity facts selected for its launch task); the supervisor gets it all.
 			const memoryAnchor = isDelegatedLeg ? workerMemoryAnchor(ctx.sessionManager) : undefined;
 			block = await withDeadline(getMind(ctx).buildInjection({
-				lean: isDelegatedLeg,
+				lean: isDelegatedLeg, tools,
 				cleanup: cleanup && !backgroundMigrationPending,
 				query: memoryAnchor?.query ?? query,
 				...(isDelegatedLeg ? {} : { ...carried, onTopical }),
@@ -1157,7 +1166,9 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 		const directInputPrompt = customMessage
 			? customMessage.customType === "pi-persona-deferred-input" ? deferredRequestText(customMessage) : undefined
 			: userPrompt;
-		const query = directInputPrompt ?? latestDirectInputPrompt ?? "";
+		// Reports are continuations. Only the carried subject may rank them: the
+		// last typed input may predate an extension-launched request such as /target.
+		const query = directInputPrompt ?? "";
 		const fallback = carriedQuery;
 		const reference: SupervisorReference | undefined = isDelegatedLeg ? undefined : { query, ...(fallback === undefined ? {} : { fallback }), anchor: new ReferenceAnchor(event) };
 		supervisorReference = reference;
@@ -1218,7 +1229,7 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 				const promptBelongsToAnOlderDirectInput = directInputPrompt !== undefined && directInputPrompts.has(directInputPrompt) && directInputPrompt !== latestDirectInputPrompt;
 				if (notice && directInputPrompt !== undefined && (provenance === "interactive" || provenance === "rpc") && !promptBelongsToAnOlderDirectInput) {
 					({ hint: cueHint, cues: acknowledged } = notice);
-				} else if (nudgeEnabled && provenance !== "extension") {
+				} else if (nudgeEnabled && provenance !== "extension" && pi.getActiveTools().includes("memory")) {
 					// A current programmatic path may lack direct-input provenance: nudge only. Never auto-write
 					// here because an extension-authored follow-up is indistinguishable from direct user input.
 					const cue: CaptureCue | undefined = directInputPrompt === undefined ? undefined : detectCaptureCues(directInputPrompt).find(candidate => !candidate.mentionOnly);
@@ -1301,6 +1312,9 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 			// candidate can still be current; resume normal warming after native confirmation.
 			if (pendingWarmRequest?.referenceOwner?.() === false || confirmedWarmRequest.referenceOwner?.() === false) return { action: "stop" };
 		});
+		// An admitted continuation (including /target) starts a new round without a
+		// new input hook. Keep its anchor and query, not the last round's snapshot.
+		pi.on("agent_end", () => { if (supervisorReference) delete supervisorReference.projection; });
 		pi.on("agent_settled", () => { supervisorReference = undefined; });
 	}
 
@@ -1315,6 +1329,18 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 		if (isDelegatedLeg) return undefined;
 		if (event.toolName === "memory" || event.toolName === "backlog") {
 			const details = event.details && typeof event.details === "object" ? (event.details as Record<string, unknown>) : undefined;
+			// A correction can land in the middle of a tool loop, including from
+			// a nested call. Refresh once at the next dispatch, never per read.
+			const action = event.input?.action;
+			const changesContext = event.toolName === "backlog"
+				? action === "add" || action === "take" || action === "done" || action === "drop"
+				: action === "remember" || action === "forget" || action === "promote" ||
+					(action === "optimize" && (event.input.mode === "apply" || event.input.mode === "undo"));
+			if (changesContext) {
+				if (supervisorReference) delete supervisorReference.projection;
+				// Do not warm a pre-write request, even after an uncertain write.
+				confirmedWarmRequest = pendingWarmRequest = undefined;
+			}
 			if (details?.ok === false) return { isError: true };
 			if (details?.ok === true) {
 				// Inspection is read-only. summary() can repair an unrelated store from backup.
@@ -1355,21 +1381,11 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 		settingsCollectUnsubscribe?.();
 		settingsCollectUnsubscribe = undefined;
 		if (reason) {
-			sessionActive = false;
-			sessionStarting = false;
-			wakeGeneration++;
-			clearTimers();
-			releaseWakeOwner();
-			pi.setActiveTools(pi.getActiveTools().filter((name) => name !== "memory" && name !== "backlog"));
-			setStatus(ctx, "Mind inactive · requires pi-persona");
 			const pendingOwner = queryPersonaMemoryOwner(pi, ctx);
 			if (pendingOwner && !pendingOwner.ready) { setStatus(ctx, "Mind waiting for Persona session"); return; }
+			setStatus(ctx, "Mind inactive · requires pi-persona");
 			try { ctx.ui.notify(reason, "info"); } catch { /* Availability is also enforced at every tool call. */ }
 			return;
-		}
-		if (suspendedMindTools.size > 0) {
-			pi.setActiveTools([...new Set([...pi.getActiveTools(), ...suspendedMindTools])]);
-			suspendedMindTools.clear();
 		}
 		// Mind preferences are session snapshots, independent from Persona's live owner.
 		resetMindSettings(sessionId);
@@ -1425,7 +1441,7 @@ export function createExtension(pi: ExtensionAPI, opts: ExtensionOptions = {}): 
 		const changed = parsePersonaMemoryOwner(value, sessionIdOf(ctx));
 		if (!changed) return;
 		knowledgeReview.interrupt();
-		if (!changed.ready) { onPersonaUnavailable(); return; }
+		if (!changed.ready) { onPersonaUnavailable(ctx, true); return; }
 		if (!available(ctx)) return;
 		const generation = sessionLifecycleGeneration;
 		void (async () => {

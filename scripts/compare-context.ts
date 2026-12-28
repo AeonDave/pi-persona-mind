@@ -16,7 +16,8 @@ const projectLtm = [
 	fact("The dev server needs NODE_ENV=development.", 90, "gotcha"),
 	fact("The dev server reloads on save.", 120), fact("The dev server proxies /api to staging.", 150),
 ];
-const ltm = [fact("Preserve the application contract.", 310, "objective"), fact("No schema changes without a review.", 55, "invariant"),
+const objective = fact("Preserve the application contract.", 310, "objective");
+const ltm = [objective, fact("No schema changes without a review.", 55, "invariant"),
 	shared, fact("Use the test harness.", 31, "preference")];
 const taken = { ...makeBacklog({ text: "Complete the deployment report." }, now), state: "taken" as const };
 const due = makeBacklog({ text: "Check release window.", dueInSeconds: 20 }, now);
@@ -36,14 +37,26 @@ const queries = [question, "restart the dev server", "ok", "what should I invoic
 const rows = (block: string) => block.split("\n").filter(line => line.startsWith("- "));
 
 function compare(previous: typeof renderMind) {
-	const report = { cases: 0, changed: 0, added: 0, beforeTokens: 0, afterTokens: 0 };
+	const workers = { cases: 0, annotated: 0, beforeTokens: 0, afterTokens: 0 };
+	const report = { cases: 0, changed: 0, added: 0, beforeTokens: 0, afterTokens: 0, workers };
 	function check(input: RenderMindInput) {
 		const before = previous(input), after = renderMind(input);
 		const old = rows(before), visible = rows(after);
 		const cost = (block: string) => estimateTokens([...(input.fixedBlocks ?? []), block]);
 		assert.ok(!after || cost(after) <= (input.budget?.tokens ?? DEFAULT_MEMORY_CONTEXT_TOKENS), "exceeded token estimate");
 		assert.equal(new Set(visible).size, visible.length, "duplicate line");
-		if (input.lean) assert.equal(after, before, "worker projection changed");
+		if (input.lean) {
+			// Only the fixture's single objective gains a suffix. Compare every
+			// other byte, including row order, omissions, dates and the fence.
+			const line = `- ${objective.text}\n`;
+			const annotated = `- ${objective.text} (recorded ${objective.recordedAt.slice(0, 10)}; not a current task assignment)\n`;
+			assert.equal(after, before.replace(line, annotated), "unexpected worker projection change");
+			workers.cases++;
+			workers.annotated += Number(after !== before);
+			workers.beforeTokens += cost(before);
+			workers.afterTokens += cost(after);
+			return after;
+		}
 		assert.deepEqual(visible.filter(line => old.includes(line)), old, `lost or reordered rows for ${input.query}`);
 		for (const line of visible) if (!old.includes(line)) {
 			assert.ok(line.includes(correction.text), `unexpected addition: ${line}`);
@@ -69,6 +82,7 @@ function compare(previous: typeof renderMind) {
 		}
 		for (const query of ["", "port", "ok", "UTC", question]) check({ ...profile, lean: true, query });
 	}
+	assert.equal(workers.annotated, 15, "the three nonempty profiles each expose an objective for five queries");
 	assert.ok(report.added > 0, "the baseline must reproduce the missing correction");
 	assert.equal(report.changed, report.added, "a block changed for a reason other than the correction");
 	return report;

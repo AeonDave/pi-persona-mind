@@ -64,6 +64,8 @@ export interface RenderMindInput {
 	fallbackQuery?: string;
 	/** Complete context blocks already selected under the same total token target. */
 	fixedBlocks?: readonly string[];
+	/** Tool selection affects generated hints only, never which facts are eligible. */
+	tools?: readonly string[];
 	/** A delegated worker leg: only persona long-term facts are eligible. */
 	lean?: boolean;
 }
@@ -83,13 +85,12 @@ interface InjectionItem {
 	fallback: boolean;
 }
 
-function safeText(text: string): string {
+function safeText(text: string, hint: "memory recall/read" | "backlog list" | undefined): string {
 	const scan = scanContent(text);
 	if (!scan.ok) return `[withheld — flagged: ${scan.reason ?? "unsafe content"}]`;
 	const flat = compactMemoryText(text, MAX_MEMORY_TEXT_CHARS + 1);
-	return flat.length > MAX_ENTRY_EXCERPT_CHARS
-		? `${memoryExcerpt(flat, MAX_ENTRY_EXCERPT_CHARS)} [excerpt; use memory recall/read]`
-		: flat;
+	if (flat.length <= MAX_ENTRY_EXCERPT_CHARS) return flat;
+	return `${memoryExcerpt(flat, MAX_ENTRY_EXCERPT_CHARS)} ${hint ? `[excerpt; use ${hint}]` : "[excerpt]"}`;
 }
 
 function attr(value: string): string {
@@ -101,8 +102,8 @@ function timestamp(value: string): number {
 	return Number.isFinite(parsed) ? parsed : Number.NEGATIVE_INFINITY;
 }
 
-function memoryLine(entry: MemoryEntry, section: Section, labels: string, now: number, lean: boolean): string {
-	const text = safeText(entry.text);
+function memoryLine(entry: MemoryEntry, section: Section, labels: string, now: number, canRecall: boolean): string {
+	const text = safeText(entry.text, canRecall ? "memory recall/read" : undefined);
 	const prefix = `- ${labels}`;
 	if (entry.expiresAt || section === "stm") {
 		const expiry = timestamp(entry.expiresAt ?? "");
@@ -111,9 +112,8 @@ function memoryLine(entry: MemoryEntry, section: Section, labels: string, now: n
 		return `${prefix}${warning}${text} (${when})`;
 	}
 	if (section === "objective") {
-		// Pinning is not task selection. An absolute date does not tick in the
-		// prefix; keep the existing lean bytes bound into saved worker sessions.
-		if (lean) return prefix + text;
+		// Pinning is not task selection, for a worker's launch task either. An absolute
+		// date does not tick, so an unchanged objective keeps a saved worker's prompt bytes.
 		const recorded = timestamp(entry.recordedAt);
 		const date = Number.isFinite(recorded) ? new Date(recorded).toISOString().slice(0, 10) : "?";
 		return `${prefix}${text} (recorded ${date}; not a current task assignment)`;
@@ -236,13 +236,23 @@ function laterFacts(matches: readonly RetrievalRank<MemoryEntry>[], all: readonl
 		probes.push(row);
 	}
 	const later = new Map<MemoryEntry, number>();
-	// If all rows match, only the cap can hide a correction. Don't rank the full store again.
-	if (all.every(entry => matched.has(entry) || shown.has(entry))) return { later, unpaired: probes };
+	if (!probes.length) return { later, unpaired: probes };
+	// A correction must be strictly newer and not already visible or matched.
+	// One upper bound avoids up to four full rankings. Never narrow the pool
+	// passed to sameSubject: term spread depends on every row.
+	let newest = Number.NEGATIVE_INFINITY;
+	for (const entry of all) {
+		if (!matched.has(entry) && !shown.has(entry)) newest = Math.max(newest, timestamp(entry.lastSeenAt));
+	}
 	const unpaired: RetrievalRank<MemoryEntry>[] = [];
 	for (const probe of probes) {
 		const { entry, score } = probe;
 		if (later.size >= MAX_LATER_FACTS) break;
 		const since = timestamp(entry.lastSeenAt);
+		if (since >= newest) {
+			unpaired.push(probe); // A weak match outside the cap may still correct it.
+			continue;
+		}
 		const hit = sameSubject(all, entry.text, (other) => !matched.has(other) && !shown.has(other) && timestamp(other.lastSeenAt) > since && !used.has(memoryContentKey(other)));
 		if (hit) {
 			later.set(hit, score);
@@ -379,6 +389,8 @@ export function renderMindSelection(input: RenderMindInput): { text: string; top
 	const topicalRows = [...durable, ...working].filter(row => row.hasTopic).sort((a, b) => b.score - a.score);
 	const { later, unpaired } = laterFacts(topicalRows, canonical, shown);
 	const lean = input.lean === true;
+	const canRecall = !lean && (input.tools?.includes("memory") ?? true);
+	const canList = !lean && (input.tools?.includes("backlog") ?? true);
 	const ltmPick = pickTier(durable.filter((row) => identity.has(row.entry)), cores[0], goal, later, input.now, lean);
 	const projectPick = pickTier(durable.filter((row) => !identity.has(row.entry)), cores[1], undefined, later, input.now, lean);
 	const stmPick = pickTier(working, cores[2], undefined, later, input.now, lean);
@@ -453,7 +465,7 @@ export function renderMindSelection(input: RenderMindInput): { text: string; top
 			pool.push({
 				key: `${section}:${order}:${entry.id}`,
 				section: rowSection,
-				line: memoryLine(working ?? project ?? entry, rowSection, labels, input.now, lean),
+				line: memoryLine(working ?? project ?? entry, rowSection, labels, input.now, canRecall),
 				priority: working ? 0 : project ? 1 : shared && !privateCopy ? 3 : 2,
 				fallback: !shown.has(entry) && !topics.has(entry)
 					&& ![entry, working, project].some((copy) => copy && continuity.has(copy)),
@@ -473,7 +485,7 @@ export function renderMindSelection(input: RenderMindInput): { text: string; top
 		pool.push({
 			key: `backlog:${order}:${entry.id}`,
 			section: "backlog",
-			line: `- [${entry.id}] (${entry.state}) ${safeText(entry.text)}`,
+			line: `- [${entry.id}] (${entry.state}) ${safeText(entry.text, canList ? "backlog list" : undefined)}`,
 			order: order++,
 			score: scoreByEntry.get(entry) ?? 0,
 			hasTopic: topics.has(entry),
@@ -511,9 +523,9 @@ export function renderMindSelection(input: RenderMindInput): { text: string; top
 
 		const hiddenLabels = labelHidden(hidden);
 		if (sections.length === 0 && input.lean) return "";
-		if (sections.length === 0 && hiddenLabels.length === 0) return emptyMindHint(input.persona);
+		if (sections.length === 0 && hiddenLabels.length === 0) return canRecall && canList ? emptyMindHint(input.persona) : "";
 		if (hiddenLabels.length > 0) {
-			const detail = input.lean ? "not shown in this injection" : "not shown — use `memory recall` / `backlog list`";
+			const detail = canRecall && canList ? "not shown — use `memory recall` / `backlog list`" : "not shown in this injection";
 			sections.push(`… ${hiddenLabels.join(", ")} ${detail}`);
 		}
 		return `<persona-mind persona="${attr(input.persona)}" note="${note}">\n${sections.join("\n")}\n</persona-mind>`;
@@ -543,7 +555,7 @@ export function renderMindSelection(input: RenderMindInput): { text: string; top
 		if (input.lean) return { text: "", topical };
 		const hiddenCount = pool.length + Object.values(hiddenBeforeTokenFit).reduce((sum, value) => sum + value, 0);
 		if (hiddenCount === 0) return { text: "", topical };
-		const notice = `[persona-mind] ${hiddenCount} entries omitted for context budget; use memory recall/backlog list.`;
+		const notice = `[persona-mind] ${hiddenCount} entries omitted for context budget${canRecall && canList ? "; use memory recall/backlog list" : ""}.`;
 		return { text: estimateTokens([...(input.fixedBlocks ?? []), notice]) <= (budget.tokens ?? DEFAULT_MEMORY_CONTEXT_TOKENS) ? notice : "", topical };
 	}
 	return { text: fitted.text, topical };

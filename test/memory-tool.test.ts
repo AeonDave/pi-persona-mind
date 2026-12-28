@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 
-import { mindPaths } from "../src/core/scope.ts";
+import { mindPaths, resolveScope } from "../src/core/scope.ts";
 import { MindService } from "../src/core/service.ts";
 import { createSessionMemory } from "../src/session-memory.ts";
 import { makeMemory } from "../src/core/memory.ts";
@@ -543,11 +543,13 @@ test("an explicit session note asks to reuse an identical one and a recall line 
 const roots: string[] = [];
 after(() => { for (const root of roots) rmSync(root, { recursive: true, force: true }); });
 
-function realHarness(readClock: (now: number) => number = (now) => now) {
+function realHarness(readClock: (now: number) => number = (now) => now, neutral = false) {
 	const root = mkdtempSync(join(tmpdir(), "ppm-save-"));
 	roots.push(root);
 	const clock = { now: Date.parse("2026-10-25T12:00:00.000Z") };
-	const scope = { persona: "elite", projectRoot: join(root, "proj"), slug: "proj", paths: mindPaths(join(root, "agent"), "elite", "proj") };
+	const scope = neutral
+		? resolveScope(join(root, "agent"), join(root, "proj"), { persona: null, homedir: root })
+		: { persona: "elite", projectRoot: join(root, "proj"), slug: "proj", paths: mindPaths(join(root, "agent"), "elite", "proj") };
 	const mind = new MindService(scope, { now: () => readClock(clock.now) });
 	const manager = SessionManager.inMemory();
 	const ctx = { sessionManager: manager } as unknown as ExtensionContext;
@@ -560,6 +562,28 @@ function realHarness(readClock: (now: number) => number = (now) => now) {
 	return { run, save, clock, mind, sessionMemory, ctx, paths: scope.paths };
 }
 const HOUR = 3_600_000;
+
+test("remember and promote receipts name the neutral store for a real neutral owner", async () => {
+	const h = realHarness(undefined, true);
+	const { persona, projectRoot } = h.mind.inspectionScope();
+	assert.equal(persona, "_default");
+	const remembered = await h.save("The user prefers inline examples.", { scope: "persona" });
+	const source = await h.run({ action: "remember", term: "short", kind: "note", text: "The user prefers concise summaries." });
+	assert.equal(source.details.ok, true, source.content[0]!.text);
+	const promoted = await h.run({ action: "promote", id: source.details.id, scope: "persona" });
+	for (const result of [remembered, promoted]) {
+		assert.equal(result.details.ok, true, result.content[0]!.text);
+		assert.deepEqual(result.details.recording, { version: 1, persona, projectRoot, target: "persona" });
+		assert.equal(typeof result.details.id, "string");
+		const stored = await h.mind.readMemory(result.details.id as string, "both");
+		assert.ok(stored.ok);
+		assert.deepEqual(stored.entries.map(({ target }) => target), ["persona"]);
+	}
+	assert.deepEqual([remembered, promoted].map(({ content }) => content[0]!.text.match(/\(([^;]+); no automatic expiry\)/)?.[1]), [
+		"neutral, all projects, not shared",
+		"neutral, all projects, not shared",
+	]);
+});
 
 test("recall distinguishes an incomplete store from absence, without discarding healthy rows", async () => {
 	const h = realHarness();

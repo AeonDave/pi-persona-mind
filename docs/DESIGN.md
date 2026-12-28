@@ -128,6 +128,18 @@ Before Persona finishes startup, Mind returns without memory IO; it must not awa
 session_start. Missing, ambiguous or stale owners refuse access. Saved selection and CLI flags are
 not substitutes for the runtime owner, including when Persona persistence is disabled.
 
+A ready null owner is a neutral supervisor. Its persona tier is the reserved `_default` store,
+not a shared tier or a persona definition. A named owner cannot inherit it by switching profiles.
+Project data and active-branch notes do not become persona-private on a switch.
+
+While a compatible owner binds, Mind hides its declarations through Pi's `prepareLoadout` but
+leaves the active selection to Pi and Persona. A missing or incompatible companion deactivates
+the tools. There is no restore of a past selection. Native tool admission and owner checks
+remain mandatory even for programmatic calls. Usage hints reflect Pi's active selection at
+preparation time, not later changes during a switch. Selection does not disable automatic
+reference injection or direct-input capture. The latter follows `mindCapture`; disabling
+capture is not a switch for reading existing references. Omit the extension to disable both.
+
 Mind capture/nudge preferences are session snapshots from canonical
 <agentDir>/persona/settings.json. The retired state.json and PI_PERSONA_STATE_FILE are not runtime
 sources; Persona owns its settings migration. Contribute effective Mind preferences through
@@ -153,6 +165,12 @@ memory refer to the start of the worker session when that header time is valid, 
 timestamp. Preparation and the contract's first message therefore use the same instant. A v1
 resume uses the original task as its query, deliberately, to keep the contract stable. Mind reads
 current durable memory for each turn, and Persona checks the resulting prompt against the saved contract.
+Do not filter out newer rules to make a resume pass. Changing even an unrelated shared fact **in
+the selected block** can change the prompt. A refusal naming `prompt configuration` identifies the
+group, not the cause. Start a fresh worker instead of deleting a fact or changing the contract.
+The worker's historical objective date and shortened excerpt marker can also cause this refusal
+for older transcripts. A timeout can likewise change whether the prompt contains a memory block.
+These changes do not migrate or rewrite saved conversations.
 
 Intercom/Exocom and worker output stay foreign reference material, not automatic capture requests.
 Only the reserved pi-persona-deferred-input custom type replays direct user input. Its request is
@@ -222,6 +240,22 @@ Mind's action. Requests already sent and copies retained by the provider are out
 control. Pi's global `cacheWarming` setting defaults to `"idle"` for eligible, cost-effective
 requests; `"streaming"` limits warming to active runs and `"off"` disables warm requests.
 [Pi 1.12.0 settings](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/docs/settings.md)
+
+## Supervision and target continuity
+
+Mind uses native lifecycle events, not a second target state machine. Persona alone admits a
+continuation, counts evidence and stops or pauses the target. An extension-launched objective
+can rank facts but is not direct capture input. A custom completion report supplies no query
+of its own. It can borrow the carried subject, never the older typed input or the report body.
+The attributed deferred-input exception above still supplies the original user request.
+
+Within a tool loop, a memory save, promotion, forget, optimization apply/undo or backlog
+mutation invalidates the prepared projection and prevents replay of the pre-write warm request.
+The next dispatch rebuilds once per batch, even for an uncertain write. Reads, inspections
+and history queries reuse the projection. At `agent_end` discard the snapshot but keep the
+query and accepting trigger until `agent_settled`: a further round can start without another
+input event. This is not a filesystem watch. An out-of-process edit alone does not interrupt
+a running tool loop. Ordinary tool results and previous notices remain in native history.
 
 ## Cross-session handoffs
 
@@ -682,9 +716,10 @@ single digit unless it is the whole query.
 
 - **Standing core.** Per owner group (the persona's own facts, shared facts, durable project facts,
   working facts): the three newest invariants, two newest preferences and newest convention, and in
-  the persona tier the newest identity objective, however old. The supervisor sees the recording
-  date in UTC and a reminder that the saved objective does not assign the current task. No completion
-  or project membership is inferred from age, text or an unavailable receipt. These rows sit beside the entry cap and do
+  the persona tier the newest identity objective, however old. Supervisors and delegated workers
+  see the recording date in UTC and a reminder that a saved objective is not the current assignment.
+  No completion or project membership is inferred from age, text or an unavailable receipt.
+  These rows sit beside the entry cap and do
   not depend on the request. Later facts (see below) also sit beside the cap, so a request changes
   how many rows a tier offers only by at most two later facts, or by one fewer when a fact stored in
   two tiers is listed by the upper tier. Shared rules have their own allowance, so newer persona
@@ -932,6 +967,43 @@ the held-out set; each case runs alone, so a request that matches nothing has no
 carry. The repository's `test/memory-evaluation.test.ts` pins these values. These small synthetic sets and their
 labels are inspectable regression evidence, not an external benchmark or a semantic-quality claim.
 
+### Supervision and cost checks
+
+Run the two qualification commands in [AGENTS.md](../AGENTS.md) with a trusted Persona
+entry. The RPC panel uses both extension orders and separate allow/deny profiles, including
+reload, neutral and named owners, a correction, one approved reassessment, no-progress pause,
+wrong-owner refusal and a real asynchronous worker completion. Each combination uses 21
+scripted supervisor requests and one worker request. The installed-host check separately exercises
+saved workers in-process and through the Pi CLI. Each engine accepts unchanged memory, refuses a
+changed shared convention before a worker request, then accepts the restored fixture. The
+in-process check also refuses a changed persona objective. The RPC panel removes the companion
+and verifies tool recovery on reload, and checks supervisor tools during delegation. These
+are runtime checks with scripted model responses, not evidence that a model chooses well.
+
+Compared with Mind `c62e735` on Persona `e1002c93` and Pi 1.12.0, the two serialized callable
+declarations went from 7,487 to 7,076 UTF-8 bytes. The SDK's preamble, tools, rules and Persona
+runtime sections together went from 3,421 to 2,969 bytes with just the two Mind tools enabled.
+Removing description strings left identical parameter schemas. `test/tool-cost.test.ts` separately
+caps registered declarations and prompt copy. These counts are not billed tokens.
+
+A small comprehension check gave each of Sol 6.2 and Terra 6.1 one batch of the same 17
+synthetic requests per arm, with the respective SDK declarations and selected prompt sections as
+text. Exact action and arguments (or abstention) matched on 33/34 before and 34/34 after.
+The one difference was a neutral-only save. Both candidate batches repeated the same result
+after clarifying the neutral store and queue expiry. No generated action ran. This is not a native
+tool-calling benchmark, an independent sample per decision or evidence of better model quality.
+
+A later correction must be newer than its match. If no eligible row is newer, skip the expensive
+second ranking for that probe. Otherwise rank the **whole** store: excluding older rows would
+change the spread of common words. Still check for weak matches outside the cap. On Windows,
+alternating the two renderers on 12,500 synthetic notes with fresh record objects and four matches
+newer than the rest gave a median 166.7 → 97.2 ms (seven measured pairs). With older matches,
+167.2 → 172.0 ms; all rows matching, 98.9 → 102.3 ms. This optimization is workload-dependent;
+it measures no I/O. A separate 3,000-case synthetic comparison kept selection and topical status
+identical for short records without objectives. Halving the fallback allowance reduced unrelated
+held-out rows from nine to seven but dropped an open backlog row in the comparison below.
+That change was rejected.
+
 ### Capture and correction checks · 2026-12-28
 
 The release could save “Remember …” from the second sentence of a quotation, or save a request
@@ -948,12 +1020,14 @@ extension or any user store:
 node --import tsx --import ./test/setup/hermetic-env.ts scripts/compare-context.ts /path/to/2.0.1
 ```
 
-The 7,108 synthetic comparisons vary query, carried context, fixed space for session notes, project
-cap, token budget and profile, including shared rules, working facts and taken/due backlog items.
+The 7,088 supervisor comparisons vary query, carried context, fixed space for session notes,
+project cap, token budget and profile, including shared rules, working facts and taken/due backlog.
 In 362 cases the new block added **only** the missing correction. No previously visible line was
-lost, duplicated or pushed past the estimate; all 20 worker projections were identical. Estimated
-tokens including fixed space rose from 4,158,022 to 4,164,804 (+0.16%); these are overlapping test
-configurations, not a workload distribution. While developing this check, a smaller profile exposed
+lost, duplicated or pushed past the estimate. Estimated supervisor tokens including fixed space
+rose from 4,152,612 to 4,159,394 (+0.16%). Of 20 separate worker projections, five stayed
+identical and 15 gained only the expected dated objective suffix (5,410 → 5,670 estimated tokens
+across all 20). These fixtures have no long excerpts. These are overlapping test configurations,
+not a workload distribution. While developing this check, a smaller profile exposed
 an older setup detail winning over the latest update. A separate tight-budget check caught extra
 unrelated rows when the last hidden update fit. Both have focused regression tests in `inject.test.ts`.
 
